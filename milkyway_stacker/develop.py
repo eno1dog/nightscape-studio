@@ -302,6 +302,7 @@ def subtract_background(
     degree: int = 2,
     strength: float = 1.0,
     block: int = 64,
+    chroma: float = 0.7,
 ) -> np.ndarray:
     """Fit and subtract a smooth per-channel sky background.
 
@@ -309,6 +310,13 @@ def subtract_background(
     blocks and non-sky blocks are rejected), a 2-D polynomial of ``degree`` is
     fitted per channel, and the coarse surface is upsampled and subtracted.
     A 1e-3 pedestal is added back so the data does not sit on zero.
+
+    ``chroma`` additionally flattens the *colour* of the fitted surface: a
+    light-pollution dome tints one side of the sky and airglow the other, and
+    subtracting an offset cannot remove that because it is multiplicative.  The
+    sky is divided by its own low-frequency chromaticity, pulled back toward
+    the frame median, which evens the cast out without touching brightness or
+    star colours.  0 disables it.
     """
     rgb = _as_rgb(img)
     height, width = rgb.shape[:2]
@@ -413,6 +421,26 @@ def subtract_background(
     )
     background = resize(coarse, width, height, area=False)
     out = rgb - gain * background + 1e-3
+
+    chroma = float(np.clip(chroma, 0.0, 1.0))
+    if chroma > 1e-3:
+        luma_bg = coarse @ _LUMA_WEIGHTS.astype(np.float32)
+        ratio = coarse / np.maximum(luma_bg, 1e-5)[..., None]
+        reference = np.median(ratio.reshape(-1, 3)[quiet], axis=0)
+        reference = np.maximum(reference.astype(np.float32), 1e-3)
+        gain_grid = (reference[None, None, :] / np.maximum(ratio, 1e-4))
+        gain_grid = np.clip(gain_grid, 0.85, 1.18) ** chroma
+        # Only the *colour* of the correction may change: dividing by the
+        # gain's own luminance keeps the sky at the same brightness, otherwise
+        # the tinted side of the frame is also lifted and the sky reads grey.
+        gain_luma = gain_grid.reshape(-1, 3) @ _LUMA_WEIGHTS.astype(np.float32)
+        gain_grid = gain_grid / np.maximum(
+            gain_luma.reshape(grid_h, grid_w), 1e-4)[..., None]
+        gain_full = resize(gain_grid.astype(np.float32), width, height,
+                           area=False)
+        if alpha is not None:
+            gain_full = 1.0 + (gain_full - 1.0) * alpha[..., None]
+        out = out * gain_full
     return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 
@@ -430,10 +458,13 @@ def _sky_pixels(
 def neutralize_sky_image(
     img: np.ndarray,
     sky_alpha: np.ndarray | None = None,
-    target: tuple[float, float, float] = (0.95, 1.00, 1.08),
+    target: tuple[float, float, float] = (1.00, 1.00, 1.00),
     clamp: tuple[float, float] = (0.85, 1.30),
 ) -> np.ndarray:
     """Neutralise the linear sky background with per-channel gains.
+
+    The default target is neutral: a deliberately blue cast on top of real
+    airglow and haze is what turns a night sky teal.
 
     Pixels are restricted to the sky mask and to the 10th-60th luminance
     percentile band, then 2.5-sigma clipped before the medians are measured.
@@ -720,17 +751,33 @@ def _denoise(x: np.ndarray, amount: float) -> np.ndarray:
     """Colour-noise suppression that keeps star cores and luminance detail.
 
     Nightscape stacks from 8-bit stills carry most of their noise as colour
-    speckle.  The chroma channels are smoothed much harder than luminance, so
-    the sky goes clean while stars stay pin-sharp.
+    speckle.  Chroma is smoothed over a wide radius while luminance is left
+    almost untouched, but a star's own chroma is written back where a pixel is
+    much brighter than its surroundings: without that the blur spreads star
+    colour across its radius and a dense field reads as purple halos.
     """
     strength = float(np.clip(amount, 0.0, 100.0))
     if strength < 1e-3 or cv2 is None:
         return x
     u8 = np.clip(x * 255.0 + 0.5, 0, 255).astype(np.uint8)
     lab = cv2.cvtColor(u8, cv2.COLOR_RGB2LAB)
-    sigma = 1.0 + strength * 0.07
-    lab[..., 1] = cv2.GaussianBlur(lab[..., 1], (0, 0), sigma)
-    lab[..., 2] = cv2.GaussianBlur(lab[..., 2], (0, 0), sigma)
+
+    # Chroma is smoothed over a wide radius, but star colour is put back where
+    # a pixel is much brighter than its local surroundings.  Blurring alone
+    # spreads a star's colour over the whole radius, which is what turns a
+    # dense field into purple halos at full resolution; this keeps the speckle
+    # removal and the star colours.
+    sigma = 2.0 + strength * 0.22
+    a = lab[..., 1].astype(np.float32)
+    b = lab[..., 2].astype(np.float32)
+    light = lab[..., 0].astype(np.float32)
+    local = cv2.GaussianBlur(light, (0, 0), max(4.0, sigma * 2.0))
+    keep = np.clip((light - local - 5.0) * (1.0 / 25.0), 0.0, 1.0)
+    a = cv2.GaussianBlur(a, (0, 0), sigma) * (1.0 - keep) + a * keep
+    b = cv2.GaussianBlur(b, (0, 0), sigma) * (1.0 - keep) + b * keep
+    lab[..., 1] = np.clip(a, 0, 255).astype(np.uint8)
+    lab[..., 2] = np.clip(b, 0, 255).astype(np.uint8)
+
     if strength > 4.0:
         # A gentle edge-preserving pass on luminance; sigma_color stays low so
         # only flat sky is smoothed and star profiles survive.

@@ -409,7 +409,9 @@ def _auto_gap_length(mask: np.ndarray, fallback: int,
 def _accumulate_direction(acc: np.ndarray, accw: np.ndarray, sub: np.ndarray,
                           sky: np.ndarray, trail_u8: np.ndarray, angle: float,
                           gap_length: int, tangent: np.ndarray,
-                          coh: np.ndarray, cancel: CancelFn | None) -> None:
+                          coh: np.ndarray, cancel: CancelFn | None,
+                          hole_ratio: float = 0.25,
+                          hole_floor: float = 0.004) -> None:
     """Add one direction's nearest-trail interpolation to the accumulators."""
     mask, M, _rw, _rh = _rotated_mask(trail_u8, angle)
     if not mask.any():
@@ -457,14 +459,15 @@ def _accumulate_direction(acc: np.ndarray, accw: np.ndarray, sub: np.ndarray,
         # bright blob between unrelated arcs.  The hole must also be darker
         # than both ends, otherwise there was no gap to fill.
         level = 0.5 * (lc + rc)
-        agree = np.all(np.abs(lc - rc) <= 0.35 * level + 0.02, axis=1)
+        agree = np.all(np.abs(lc - rc) <= 0.30 * level + 0.01, axis=1)
         hole = sub[iy, ix]
         # A real dash is a hole in a trail: it is *much* darker than both ends.
         # A gap that is only slightly darker is the lit sky between two
         # neighbouring arcs, and bridging there draws a veil of thin filaments
         # across the field (very visible near the celestial pole, where the
         # arcs crowd together).
-        dark = np.all(hole <= np.minimum(lc, rc) * 0.55 + 0.02, axis=1)
+        dark = np.all(
+            hole <= np.minimum(lc, rc) * hole_ratio + hole_floor, axis=1)
         same = agree & dark
         if not same.any():
             continue
@@ -487,6 +490,9 @@ def fill_gaps(
     auto: bool = True,
     progress: ProgressFn | None = None,
     cancel: CancelFn | None = None,
+    *,
+    hole_ratio: float = 0.25,
+    hole_floor: float = 0.004,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Close dark gaps between successive star positions along a trail.
 
@@ -603,11 +609,17 @@ def fill_gaps(
 
     acc = np.zeros((sub.shape[0], sub.shape[1], 3), np.float32)
     accw = np.zeros(sub.shape[:2], np.float32)
+    # Local trail density decides how long a bridge may be.  In an open sky a
+    # dropped frame leaves a long hole and a long bridge is correct; in a dense
+    # field the same bridge would join two neighbouring arcs and paint a veil
+    # of thin filaments (worst near the celestial pole, where every arc is
+    # parallel to its neighbour).
     angles = np.linspace(0.0, math.pi, 16, endpoint=False)
     for k, angle in enumerate(angles):
         _check_cancel(cancel)
         _accumulate_direction(acc, accw, sub, sub_sky, trail_u8, float(angle),
-                              gap_length, tangent, coh, cancel)
+                              gap_length, tangent, coh, cancel,
+                              hole_ratio, hole_floor)
         _report(progress, 0.20 + 0.65 * (k + 1) / len(angles),
                 "Bridging gaps along the trails…")
 

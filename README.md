@@ -99,9 +99,12 @@ The right-hand inspector collects:
 | Output | direct-write format and colour space for time-lapse / align-only jobs |
 
 **Methods**: *Select best pixels* (three-pass sigma clipping) is the default for
-deep-sky work; *Accumulation* averages frames; *Freeze ground* keeps the base
-frame's landscape sharp while stacking the sky; *Align only* exports aligned
-linear 16-bit TIFFs into a folder you choose when you press Stack.
+deep-sky work; *Accumulation* averages frames; *Freeze ground* stacks the sky
+while taking the landscape from the three consecutive frames nearest the
+middle of the sequence (a median over the whole sequence would average every
+position a wind-blown branch visited and leave a ghosted double edge); *Align
+only* exports aligned linear 16-bit TIFFs into a folder you choose when you
+press Stack.
 
 ### Develop
 
@@ -145,13 +148,17 @@ Star trails is a first-class mode, not a side effect of stacking:
   and amount control how much is filled. The trail mask splits sky from trails with Otsu when a dense field
   puts more than a third of the sky above the sensitivity level, so long
   exposures still get filled instead of silently skipping the pass. Both ends
-  of a bridge must match in colour and the hole must be darker than both, so
-  neighbouring arcs are never joined.
+  of a bridge must match in colour, and the hole must be *much* darker than
+  both ends: a hole that is only slightly darker is the lit sky between two
+  arcs, and filling it turns a dense field into a grey veil of filaments.
 - **Auto sky / foreground** separates the landscape from the sky with a
   temporal-median test: the median frame is compared against a sky level taken
   from the top of the frame, and only regions that reach down to the bottom
   quarter are kept as ground, with thin branches grown back out of the trunk.
-  Bright dusk foregrounds are detected too (the polarity flips). The overlay
+  Detection runs on a 2400 px copy and the boundary is then refined against
+  that frame with a guided filter, so the mask follows individual branches at
+  full resolution instead of being a soft blob. Bright dusk foregrounds are
+  detected too (the polarity flips). The overlay
   button shows the result, and manual sky-region edits always override it.
 - **Streak removal**: brush over an aircraft or satellite trail on the canvas,
   then stack again. The painted region is repaired from the other frames.

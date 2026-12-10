@@ -433,12 +433,24 @@ def _stack_freeze(
     )
     _check_cancel(cancel)
 
-    # Ground: the same group-mean pipeline, but with no alignment so the
-    # treeline stays sharp. The median across groups rejects stars that drift
-    # through branches (and hot pixels that only appear in some frames).
+    # Ground: a short block of adjacent frames, with no alignment so the
+    # treeline stays sharp.  A median over the *whole* sequence is tempting
+    # but the wind moves every branch between frames, so that median is an
+    # average of all their positions and reads as a ghosted double edge with
+    # bright rims.  Three consecutive frames keep the silhouette crisp, still
+    # reject stars drifting through the branches, and cut sensor noise by
+    # about half.
     identity = Alignment()
+    ground_count = min(3, n)
+    ground_lo = max(0, min(n // 2 - ground_count // 2, n - ground_count))
+    if ground_count < n:
+        ground_arrays = [arrays[i]
+                         for i in range(ground_lo, ground_lo + ground_count)]
+    else:
+        ground_arrays = arrays
     ground, _ = _group_median(
-        arrays, [identity] * n, groups,
+        ground_arrays, [identity] * ground_count,
+        min(groups, ground_count),
         compute_sigma=False, sky_alpha=None,
         progress=progress, cancel=cancel,
         p0=0.70, p1=0.95,
@@ -470,8 +482,8 @@ def _stack_freeze(
     stats["valid_fraction"] = float(valid.mean()) if valid.size else 0.0
     if log is not None:
         log(
-            f"Froze foreground from {n} frames "
-            f"(streaming sky, {groups} groups)."
+            f"Froze foreground from the {ground_count} frames nearest the "
+            f"middle of the sequence (streaming sky, {groups} groups)."
         )
     return out, valid, stats
 
