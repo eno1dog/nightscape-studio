@@ -260,6 +260,18 @@ def main():
         assert "1 skipped" in summary and "weighted" in summary
         print("frame report ok:", summary)
 
+        # ------------------------------------------------- combine dialog
+        from milkyway_stacker.ui.combine_dialog import CombineDialog
+        combine = CombineDialog(window)
+        assert combine.settings()["palette"] == "hoo"
+        assert set(combine.rows) == {"ha", "o3", "sii"}
+        combine.palette.setCurrentIndex(combine.palette.findData("sho"))
+        assert combine.settings()["palette"] == "sho"
+        combine.rows["ha"].set_path("/tmp/ha.tif")
+        assert combine.settings()["paths"]["ha"] == "/tmp/ha.tif"
+        combine.close()
+        print("combine dialog ok")
+
         # ------------------------------------------------------------ develop
         before = window.develop_panel.collect().adjustments("whole").exposure
         exposure = window.develop_panel._sliders["exposure"]

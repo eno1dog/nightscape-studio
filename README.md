@@ -258,6 +258,16 @@ used frames counted differently — without reading the log.
   and kept sharp in Freeze ground. Manual masks override automatic
   segmentation.
 
+### Narrowband combination
+
+**File → Combine Narrowband Masters…** (Ctrl+Shift+N) turns Hα, OIII and SII stacks
+into one linear colour image. Give it linear 16-bit TIFF or FITS masters; the
+channels are star-aligned onto Hα (a filter wheel shifts the field and
+refocusing changes the scale), each channel's sky is levelled to Hα, and the
+filters are mapped through HOO, SHO (Hubble) or HSO. Alignment and balance are
+logged, and the result opens in Develop exactly like a stack. The reference
+channel is never rescaled, so the final brightness stays anchored to Hα.
+
 ---
 
 ## Memory and performance
@@ -329,6 +339,7 @@ tests/
   test_output.py   output encoding and atomic-write tests
   test_wcs.py      FITS WCS parsing, scaling and seeded alignment tests
   test_weighting.py  inverse-variance frame weighting
+  test_narrowband.py  HOO/SHO/HSO combination and channel registration
   test_ui.py       offscreen GUI tests
 tools/
   bench_core.py    A/B runner: stack, score and develop one frame set
@@ -358,6 +369,7 @@ tools/
 .venv/bin/python tests/test_output.py
 .venv/bin/python tests/test_wcs.py
 .venv/bin/python tests/test_weighting.py
+.venv/bin/python tests/test_narrowband.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_ui.py
 .venv/bin/python -m pyflakes milkyway_stacker tests tools
 ```
@@ -442,7 +454,7 @@ is ordered by dependency. Items marked **done** are implemented and covered by
 | DSO-1b | **Deconvolution** | done | Richardson-Lucy with a Gaussian PSF, applied only to linear data, with iteration and PSF-radius controls. FWHM reduction is asserted on a synthetic star and flux is preserved. |
 | DSO-2 | **Registration quality** | partial | FITS plate solutions (TAN) are read and used to seed star matching, so a sparse or widely rotated field aligns on the first pass; a frame that still fails is retried from its nearest aligned neighbour. Missing: SIP distortion terms, a mosaic canvas larger than one frame, and explicit meridian-flip handling. |
 | DSO-3 | **Multi-session integration** | partial | Frames are weighted by inverse sky noise (1/σ² from row differences, so a gradient cannot fake the measurement), with a 16:1 cap and a per-frame multiplier reported after the stack. Still missing: per-session sky/transparency normalisation and drizzle for undersampled rigs. |
-| DSO-4 | **Narrowband** | planned | Channel combination (HOO, SHO), continuum subtraction, and per-channel alignment for filter wheels that shift focus. |
+| DSO-4 | **Narrowband** | partial | **File → Combine Narrowband Masters…** reads Hα/OIII/SII masters, star-aligns them (filter wheels shift the field and refocusing changes the scale), levels each sky to Hα, and maps the filters onto RGB with HOO, SHO or HSO. Still missing: continuum subtraction (needs a matching broadband channel) and a filter-wheel shift model that also corrects rotation. |
 | DSO-5 | **Rejection tuned for DSO** | partial | Sigma clipping already rejects satellites and cosmic rays. Still missing: local normalisation before clipping, FWHM-weighted rejection, and a per-frame weight map instead of one scalar. |
 | DSO-6 | **Sensor defects in linear data** | partial | Hot pixels are mapped from the master dark and repaired with a 3×3 median; whole stuck columns and rows are detected separately and rebuilt by interpolating their clean neighbours (a median cannot fix a one-pixel-wide line). Still missing: adaptive debanding and amp-glow modelling. |
 | DSO-7 | **Export and interchange** | done | FITS read/write (8/16/32-bit, BZERO, WCS keywords preserved), 32-bit float FITS output, linear 16-bit TIFF with a linear transfer tag, and a linear JPG/PNG refusal so a tone curve cannot be faked by the format. |

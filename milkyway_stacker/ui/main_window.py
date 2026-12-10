@@ -54,6 +54,13 @@ from ..develop import (
 from ..export import encode_video, save_image, save_sequence, video_available
 from ..imageops import preview_from_linear, resize, resize_to_max, to_float
 from ..mask import SkyMask
+from ..narrowband import (
+    CHANNEL_NAMES,
+    PALETTES,
+    CombineError,
+    combine_narrowband,
+    preview_of,
+)
 from ..output import format_extension
 from ..pipeline import StackJob, StackResult
 from ..rawio import decode_image
@@ -62,6 +69,7 @@ from ..samples import ensure_samples
 from ..segmentation import segmentation_overlay
 from ..sequence import iter_sequence
 from .canvas import ImageCanvas
+from .combine_dialog import CombineDialog
 from .develop_panel import DevelopPanel
 from .export_dialog import ExportDialog
 from .filelist import FileListPanel
@@ -716,6 +724,12 @@ class MainWindow(QMainWindow):
         file_menu.addAction(save_recipe)
         file_menu.addSeparator()
 
+        combine = QAction("Combine Narrowband Masters…", self)
+        combine.setShortcut(QKeySequence("Ctrl+Shift+N"))
+        combine.triggered.connect(self._combine_narrowband)
+        file_menu.addAction(combine)
+        file_menu.addSeparator()
+
         export = QAction("Export…", self)
         export.setShortcut(QKeySequence("Ctrl+E"))
         export.triggered.connect(self._export)
@@ -929,6 +943,8 @@ class MainWindow(QMainWindow):
         blend = stack.get("blend")
         if blend:
             bits.append(str(blend))
+        if stack.get("palette"):
+            bits.append(str(stack["palette"]))
         if stack.get("weighted"):
             bits.append(
                 f"weighted {stack['weight_min']:.2f}-{stack['weight_max']:.2f}×"
@@ -1302,6 +1318,72 @@ class MainWindow(QMainWindow):
         self._worker = worker
         worker.start()
 
+    def _combine_narrowband(self):
+        """Read three filter masters, combine them and open the result."""
+        if self._busy:
+            return
+        dialog = CombineDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        opts = dialog.settings()
+        if not opts["paths"]:
+            return
+
+        def task(worker):
+            started = time.time()
+            arrays: dict[str, np.ndarray] = {}
+            for step, name in enumerate(("ha", "o3", "sii")):
+                path = opts["paths"].get(name)
+                if not path:
+                    continue
+                if worker.is_cancelled():
+                    raise InterruptedError
+                worker.report(0.05 + 0.15 * step,
+                              f"Reading {CHANNEL_NAMES.get(name, name)}…")
+                arr, info = decode_image(path)
+                if not info.get("linear") and not info.get("is_raw"):
+                    raise CombineError(
+                        f"{os.path.basename(path)} is not a linear image. "
+                        "Combine 16-bit linear TIFF or FITS masters, not a "
+                        "JPEG or display-encoded TIFF.")
+                arrays[name] = arr
+                worker.note(
+                    f"Read {CHANNEL_NAMES.get(name, name)} · "
+                    f"{arr.shape[1]}×{arr.shape[0]}")
+            if worker.is_cancelled():
+                raise InterruptedError
+            worker.report(0.58, "Aligning and combining channels…")
+            rgb, info = combine_narrowband(
+                arrays["ha"], arrays.get("o3"), arrays.get("sii"),
+                palette=opts["palette"], normalize=opts["normalize"],
+                align=opts["align"], log=worker.note,
+            )
+            del arrays
+            worker.report(0.92, "Building the preview…")
+            preview = preview_of(rgb)
+            stats = {
+                "frames_total": len(opts["paths"]),
+                "frames_used": len(opts["paths"]),
+                "failed": [],
+                "source": "narrowband",
+                "preview": False,
+                "elapsed": time.time() - started,
+                "align_model": "",
+                "wcs_frames": 0,
+                "quality": {},
+                "frames": [],
+                "stack": {
+                    "method": "narrowband",
+                    "frames": len(opts["paths"]),
+                    "palette": PALETTES[opts["palette"]].name,
+                    "channels": info.to_dict(),
+                },
+            }
+            return StackResult(preview=preview, image=rgb, stats=stats)
+
+        self.log_view.clear()
+        self._start_task("narrowband", task, "Combining narrowband channels…")
+
     def _on_done(self, result: StackResult, preview: bool):
         self._finish_worker()
         self._result = result
@@ -1326,16 +1408,20 @@ class MainWindow(QMainWindow):
         else:
             self.status_label.setText(f"Stack ready · {used}/{total} frames")
             self.log(f"Stack finished in {elapsed:.1f}s — {used}/{total} frames.")
-            self._auto_preset_for_mode()
-            self._ensure_develop_source()
-            self._history = []
-            self._history_index = -1
-            self._seed_history()
-            self._show_workspace("develop")
+            self._adopt_result(result)
         if stats.get("failed"):
             self.log("Skipped: " + ", ".join(stats["failed"]))
         self._refresh_hints()
         self._update_buttons()
+
+    def _adopt_result(self, result: StackResult):
+        """Make ``result`` the develop source and open the Develop workspace."""
+        self._auto_preset_for_mode()
+        self._ensure_develop_source()
+        self._history = []
+        self._history_index = -1
+        self._seed_history()
+        self._show_workspace("develop")
 
     def _on_failed(self, message: str):
         trace = self._worker.error_trace if self._worker is not None else ""
@@ -2172,6 +2258,17 @@ class MainWindow(QMainWindow):
         kind = self._task_kind
         self._finish_task()
         self.progress.setValue(1000)
+        if kind == "narrowband":
+            self._result = payload
+            self._adopt_result(payload)
+            palette = (payload.stats.get("stack") or {}).get("palette", "")
+            self.status_label.setText(f"Channels combined · {palette}")
+            self.log(
+                f"Combined narrowband channels ({palette}) in "
+                f"{payload.stats.get('elapsed', 0.0):.1f} s.")
+            self._refresh_hints()
+            self._update_buttons()
+            return
         if kind == "sample":
             self._on_sample_ready(payload)
             return

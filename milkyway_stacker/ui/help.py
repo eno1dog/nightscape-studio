@@ -225,6 +225,59 @@ HELP: dict[str, HelpTopic] = {
         "times, transparency or sensor temperature changed during the night. "
         "All three star-stacking methods use it; star trails blend instead.",
     ),
+    "combine.intro": HelpTopic(
+        "Combine narrowband masters",
+        "Turn Hα, OIII and SII stacks into one linear colour image.",
+        "Choose a linear 16-bit TIFF or FITS master for each filter. The "
+        "channels are star-aligned (a filter wheel shifts the sensor slightly "
+        "and refocusing changes the scale), levelled to a common sky and "
+        "mapped onto RGB. The combined image opens in Develop, where the "
+        "background is flattened and stretched like any other stack.",
+    ),
+    "combine.ha": HelpTopic(
+        "Hα master",
+        "The hydrogen-alpha stack; it is the reference channel.",
+        "Hα is the sharpest and usually the strongest narrowband channel, so "
+        "the other filters are aligned onto it. It is required by every "
+        "palette.",
+    ),
+    "combine.o3": HelpTopic(
+        "OIII master",
+        "The oxygen-III stack.",
+        "OIII traces planetary nebulae and the edges of supernova remnants; it "
+        "fills the green (and blue, in HOO) channel. Required by every "
+        "palette.",
+    ),
+    "combine.sii": HelpTopic(
+        "SII master",
+        "The sulphur-II stack, used by the Hubble palettes.",
+        "SII is often much fainter than Hα. Normalisation lifts it so its "
+        "structure is visible, and the channel balance is reported after the "
+        "combine. HOO does not use SII; only the Hubble palettes do.",
+    ),
+    "combine.palette": HelpTopic(
+        "Palette",
+        "Which filter becomes red, green and blue.",
+        "HOO is the natural two-filter look: Hα red, OIII green and blue. SHO "
+        "(Hubble) maps SII to red, Hα to green and OIII to blue. HSO swaps red "
+        "and green for a warmer Hubble variant.",
+    ),
+    "combine.align": HelpTopic(
+        "Align channels",
+        "Match the stars between filters before combining.",
+        "On by default. Filters are rarely parfocal, so refocusing changes the "
+        "focal length a little; a filter wheel can also shift the field. Star "
+        "matching solves the shift and scale, and the RMS residual is logged. "
+        "Turn it off when the masters are already registered.",
+    ),
+    "combine.normalize": HelpTopic(
+        "Normalise channel brightness",
+        "Give every filter the same sky level before mapping to RGB.",
+        "It divides each channel by its own sky median, capped at a 16:1 "
+        "correction, so a faint SII channel is not lost and the background "
+        "comes out neutral. Turn it off when you want to preserve the raw "
+        "relative brightness of the filters.",
+    ),
     "enhance.auto": HelpTopic(
         "Auto brightness",
         "Bring the stacked sky to a comfortable brightness.",
