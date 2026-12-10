@@ -200,10 +200,14 @@ def main() -> int:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         argv = sys.argv
-        sys.argv = [
+        score_args = [
             "score_stack", "--image", os.path.join(args.out, "stack_linear.tif"),
             "--out", os.path.join(args.out, "score.json"),
         ]
+        mask_path = os.path.join(args.out, "sky_alpha.tif")
+        if os.path.exists(mask_path):
+            score_args += ["--mask", mask_path]
+        sys.argv = score_args
         module.main()
         sys.argv = argv
     except Exception as exc:

@@ -115,8 +115,35 @@ def star_metrics(lum: np.ndarray, region: str) -> dict:
     }
 
 
-def streak_metric(lum: np.ndarray) -> dict:
-    """Count long, thin bright components (satellites, aircraft)."""
+def load_mask(path: str, shape: tuple[int, int]) -> np.ndarray | None:
+    """Load a saved sky mask (TIFF) resampled to ``shape``."""
+    try:
+        arr = tifffile.imread(path)
+    except Exception:
+        return None
+    arr = np.asarray(arr)
+    if arr.ndim == 3:
+        arr = arr[..., 0]
+    if arr.dtype == np.uint16:
+        arr = arr.astype(np.float32) * (1.0 / 65535.0)
+    elif arr.dtype == np.uint8:
+        arr = arr.astype(np.float32) * (1.0 / 255.0)
+    else:
+        arr = arr.astype(np.float32)
+    if arr.shape != shape:
+        if cv2 is None:
+            return None
+        arr = cv2.resize(arr, (shape[1], shape[0]), interpolation=cv2.INTER_AREA)
+    return np.clip(arr, 0.0, 1.0)
+
+
+def streak_metric(lum: np.ndarray, sky: np.ndarray | None = None) -> dict:
+    """Count long, thin bright components (satellites, aircraft).
+
+    ``sky`` (1 = sky) is optional; when given, a component only counts if it
+    lies almost entirely inside the sky, so lit tree branches and rim light on
+    the foreground cannot masquerade as satellite trails.
+    """
     hp = lum - cv2.GaussianBlur(lum, (0, 0), 2.0)
     sigma = _robust_sigma(hp)
     if sigma <= 0:
@@ -132,9 +159,16 @@ def streak_metric(lum: np.ndarray) -> dict:
         area = int(stats[i, cv2.CC_STAT_AREA])
         length = math.hypot(w, hgt)
         width = area / max(length, 1.0)
-        if length >= 200 and width <= 6.0:
-            count += 1
-            longest = max(longest, length)
+        if length < 200 or width > 6.0:
+            continue
+        if sky is not None:
+            x0, y0 = int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP])
+            piece = labels[y0:y0 + hgt, x0:x0 + w] == i
+            share = float((sky[y0:y0 + hgt, x0:x0 + w][piece] > 0.5).mean())
+            if share < 0.9:
+                continue
+        count += 1
+        longest = max(longest, length)
     return {"long_streaks": count, "longest": round(longest, 1)}
 
 
@@ -158,6 +192,8 @@ def main() -> int:
     ap.add_argument("--size", type=int, default=1200)
     ap.add_argument("--sky-top", type=float, default=0.55,
                     help="fraction of height treated as sky")
+    ap.add_argument("--mask", default="",
+                    help="optional sky mask TIFF used to reject foreground streaks")
     args = ap.parse_args()
     if cv2 is None:
         print("opencv required", file=sys.stderr)
@@ -181,12 +217,23 @@ def main() -> int:
     for name, (y0, x0) in corners.items():
         regions.append(star_metrics(lum[y0:y0 + size, x0:x0 + size], name))
 
+    sky = None
+    if args.mask and os.path.exists(args.mask):
+        sky = load_mask(args.mask, (h, w))
+
     report = {
         "image": os.path.abspath(args.image),
         "shape": [int(h), int(w)],
         "background_sigma_adu": round(background_sigma(img), 3),
         "regions": regions,
-        "streaks": streak_metric(lum),
+        # Satellites and aircraft streak across the sky; thin *lit* branches and
+        # rim light on foreground trees also look like long thin components at
+        # full resolution, so only scan the sky half of the frame and skip
+        # components that sit on the foreground mask.
+        "streaks": streak_metric(
+            lum[: int(h * args.sky_top)],
+            None if sky is None else sky[: int(h * args.sky_top)],
+        ),
     }
     text = json.dumps(report, indent=2)
     print(text)
