@@ -96,8 +96,16 @@ def auto_brightness(
     img: np.ndarray,
     alpha: np.ndarray,
     valid: np.ndarray,
-    target: float = 0.16,
+    target: float = 0.034,
 ) -> np.ndarray:
+    """Scale the sky to a display-referred brightness.
+
+    ``target`` is in **linear** light, but it is chosen so that the sRGB
+    encoding on the way out lands at ~0.20, i.e. a natural dark-sky brightness.
+    The old 0.16 linear target displayed as ~0.50 (a washed-out grey) and the
+    gain it needed clipped about 1.6 % of the frame to pure white, which is
+    irreversible.
+    """
     mask = (alpha > 0.5) & valid
     if not np.any(mask):
         mask = valid

@@ -60,9 +60,88 @@ def make_dataset(root: str):
     return paths, darks, flats
 
 
+def test_gray_alpha_tiff(tmp_root: str):
+    """A 2-channel (gray+alpha) TIFF must decode to RGB, not reach luma()."""
+    h, w = 40, 60
+    yy = np.linspace(0, 65535, h, dtype=np.uint16)[:, None]
+    gray = np.repeat(yy, w, axis=1)
+    alpha = np.full((h, w), 65535, np.uint16)
+    path = os.path.join(tmp_root, "gray_alpha.tif")
+    tifffile.imwrite(path, np.stack([gray, alpha], axis=2))
+    arr, info = decode_image(path)
+    assert arr.shape == (h, w, 3), arr.shape
+    assert arr.dtype == np.uint16
+    assert int(arr.max()) == int(gray.max())
+    print("gray+alpha tiff:", arr.shape)
+
+
+def test_memmap_cache_cleanup(tmp_root: str):
+    """A failed or cancelled load must not strand the multi-GB frame cache."""
+    import milkyway_stacker.pipeline as P
+    from milkyway_stacker.pipeline import CancelledError, PipelineError
+
+    made: list[str] = []
+    real_mkdtemp = P.tempfile.mkdtemp
+    real_memory = P._physical_memory
+
+    def tracking_mkdtemp(*args, **kwargs):
+        d = real_mkdtemp(*args, **kwargs)
+        made.append(d)
+        return d
+
+    P.tempfile.mkdtemp = tracking_mkdtemp
+    P._physical_memory = lambda: 1          # force the disk cache
+    try:
+        # one unreadable frame in the middle of a larger set
+        paths, _, _ = make_dataset(tmp_root)
+        bad = os.path.join(tmp_root, "broken.tif")
+        with open(bad, "wb") as fh:
+            fh.write(b"this is not a tiff")
+        job = StackJob(star_paths=[paths[0], paths[1], bad],
+                       base_index=0,
+                       output_path=os.path.join(tmp_root, "never.tif"),
+                       settings=StackSettings(), mask=SkyMask())
+        try:
+            run_job(job)
+        except PipelineError:
+            pass
+        else:
+            raise AssertionError("a corrupt frame did not raise PipelineError")
+        assert made, "memmap path was never exercised"
+        assert not any(os.path.exists(d) for d in made), (
+            "frame cache left behind after a failed load", made)
+
+        # and the same for a cancellation in the middle of the load
+        made.clear()
+        state = {"n": 0}
+
+        def cancel():
+            state["n"] += 1
+            return state["n"] > 1
+
+        job = StackJob(star_paths=paths, base_index=0,
+                       output_path=os.path.join(tmp_root, "cancel2.tif"),
+                       settings=StackSettings(), mask=SkyMask())
+        try:
+            run_job(job, cancel=cancel)
+        except CancelledError:
+            pass
+        else:
+            raise AssertionError("cancel did not raise CancelledError")
+        assert made, "memmap path was never exercised on cancel"
+        assert not any(os.path.exists(d) for d in made), (
+            "frame cache left behind after a cancelled load", made)
+    finally:
+        P.tempfile.mkdtemp = real_mkdtemp
+        P._physical_memory = real_memory
+    print("memmap cache cleanup: ok")
+
+
 def main():
     with tempfile.TemporaryDirectory() as root:
         paths, darks, flats = make_dataset(root)
+        test_gray_alpha_tiff(root)
+        test_memmap_cache_cleanup(root)
         out = os.path.join(root, "stacked.tif")
         mask = SkyMask(kind="gradient", line=0.72, gradient=0.08)
         settings = StackSettings(

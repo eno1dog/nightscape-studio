@@ -34,8 +34,20 @@ def to_float(arr: np.ndarray) -> np.ndarray:
 
 
 def to_u16(arr: np.ndarray) -> np.ndarray:
+    """Image -> uint16 full range.  Integer input is scaled by its own depth.
+
+    A plain ``arr * 65535`` would map every non-zero uint8 code to 65535, so
+    8-bit data has to be expanded by 257 (``0..255`` -> ``0..65535``) instead.
+    """
     if arr.dtype == np.uint16:
         return arr
+    if arr.dtype == np.uint8:
+        return arr.astype(np.uint16) * np.uint16(257)
+    if np.issubdtype(arr.dtype, np.integer):
+        maxv = float(np.iinfo(arr.dtype).max) or 1.0
+        return np.clip(
+            arr.astype(np.float32) * (65535.0 / maxv) + 0.5, 0, 65535
+        ).astype(np.uint16)
     return np.clip(arr * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
 
 

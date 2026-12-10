@@ -50,6 +50,7 @@ from ..develop import (
 from ..export import encode_video, save_image, save_sequence, video_available
 from ..imageops import preview_from_linear, resize, resize_to_max, to_float
 from ..mask import SkyMask
+from ..output import format_extension
 from ..pipeline import StackJob, StackResult
 from ..rawio import decode_image
 from ..recipe import RECIPE_FILTER, Recipe, RecipeError, default_recipe_path
@@ -1158,8 +1159,7 @@ class MainWindow(QMainWindow):
                 if not folder:
                     return
                 stem = os.path.splitext(os.path.basename(paths[0]))[0]
-                ext = ".tif" if self.stack_settings.output_format in (
-                    "tiff", "tiff8") else ".jpg"
+                ext = format_extension(self.stack_settings.output_format)
                 output_path = os.path.join(folder, f"{stem}_timelapse{ext}")
 
         job = StackJob(

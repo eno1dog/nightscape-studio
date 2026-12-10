@@ -124,6 +124,56 @@ def test_detection():
     return base
 
 
+def test_star_helpers():
+    """Vectorised centroid / stratify must match the per-star loops."""
+    from milkyway_stacker.stars import GRID_X, GRID_Y, _centroids, _stratify
+
+    rng = np.random.default_rng(4)
+    h, w = 60, 80
+    res = rng.normal(0.0, 0.01, (h, w)).astype(np.float32)
+    ys = rng.integers(0, h, 400)
+    xs = rng.integers(0, w, 400)
+    res[ys, xs] += rng.uniform(0.05, 0.6, 400)
+
+    got = _centroids(res, ys, xs)
+    offs = np.arange(-2, 3, dtype=np.float32)
+    ref = []
+    for y, x in zip(ys, xs):
+        if y < 2 or x < 2 or y >= h - 2 or x >= w - 2:
+            continue
+        win = res[y - 2:y + 3, x - 2:x + 3]
+        wt = np.clip(win, 0.0, None)
+        total = float(wt.sum())
+        if total <= 0:
+            continue
+        ref.append((x + float((wt * offs[None, :]).sum() / total),
+                    y + float((wt * offs[:, None]).sum() / total), total))
+    ref = np.asarray(ref, np.float32)
+    assert ref.shape == got.shape, (ref.shape, got.shape)
+    assert np.allclose(got, ref, atol=1e-5), float(np.abs(got - ref).max())
+
+    cand = np.stack(
+        [rng.uniform(0, w, 500), rng.uniform(0, h, 500),
+         rng.uniform(0.01, 1.0, 500)], axis=1).astype(np.float32)
+    cand = cand[np.argsort(cand[:, 2])[::-1]]
+    for n in (40, 400):
+        got = _stratify(cand, w, h, n)
+        per_cell = max(3, n // (GRID_X * GRID_Y) + 2)
+        gx = np.clip((cand[:, 0] * (GRID_X / w)).astype(int), 0, GRID_X - 1)
+        gy = np.clip((cand[:, 1] * (GRID_Y / h)).astype(int), 0, GRID_Y - 1)
+        counts = np.zeros(GRID_X * GRID_Y, int)
+        keep = np.zeros(len(cand), bool)
+        for i in range(len(cand)):
+            key = gy[i] * GRID_X + gx[i]
+            if counts[key] < per_cell:
+                counts[key] += 1
+                keep[i] = True
+        ref = cand[keep][:n]
+        assert ref.shape == got.shape, (n, ref.shape, got.shape)
+        assert np.array_equal(ref, got), n
+    print("centroid/stratify parity: ok")
+
+
 def test_similarity(base):
     target = known_similarity(base, angle_deg=1.6, tx=18, ty=-11, scale=1.006, seed=10)
     ref_stars = detect_stars(to_u16(base), max_stars=400)
@@ -239,6 +289,7 @@ def test_trails(arrays, alpha):
 
 def main():
     base = test_detection()
+    test_star_helpers()
     test_similarity(base)
     test_complex(base)
     test_lens(base)

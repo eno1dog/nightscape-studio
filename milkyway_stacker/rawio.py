@@ -55,6 +55,8 @@ def _read_tiff(path: str) -> np.ndarray:
         arr = np.transpose(arr, (1, 2, 0))
     if arr.ndim == 3 and arr.shape[2] >= 3:
         arr = arr[..., :3]
+    elif arr.ndim == 3 and arr.shape[2] == 2:  # grayscale + alpha
+        arr = np.repeat(arr[..., :1], 3, axis=2)
     elif arr.ndim == 3 and arr.shape[2] == 1:
         arr = np.repeat(arr, 3, axis=2)
     if arr.dtype == np.uint8:
@@ -127,15 +129,11 @@ def _apply_orientation(arr: np.ndarray, orientation: int) -> np.ndarray:
 
 
 _SRGB_TO_LINEAR16: np.ndarray | None = None
+_SRGB8_TO_LINEAR16: np.ndarray | None = None
 
 
-def _srgb_to_linear16(arr: np.ndarray) -> np.ndarray:
-    """sRGB-encoded uint16 still -> linear-light uint16.
-
-    A 16-bit lookup table keeps this to one gather per pixel: a 61 MP frame
-    would otherwise need two float32 temporaries and a ``power`` over 180 M
-    values, which dominates loading time for a long stills sequence.
-    """
+def _srgb16_lut() -> np.ndarray:
+    """256 KiB table mapping every 16-bit sRGB code to linear uint16."""
     global _SRGB_TO_LINEAR16
     if _SRGB_TO_LINEAR16 is None:
         x = np.arange(65536, dtype=np.float32) * (1.0 / 65535.0)
@@ -146,14 +144,42 @@ def _srgb_to_linear16(arr: np.ndarray) -> np.ndarray:
         )
         _SRGB_TO_LINEAR16 = np.clip(
             lin * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
+    return _SRGB_TO_LINEAR16
+
+
+def _srgb8_to_linear16(arr: np.ndarray) -> np.ndarray:
+    """8-bit sRGB code -> linear uint16 through a 256-entry table.
+
+    Stills decoded from JPEG are 8-bit, so gathering through the 16-bit table
+    is pure waste: it needs an intermediate uint16 copy of the whole frame.
+    Every 257th entry of the 16-bit table is the value for code ``k * 257``,
+    which is exactly ``k / 255``, so this is bit-identical to expanding first
+    and then using the full table.
+    """
+    global _SRGB8_TO_LINEAR16
+    if _SRGB8_TO_LINEAR16 is None:
+        _SRGB8_TO_LINEAR16 = np.ascontiguousarray(_srgb16_lut()[::257])
+    return _SRGB8_TO_LINEAR16[arr]
+
+
+def _srgb_to_linear16(arr: np.ndarray) -> np.ndarray:
+    """sRGB-encoded uint16 still -> linear-light uint16.
+
+    A 16-bit lookup table keeps this to one gather per pixel: a 61 MP frame
+    would otherwise need two float32 temporaries and a ``power`` over 180 M
+    values, which dominates loading time for a long stills sequence.
+    """
     data = np.asarray(arr)
     if data.dtype != np.uint16:
         data = np.clip(data, 0, 65535).astype(np.uint16)
-    return _SRGB_TO_LINEAR16[data]
+    return _srgb16_lut()[data]
 
 
 def _read_still(path: str) -> np.ndarray:
-    """Read JPEG/PNG/BMP, preserving 16-bit PNG data and EXIF rotation.
+    """Read JPEG/PNG/BMP as **linear-light uint16** RGB.
+
+    Still formats are sRGB-encoded, so the transfer curve is removed here, at
+    the door: everything downstream works in linear light.
 
     Deliberately a full decode even for previews: a reduced DCT decode is only
     ~120 ms cheaper per frame and throws away a third of the high-frequency
@@ -170,19 +196,29 @@ def _read_still(path: str) -> np.ndarray:
         except Exception:
             decoded = None
         if decoded is not None:
-            return _apply_orientation(_normalise_still(decoded), orientation)
+            if (
+                decoded.dtype == np.uint8
+                and decoded.ndim == 3
+                and decoded.shape[2] == 3
+            ):
+                rgb8 = cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB)
+                return _apply_orientation(
+                    _srgb8_to_linear16(rgb8), orientation)
+            return _apply_orientation(
+                _srgb_to_linear16(_normalise_still(decoded)), orientation)
 
     # Pillow fallback. `I;16` keeps 16-bit grayscale PNG precision.
     with Image.open(path) as im:
         if im.mode in ("I;16", "I;16B", "I;16L"):
             arr = np.repeat(np.array(im)[..., None], 3, axis=2)
-            return _apply_orientation(arr.astype(np.uint16), orientation)
+            return _apply_orientation(
+                _srgb_to_linear16(arr.astype(np.uint16)), orientation)
         if im.mode == "I":
             arr = np.clip(np.array(im), 0, 65535).astype(np.uint16)
             arr = np.repeat(arr[..., None], 3, axis=2)
-            return _apply_orientation(arr, orientation)
+            return _apply_orientation(_srgb_to_linear16(arr), orientation)
         arr = np.array(im.convert("RGB"))
-    return _apply_orientation(arr.astype(np.uint16) * 257, orientation)
+    return _apply_orientation(_srgb8_to_linear16(arr), orientation)
 
 
 def _read_raw(path: str, half_size: bool = False) -> np.ndarray:
@@ -240,10 +276,9 @@ def decode_image(
         arr = _read_tiff(path)
         israw = False
     else:
+        # ``_read_still`` already removed the sRGB transfer curve: stacking and
+        # develop math work in linear light.
         arr = _read_still(path)
-        # JPEG/PNG stills are sRGB-encoded; stacking and develop math work in
-        # linear light, so remove the transfer curve once, at the door.
-        arr = _srgb_to_linear16(arr)
         israw = False
 
     scale = 1.0

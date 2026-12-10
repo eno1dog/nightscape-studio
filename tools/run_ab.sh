@@ -2,7 +2,7 @@
 # Sequential A/B runs so the 16 GB machine never holds two full-resolution
 # stacks at once.  All deliverables land in "program test/outputs".
 #
-# Usage:  sh tools/run_ab.sh [start-step] [review|full]
+# Usage:  sh tools/run_ab.sh [start-step] [review|full] [end-step]
 #
 # The second argument is the default resolution for steps that do not name
 # their own: "review" renders at 2000 px for fast comparison, "full" keeps the
@@ -48,11 +48,13 @@ CORE="/Users/liammecklenburg/Desktop/program test/core test input"
 TRAIL="/Users/liammecklenburg/Desktop/program test/trail test input"
 
 START=${1:-1}
+END=${3:-99}
 step=0
 while IFS='|' read -r label kind src res extra; do
     [ -z "$label" ] && continue
     step=$((step + 1))
     [ "$step" -lt "$START" ] && continue
+    [ "$step" -gt "$END" ] && break
     [ "$res" = "default" ] && res=$MODE
     # shellcheck disable=SC2086
     set -- $extra

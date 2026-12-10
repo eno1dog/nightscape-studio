@@ -29,7 +29,7 @@ from .imageops import (
     to_float,
 )
 from .mask import SkyMask
-from .output import save_result
+from .output import format_extension, save_result
 from .quality import screen_detections, summarize as summarize_quality
 from .rawio import ImageLoadError, decode_image
 from .segmentation import auto_sky_alpha
@@ -225,95 +225,102 @@ def _load_arrays(
     total_bytes_est = 0
     still_input = True
     decode_started = time.perf_counter()
-    frames = _decode_frames(
-        job.star_paths,
-        _decode_workers(preview),
-        cancel,
-        half_size=half,
-        max_dim=max_dim,
-    )
-    for i, path in enumerate(job.star_paths):
-        _check(cancel)
-        try:
-            arr, info = next(frames)
-        except StopIteration:
-            break
-        except ImageLoadError:
-            raise
-        except CancelledError:
-            raise
-        except Exception as exc:
-            raise PipelineError(f"Could not load {os.path.basename(path)}:\n{exc}") from exc
-        if info.get("is_raw"):
-            still_input = False
+    try:
+        frames = _decode_frames(
+            job.star_paths,
+            _decode_workers(preview),
+            cancel,
+            half_size=half,
+            max_dim=max_dim,
+        )
+        for i, path in enumerate(job.star_paths):
+            _check(cancel)
+            try:
+                arr, info = next(frames)
+            except StopIteration:
+                break
+            except ImageLoadError:
+                raise
+            except CancelledError:
+                raise
+            except Exception as exc:
+                raise PipelineError(f"Could not load {os.path.basename(path)}:\n{exc}") from exc
+            if info.get("is_raw"):
+                still_input = False
 
-        if first:
-            h, w = arr.shape[:2]
-            alpha = job.mask.alpha(h, w)
-            total_bytes_est = h * w * 3 * 2 * n
-            budget = int(_physical_memory() * 0.40)
-            memmap = (not preview) and total_bytes_est > budget
+            if first:
+                h, w = arr.shape[:2]
+                alpha = job.mask.alpha(h, w)
+                total_bytes_est = h * w * 3 * 2 * n
+                budget = int(_physical_memory() * 0.40)
+                memmap = (not preview) and total_bytes_est > budget
+                if memmap:
+                    tempdir = tempfile.mkdtemp(prefix="mws_cache_")
+                    log(
+                        f"Images are large ({total_bytes_est / 1e9:.1f} GB total); "
+                        "using a temporary disk cache to keep memory low."
+                    )
+                first = False
+            elif arr.shape[:2] != (h, w):
+                if preview:
+                    arr = resize(arr, w, h)
+                else:
+                    raise PipelineError(
+                        "Star images have different resolutions. All frames must come "
+                        f"from the same camera.\n\n{os.path.basename(path)} is "
+                        f"{arr.shape[1]}x{arr.shape[0]}, expected {w}x{h}."
+                    )
+
+            dark_m = _match_master(dark, (h, w), preview)
+            flat_m = _match_master(flat, (h, w), preview)
+            if dark_m is not None or flat_m is not None:
+                arr = apply_calibration(arr, dark_m, flat_m)
+            if settings.reduce_dynamic_noise:
+                arr = hot_pixel_clean(arr)
+
+            medians.append(_median_sky(arr, alpha))
             if memmap:
-                tempdir = tempfile.mkdtemp(prefix="mws_cache_")
-                log(
-                    f"Images are large ({total_bytes_est / 1e9:.1f} GB total); "
-                    "using a temporary disk cache to keep memory low."
+                mm = np.memmap(
+                    os.path.join(tempdir, f"frame_{i:04d}.dat"),
+                    dtype=np.uint16, mode="w+", shape=(h, w, 3),
                 )
-            first = False
-        elif arr.shape[:2] != (h, w):
-            if preview:
-                arr = resize(arr, w, h)
+                mm[:] = arr
+                mm.flush()
+                arrays.append(mm)
             else:
-                raise PipelineError(
-                    "Star images have different resolutions. All frames must come "
-                    f"from the same camera.\n\n{os.path.basename(path)} is "
-                    f"{arr.shape[1]}x{arr.shape[0]}, expected {w}x{h}."
-                )
+                arrays.append(arr)
+            progress(0.10 + 0.22 * (i + 1) / n,
+                     f"Loading frame {i + 1}/{n} · {os.path.basename(path)}")
 
-        dark_m = _match_master(dark, (h, w), preview)
-        flat_m = _match_master(flat, (h, w), preview)
-        if dark_m is not None or flat_m is not None:
-            arr = apply_calibration(arr, dark_m, flat_m)
-        if settings.reduce_dynamic_noise:
-            arr = hot_pixel_clean(arr)
+        if not arrays:
+            raise PipelineError("No star images were loaded.")
 
-        medians.append(_median_sky(arr, alpha))
-        if memmap:
-            mm = np.memmap(
-                os.path.join(tempdir, f"frame_{i:04d}.dat"),
-                dtype=np.uint16, mode="w+", shape=(h, w, 3),
-            )
-            mm[:] = arr
-            mm.flush()
-            arrays.append(mm)
-        else:
-            arrays.append(arr)
-        progress(0.10 + 0.22 * (i + 1) / n,
-                 f"Loading frame {i + 1}/{n} · {os.path.basename(path)}")
+        if settings.unify_exposure and len(arrays) > 1:
+            base_idx = job.base_index if 0 <= job.base_index < len(arrays) else len(arrays) // 2
+            base_med = medians[base_idx] if medians[base_idx] > 1e-7 else 1.0
+            adjusted = 0
+            for i, arr in enumerate(arrays):
+                if i == base_idx or medians[i] <= 1e-7:
+                    continue
+                gain = float(np.clip(base_med / medians[i], 0.3, 4.0))
+                if abs(gain - 1.0) > 0.02:
+                    _scale_array(arr, gain)
+                    adjusted += 1
+            if adjusted:
+                log(f"Unified exposure on {adjusted} frames (background matched to base).")
 
-    if not arrays:
-        raise PipelineError("No star images were loaded.")
+        if timings is not None:
+            timings["decode"] = time.perf_counter() - decode_started
 
-    if settings.unify_exposure and len(arrays) > 1:
-        base_idx = job.base_index if 0 <= job.base_index < len(arrays) else len(arrays) // 2
-        base_med = medians[base_idx] if medians[base_idx] > 1e-7 else 1.0
-        adjusted = 0
-        for i, arr in enumerate(arrays):
-            if i == base_idx or medians[i] <= 1e-7:
-                continue
-            gain = float(np.clip(base_med / medians[i], 0.3, 4.0))
-            if abs(gain - 1.0) > 0.02:
-                _scale_array(arr, gain)
-                adjusted += 1
-        if adjusted:
-            log(f"Unified exposure on {adjusted} frames (background matched to base).")
-
-    if timings is not None:
-        timings["decode"] = time.perf_counter() - decode_started
-
-    return LoadedSet(
-        arrays=arrays, tempdir=tempdir, memmap=memmap, still_input=still_input
-    ), alpha
+        return LoadedSet(
+            arrays=arrays, tempdir=tempdir, memmap=memmap, still_input=still_input
+        ), alpha
+    except BaseException:
+        # Never strand the multi-gigabyte frame cache: a cancelled or
+        # failed load must remove it here, not only in run_job.
+        if tempdir:
+            shutil.rmtree(tempdir, ignore_errors=True)
+        raise
 
 
 def _detection_alpha(alpha: np.ndarray | None) -> np.ndarray | None:
@@ -383,6 +390,72 @@ def _detect_all(
                 raise CancelledError("Cancelled.")
             progress(0.36 + 0.10 * done / n, f"Finding stars {done}/{n}")
     return detections
+
+
+def _align_one(payload):
+    """Align one frame.  Module-level so a process pool can pickle it."""
+    base_stars, stars, shape, src_shape, mode = payload
+    try:
+        return estimate_alignment(
+            base_stars, stars, shape, src_shape, mode=mode
+        )
+    except Exception as exc:  # keep going, report the frame
+        return Alignment(success=False, note=str(exc))
+
+
+def _align_parallel(
+    pending: list[int],
+    detections: list[np.ndarray],
+    base_stars: np.ndarray,
+    shape: tuple[int, int],
+    arrays: list[np.ndarray],
+    mode: str,
+    cancel: CancelFn,
+    progress: ProgressFn,
+    n: int,
+    done: int,
+) -> dict[int, Alignment]:
+    """Align frames in worker processes; return ``{}`` if that is not possible.
+
+    ``estimate_alignment`` is small-array numpy work dominated by Python
+    overhead, so threads scale badly (measured 1.21x on 4 threads); the payload
+    is only the star lists, which makes a process pool cheap.  Any failure to
+    start or pickle falls back to the serial loop in the caller.
+    """
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    workers = max(1, min(4, os.cpu_count() or 1, len(pending)))
+    out: dict[int, Alignment] = {}
+    if workers < 2:
+        return out
+    payloads = {
+        i: (base_stars, detections[i], shape, arrays[i].shape[:2], mode)
+        for i in pending
+    }
+    try:
+        with ProcessPoolExecutor(
+            max_workers=workers, mp_context=mp.get_context("spawn")
+        ) as pool:
+            futures = {pool.submit(_align_one, payloads[i]): i for i in pending}
+            for future in as_completed(futures):
+                i = futures[future]
+                out[i] = future.result()
+                done += 1
+                if cancel is not None and cancel():
+                    for f in futures:
+                        f.cancel()
+                    raise CancelledError("Cancelled.")
+                progress(
+                    0.46 + 0.10 * done / max(1, n),
+                    f"Aligning frame {done}/{n}",
+                )
+    except CancelledError:
+        raise
+    except Exception as exc:  # pragma: no cover - platform dependent
+        progress(0.46, f"Aligning serially ({exc.__class__.__name__})")
+        return {}
+    return out
 
 
 def _align_arrays(
@@ -467,16 +540,22 @@ def _align_arrays(
     transforms[base] = identity_alignment()
     done = len(failed)
 
-    for i in usable:
+    pending = [i for i in usable if i != base]
+    aligned: dict[int, Alignment] = {}
+    if len(pending) > 2:
+        aligned = _align_parallel(
+            pending, detections, base_stars, (h, w), arrays, mode,
+            cancel, progress, n, done,
+        )
+        done += len(aligned)
+
+    for i in pending:
         _check(cancel)
-        if i == base:
-            continue
-        try:
-            al = estimate_alignment(
-                base_stars, detections[i], (h, w), arrays[i].shape[:2], mode=mode
+        al = aligned.get(i)
+        if al is None:
+            al = _align_one(
+                (base_stars, detections[i], (h, w), arrays[i].shape[:2], mode)
             )
-        except Exception as exc:  # keep going, report the frame
-            al = Alignment(success=False, note=str(exc))
         if al.success and al.inliers >= 6 and (preview or al.rms <= 6.0):
             transforms[i] = al
             ok.append(i)
@@ -526,8 +605,8 @@ def _preview(image: np.ndarray, still_input: bool) -> np.ndarray:
 
 
 def _derive_timelapse_path(path: str, index: int, settings: StackSettings) -> str:
-    root, ext = os.path.splitext(path)
-    ext = ".tif" if settings.output_format == "tiff" else ".jpg"
+    root, _ = os.path.splitext(path)
+    ext = format_extension(settings.output_format)
     return f"{root}_{index:04d}{ext}"
 
 

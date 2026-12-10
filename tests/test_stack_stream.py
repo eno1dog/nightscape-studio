@@ -9,6 +9,7 @@ import itertools
 import math
 import os
 import sys
+import tempfile
 
 import numpy as np
 
@@ -171,6 +172,94 @@ def test_sigma_missing_groups():
     assert float(corner.max()) <= glob * 1.001 + 1e-6, (corner, glob)
 
 
+def test_warp_mask_and_border():
+    """A shifted frame must report its half-covered border as invalid.
+
+    The mask is built by warping a plate of 255s with the same interpolant as
+    the image.  A nearest-neighbour mask would accept a pixel whose value is
+    half black border, and the rejection dilation would then spread that
+    border inward before the validity mask was applied.
+    """
+    from milkyway_stacker.stack import _warp_frame_u16
+
+    h, w = 40, 50
+    flat = to_u16(np.full((h, w, 3), 0.2, np.float32))
+    Hm = np.array([[1.0, 0.0, 3.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    warped, mask = _warp_frame_u16(flat, Alignment(H=Hm, kind="similarity"))
+    assert mask is not None
+    # Exactly three source columns fall outside an integer 3 px shift.
+    assert int((mask == 0).sum()) == 3 * h, int((mask == 0).sum())
+    # The optimisation in `_group_median` relies on this invariant.
+    assert not warped[mask == 0].any(), "warp wrote data outside its mask"
+    assert warped[mask == 255].min() > 0, "valid pixels were zeroed"
+
+    # An identity frame needs no mask at all.
+    _, none_mask = _warp_frame_u16(flat, Alignment())
+    assert none_mask is None
+    print("warp border mask: ok")
+
+
+def test_memmap_warp_is_bit_exact():
+    """Warping a RAM copy of a memory-mapped frame must not change a pixel."""
+    from milkyway_stacker.stack import _warp_frame_u16
+
+    rng = np.random.default_rng(3)
+    h, w = 48, 64
+    frame = (rng.random((h, w, 3)) * 65535).astype(np.uint16)
+    Hm = np.array([[1.0, 0.0, 1.5], [0.0, 1.0, -0.8], [0.0, 0.0, 1.0]])
+    al = Alignment(H=Hm, kind="similarity")
+
+    ram, ram_mask = _warp_frame_u16(frame, al)
+    with tempfile.TemporaryDirectory() as tmp:
+        mm = np.memmap(os.path.join(tmp, "f.dat"), dtype=np.uint16,
+                       mode="w+", shape=frame.shape)
+        mm[:] = frame
+        mm.flush()
+        mapped, mapped_mask = _warp_frame_u16(mm, al)
+        del mm
+    assert np.array_equal(ram, mapped), "memmap path changed pixels"
+    assert np.array_equal(ram_mask, mapped_mask)
+    print("memmap warp bit-exact: ok")
+
+
+def test_uint8_frames():
+    """8-bit input must be expanded, not saturated to white."""
+    frames, transforms = make_frames()
+    alpha = np.ones((H, W), np.float32)
+    settings = StackSettings(method="select", auto_brightness=False, hdr=False)
+
+    frames8 = [
+        np.clip(f.astype(np.float32) * (255.0 / 65535.0) + 0.5, 0, 255)
+        .astype(np.uint8)
+        for f in frames
+    ]
+    out8, _, _ = stack_images(frames8, transforms, settings, alpha)
+    out16, _, _ = stack_images(frames, transforms, settings, alpha)
+    assert out8.max() < 0.5, float(out8.max())      # would be ~1.0 if saturating
+    assert abs(float(out8.mean()) - float(out16.mean())) < 1e-3, (
+        float(out8.mean()), float(out16.mean()))
+    print("uint8 frames: ok")
+
+
+def test_freeze_valid_tracks_sky_coverage():
+    """The freeze mask must report rotated-in sky corners as invalid."""
+    frames, _ = make_frames()
+    transforms = [
+        Alignment(H=np.array([[1.0, 0.0, 5.0], [0.0, 1.0, 0.0],
+                              [0.0, 0.0, 1.0]], np.float64), kind="similarity")
+        for _ in range(N)
+    ]
+    alpha = np.ones((H, W), np.float32)
+    settings = StackSettings(method="freeze", auto_brightness=False, hdr=False)
+    out, valid, stats = stack_images(frames, transforms, settings, alpha)
+    assert out.shape == (H, W, 3) and np.isfinite(out).all()
+    assert valid.mean() < 0.999, float(valid.mean())
+    assert abs(stats["valid_fraction"] - float(valid.mean())) < 1e-6
+    assert not valid[:, -1].any(), "still reporting the shifted border as valid"
+    assert valid[:, 0].all(), "valid interior was masked out"
+    print("freeze valid mask: ok")
+
+
 def test_freeze_smoke():
     frames, transforms = make_frames()
     yy = np.arange(H, dtype=np.float32)[:, None]
@@ -187,6 +276,10 @@ def main():
     test_select()
     test_median_network()
     test_sigma_missing_groups()
+    test_warp_mask_and_border()
+    test_memmap_warp_is_bit_exact()
+    test_uint8_frames()
+    test_freeze_valid_tracks_sky_coverage()
     test_freeze_smoke()
     print("\nALL STREAMING STACK TESTS PASSED")
 

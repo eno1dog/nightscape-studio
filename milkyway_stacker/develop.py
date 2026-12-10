@@ -763,11 +763,22 @@ def _denoise(x: np.ndarray, amount: float) -> np.ndarray:
     u8 = np.clip(x * 255.0 + 0.5, 0, 255).astype(np.uint8)
     lab = cv2.cvtColor(u8, cv2.COLOR_RGB2LAB).astype(np.float32)
     light = lab[..., 0]
-    # Anything much brighter than the sky is a star core, not noise: its
-    # luminance and its colour are both written back untouched.  Blurring a
-    # star's chroma over a wide radius is what turns a dense field into purple
-    # halos at full resolution.
-    star = np.clip((light - 80.0) * (1.0 / 70.0), 0.0, 1.0)
+    # Anything much brighter than the sky is a star, not noise: its luminance
+    # and its colour are both written back untouched.  Blurring a star's chroma
+    # over a wide radius is what turns a dense field into purple halos.
+    #
+    # The threshold is measured from this image, not fixed: the old 80/150
+    # cutoff treated everything below 8-bit L=80 (sRGB 0.31) as pure noise, so
+    # the guided filter replaced the peak of every faint star -- most of a
+    # Milky Way field -- with its local mean.  Faint-star peaks are only a few
+    # sigma above the sky, so the mask has to be relative to the sky level.
+    quiet = light[::4, ::4]
+    sky = float(np.median(quiet))
+    noise = float(np.median(np.abs(quiet - sky))) * 1.4826
+    noise = max(noise, 0.75)
+    star = np.clip(
+        (light - (sky + 3.0 * noise)) * (1.0 / (9.0 * noise)), 0.0, 1.0
+    )
 
     sigma = 2.0 + strength * 0.22
     for c in (1, 2):

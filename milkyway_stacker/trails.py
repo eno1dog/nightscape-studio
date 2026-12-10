@@ -131,6 +131,9 @@ def stack_trails(
         if alpha.shape[:2] != (h, w):
             alpha = resize(alpha, w, h)
         alpha = np.clip(alpha, 0.0, 1.0)
+    # A caller-supplied mask must never turn the stack into NaN: treat a
+    # missing mask value as full sky.
+    alpha = np.nan_to_num(alpha, nan=1.0, posinf=1.0, neginf=0.0)
 
     uniform_sky = bool(np.all(alpha > 0.999))
     if not uniform_sky:
