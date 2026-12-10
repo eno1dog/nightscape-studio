@@ -966,6 +966,7 @@ class MainWindow(QMainWindow):
         self.canvas.streak_painted.connect(self._on_streak_painted)
         self.canvas.crop_changed.connect(self._on_crop_changed)
         self.canvas.point_picked.connect(self._on_point_picked)
+        self.canvas.mode_cancelled.connect(self._on_mode_cancelled)
         self.canvas.cursor_info.connect(self._on_cursor_info)
         self.canvas.message.connect(self.log)
         self.compare.changed.connect(self._canvas_compare)
@@ -1149,6 +1150,11 @@ class MainWindow(QMainWindow):
         action = getattr(self, "clipping_action", None)
         if action is not None and action.isChecked():
             action.setChecked(False)
+        if self._detail_on:
+            self._detail_on = False
+            self.detail_button.blockSignals(True)
+            self.detail_button.setChecked(False)
+            self.detail_button.blockSignals(False)
         self._update_buttons()
         self._update_tool_visibility()
 
@@ -2435,6 +2441,18 @@ class MainWindow(QMainWindow):
         self._mark_dirty()
         self.develop_settings = self.develop_panel.collect()
         self._render_timer.start(10)
+
+    def _on_mode_cancelled(self):
+        """Escape on the canvas must also release the toolbar toggles."""
+        for button in (self.crop_button, self.pick_button, self.brush_button):
+            button.blockSignals(True)
+            button.setChecked(False)
+            button.blockSignals(False)
+        if self._detail_on:
+            self.detail_button.setChecked(False)
+        if not self._busy:
+            self.status_label.setText(self._idle_status_text())
+        self._refresh_hints()
 
     def _reset_crop(self):
         self.canvas.clear_crop()

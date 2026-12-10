@@ -101,6 +101,7 @@ class ImageCanvas(QWidget):
     point_picked = Signal(float, float)  # normalized image coordinates
     cursor_info = Signal(int, int)
     message = Signal(str)
+    mode_cancelled = Signal()            # Escape cleared a canvas tool
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -724,6 +725,7 @@ class ImageCanvas(QWidget):
             self._crop_current = None
             self._update_cursor()
             self.update()
+            self.mode_cancelled.emit()
             return
         if key == Qt.Key.Key_F:
             self.zoom_fit()

@@ -716,6 +716,11 @@ def main():
         canvas.compare_toggle_requested.connect(lambda: toggles.append(True))
         QTest.keyClick(canvas, Qt.Key.Key_Space)
         assert toggles, "Space did not request a before/after toggle"
+        cancelled = []
+        canvas.mode_cancelled.connect(lambda: cancelled.append(True))
+        canvas.set_crop_mode(True)
+        QTest.keyClick(canvas, Qt.Key.Key_Escape)
+        assert cancelled and canvas.crop_mode() is False
         before = canvas.scale()
         QTest.keyClick(canvas, Qt.Key.Key_Plus)
         assert canvas.scale() > before
