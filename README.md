@@ -94,7 +94,7 @@ The right-hand inspector collects:
 | --- | --- |
 | Stack | **Deep sky / Star trails**, method, sigma clip |
 | Trails | six blend modes, comet tails, tail length, fade, align trail frames, gap filling (auto length, sensitivity, amount), auto sky/foreground, overlay, streak brush |
-| Align + sky | distortion model (off / lens / complex), sky region editor, reduce dynamic noise, unify exposure, homogenize flats |
+| Align + sky | alignment model (rotation / lens / complex / off), sky region editor, reduce dynamic noise, unify exposure, homogenize flats |
 | Enhance | auto brightness, HDR tone mapping, light-pollution removal (deep / uneven) with strength and IAA, star light enhancement, merge pixels |
 | Output | direct-write format and colour space for time-lapse / align-only jobs |
 
@@ -108,7 +108,9 @@ linear 16-bit TIFFs into a folder you choose when you press Stack.
 Develop is non-destructive and always works on a proxy preview, with full
 resolution applied only at export. Controls are grouped into:
 
-- **Presets** — Neutral, Milky Way, Star Trails, Deep Sky.
+- **Presets** — Neutral, Milky Way, Star Trails, Deep Sky. A finished stack
+  selects the preset that matches its mode (Star Trails after a trail stack,
+  Milky Way after a deep-sky stack) unless you already edited Develop.
 - **Target** — whole image, sky or foreground, with a feather radius and mask
   editing. Sky and foreground each keep independent adjustments.
 - **Light** — exposure, contrast, highlights, shadows, whites, blacks.
@@ -139,9 +141,12 @@ Star trails is a first-class mode, not a side effect of stacking:
 - **Gap filling** bridges the gaps between star positions. *Detect gap length*
   measures inter-frame star displacement automatically; sensitivity and amount
   control how much is filled.
-- **Auto sky / foreground** separates the landscape from the sky using temporal
-  variance and edge refinement. The overlay button shows the result, and manual
-  sky-region edits always override it.
+- **Auto sky / foreground** separates the landscape from the sky with a
+  temporal-median test: the median frame is compared against a sky level taken
+  from the top of the frame, and only regions that reach down to the bottom
+  quarter are kept as ground, with thin branches grown back out of the trunk.
+  Bright dusk foregrounds are detected too (the polarity flips). The overlay
+  button shows the result, and manual sky-region edits always override it.
 - **Streak removal**: brush over an aircraft or satellite trail on the canvas,
   then stack again. The painted region is repaired from the other frames.
 
@@ -198,9 +203,15 @@ darks/flats, unmarked horizon, missing ffmpeg) with a one-click action.
   They are averaged, optionally homogenized, and divided out to correct
   vignetting and dust shadows.
 - **Alignment** is detected and solved in-house: star detection, triangle
-  matching and RANSAC. Similarity (rotation + scale + translation) is the
-  default; homography handles complex perspective; a radial `k1` fit handles
-  ordinary wide lenses.
+  matching and RANSAC. **Rotation** is the default and is the right model for a
+  fixed tripod: it solves the true rotation of the sky about the lens axis
+  through an intrinsic matrix (`K R K⁻¹`) with a fitted focal length, which
+  stays sub-pixel even when the field turns several degrees over the sequence.
+  **Similarity** is a rotation/scale/shift fit for tracked mounts, **lens** adds
+  a radial `k1` term for very wide glass, **complex** is a full homography for
+  irregular distortion, and **off** trusts a locked-off camera.
+- Every alignment reports its residual; frames whose star match is too weak are
+  skipped and counted instead of silently dragging the stack.
 - The **sky region** can be a horizon boundary, a boundary with a soft gradient,
   or an irregular brush mask. Everything outside it is excluded from alignment
   and kept sharp in Freeze ground. Manual masks override automatic
@@ -210,17 +221,24 @@ darks/flats, unmarked horizon, missing ffmpeg) with a one-click action.
 
 ## Memory and performance
 
-- Full-resolution frames are processed in tiles, so very large stacks do not
-  need to fit in RAM at once.
-- When the estimated image set exceeds roughly 40 % of physical memory, frames
-  are written to a temporary disk cache automatically.
+- Stacks stream: two passes over the frames, tiles in RAM, group means and a
+  group median instead of a full cube, so a 200-frame full-resolution stack
+  never holds every aligned frame at once.
+- When the estimated image set exceeds roughly 40 % of physical memory, decoded
+  frames go to a temporary disk cache automatically (`mws_cache_*`) and the
+  second pass reads them back instead of re-decoding.
 - **Preview** decodes half-size copies of at most a handful of evenly spaced
   frames and never writes output. It is the fastest way to check alignment,
   exposure and the sky mask.
-- Develop renders a proxy and debounces slider changes; the full-resolution
-  render happens once at export.
-- A 6-frame 6000 × 4000 RAW stack typically finishes well under a minute on
-  Apple silicon. Complex distortion, auto segmentation and gap filling are the
+- Develop renders a proxy and debounces slider changes. The calibration stages
+  (background, sky neutralisation, SCNR, star-core repair) are cached between
+  slider moves, so a Light or Colour drag costs about 0.35 s at 1400 px instead
+  of 0.7 s; the full-resolution render happens once at export.
+- Measured on an M-series laptop (16 GB): 65 full-resolution 9504 × 6336 frames
+  through Deep sky + Freeze ground take about 8 minutes at 8.8 GB peak RSS, and
+  192 frames about 21 minutes. Star trails skips alignment, so the same 65
+  frames blend in under 4 minutes. A 6-frame 6000 × 4000 RAW stack typically
+  finishes well under a minute; complex distortion and gap filling are the
   slower options.
 
 ---
@@ -252,10 +270,19 @@ tests/
   test_core.py     alignment and stacking unit tests
   test_pipeline.py end-to-end disk-based pipeline test
   test_trails.py   trail blends, segmentation, gaps and streaks
+  test_trails_gap.py  gap detection and filling
   test_develop.py  developer maths, presets and white balance
   test_export.py   still, sequence, video and sample generation
+  test_quality.py  star sharpness / streak scoring checks
+  test_stack_stream.py  streaming stack and memmap cache
+  test_align_rotation.py  fixed-tripod rotation model
   test_ui.py       offscreen GUI tests
 tools/
+  bench_core.py    A/B runner: stack, score and develop one frame set
+  score_stack.py   star FWHM / elongation / satellite-streak scoring
+  compare_runs.py  markdown comparison table from finished runs
+  render_master.py re-develop a saved linear master at full resolution
+  run_ab.sh        sequential A/B passes for both frame sets
   make_icon.py     renders assets/AppIcon.icns
   build_app.py     builds the double-clickable .app bundle
   launcher.c       tiny native bundle launcher
@@ -267,11 +294,35 @@ tools/
 .venv/bin/python tests/test_core.py
 .venv/bin/python tests/test_pipeline.py
 .venv/bin/python tests/test_trails.py
+.venv/bin/python tests/test_trails_gap.py
 .venv/bin/python tests/test_develop.py
 .venv/bin/python tests/test_export.py
+.venv/bin/python tests/test_quality.py
+.venv/bin/python tests/test_stack_stream.py
+.venv/bin/python tests/test_align_rotation.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_ui.py
 .venv/bin/python -m pyflakes milkyway_stacker tests tools
 ```
+
+### Benchmarking a real frame set
+
+`tools/bench_core.py` runs one complete job (align, stack, segment, score,
+develop) and writes `stack_linear.tif`, `sky_alpha.tif`, `develop_full.jpg`,
+`score.json`, `summary.json` and `run.log` into an output folder:
+
+```sh
+PYTHONPATH=. .venv/bin/python tools/bench_core.py \
+    --src "/path/to/frames" --out _runs/bench/my_run \
+    --mode stars --method freeze --review-dim 2000
+
+PYTHONPATH=. .venv/bin/python tools/compare_runs.py \
+    --run old-core=_runs/bench/old_core \
+    --run new-core=_runs/bench/new_core --out _runs/bench/compare.md
+```
+
+`tools/run_ab.sh [start-step] [review|full]` chains the four deliverable runs
+(deep sky and trails, on the core and trail frame sets) plus the baseline passes
+without ever holding two full-resolution stacks in memory at once.
 
 ---
 
