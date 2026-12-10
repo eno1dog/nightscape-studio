@@ -409,6 +409,12 @@ QPushButton[flat="true"]:disabled {{
     background: transparent;
     border-color: transparent;
 }}
+QPushButton:focus, QToolButton:focus {{
+    border-color: {ACCENT};
+}}
+QPushButton[flat="true"]:focus {{
+    border-color: {ACCENT_DARK};
+}}
 QPushButton[tool="true"] {{
     background: transparent;
     border: 1px solid transparent;

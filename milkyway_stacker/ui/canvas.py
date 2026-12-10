@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -64,9 +64,37 @@ def _clamp(value: float, low: float, high: float) -> float:
     return low if value < low else high if value > high else value
 
 
+def clipping_overlay(rgb: np.ndarray,
+                     low: int = 2, high: int = 253) -> np.ndarray:
+    """RGBA mask that paints crushed shadows blue and blown highlights red.
+
+    ``rgb`` is the display-referred 8-bit image the canvas already shows, so
+    the warning describes what the viewer would call clipping.  The mask is
+    display-only and never reaches an export.
+    """
+    arr = np.asarray(rgb)
+    if arr.ndim == 2:
+        arr = np.repeat(arr[..., None], 3, axis=2)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return np.zeros((0, 0, 4), dtype=np.uint8)
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    rgb8 = arr[..., :3]
+    out = np.zeros(rgb8.shape[:2] + (4,), dtype=np.uint8)
+    # Highlights flag any saturated channel (a blown red channel still ruins
+    # the colour).  Shadows only flag pixels that are black in every channel,
+    # otherwise a normal night-sky background would be painted solid blue.
+    shadow = rgb8.max(axis=2) <= low
+    highlight = (rgb8 >= high).any(axis=2)
+    out[shadow] = (70, 130, 255, 150)
+    out[highlight] = (255, 70, 70, 150)
+    return out
+
+
 class ImageCanvas(QWidget):
     zoom_changed = Signal(float)
     compare_changed = Signal(str)
+    compare_toggle_requested = Signal()
     streak_painted = Signal(object)      # uint8 mask or None
     crop_changed = Signal(object)        # normalized [x0,y0,x1,y1] or None
     point_picked = Signal(float, float)  # normalized image coordinates
@@ -76,13 +104,22 @@ class ImageCanvas(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("canvas")
-        self.setMinimumSize(520, 360)
+        # The window's minimum is 1080 px wide; a 520 px canvas made that
+        # impossible once the rails were counted, so the centre column used to
+        # clip at the very size the window advertised.
+        self.setMinimumSize(380, 260)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("Image preview")
+        self.setAccessibleDescription(
+            "Stacked or developed image. Space compares before and after, "
+            "F fits, Z shows 100%, + and - zoom, arrow keys pan.")
 
         self._after: QImage | None = None
         self._before: QImage | None = None
+        self._clipping = False
+        self._clip_image: QImage | None = None
         self._overlay: QImage | None = None
         self._overlay_opacity = 0.55
         self._show_overlay = True
@@ -128,6 +165,7 @@ class ImageCanvas(QWidget):
         old_size = self._after.size() if self._after is not None else QSize()
         self._after = _rgb_image(after)
         self._before = _rgb_image(before)
+        self._rebuild_clipping()
         if detail:
             self._detail_short = detail
         if self._after is None:
@@ -147,6 +185,7 @@ class ImageCanvas(QWidget):
         self._after = None
         self._before = None
         self._overlay = None
+        self._clip_image = None
         self._strokes.clear()
         self._current = None
         self._crop = None
@@ -184,6 +223,26 @@ class ImageCanvas(QWidget):
     def show_overlay(self) -> bool:
         return self._show_overlay
 
+    # ------------------------------------------------------------- clipping
+    def set_clipping(self, flag: bool):
+        self._clipping = bool(flag)
+        self._rebuild_clipping()
+        self.update()
+
+    def clipping(self) -> bool:
+        return self._clipping
+
+    def _rebuild_clipping(self):
+        if not self._clipping or self._after is None:
+            self._clip_image = None
+            return
+        image = self._after.convertToFormat(QImage.Format.Format_RGBA8888)
+        w, h = image.width(), image.height()
+        raw = np.frombuffer(image.constBits(), dtype=np.uint8)
+        stride = image.bytesPerLine()
+        rgb = raw.reshape(h, stride)[:, :w * 4].reshape(h, w, 4)[..., :3]
+        self._clip_image = _rgba_image(clipping_overlay(rgb))
+
     # ------------------------------------------------------------------ zoom
     def _fit_scale(self) -> float:
         if self._after is None:
@@ -197,6 +256,9 @@ class ImageCanvas(QWidget):
 
     def scale(self) -> float:
         return self._fit_scale() if self._fit else self._zoom
+
+    def is_fit(self) -> bool:
+        return bool(self._fit)
 
     def zoom_fit(self):
         self._fit = True
@@ -218,6 +280,15 @@ class ImageCanvas(QWidget):
 
     def zoom_out(self):
         self._zoom_to(self.scale() / 1.25)
+
+    def _nudge(self, dx: float, dy: float):
+        if self._after is None:
+            return
+        if self._fit:
+            self._zoom = self.scale()
+            self._fit = False
+        self._pan += QPointF(dx, dy)
+        self.update()
 
     def _zoom_to(self, target: float, anchor: QPointF | None = None):
         if self._after is None:
@@ -480,6 +551,20 @@ class ImageCanvas(QWidget):
         self._zoom_to(self.scale() * factor, event.position())
         event.accept()
 
+    def event(self, event):  # noqa: N802 - Qt API
+        # A trackpad pinch arrives as a native gesture on macOS rather than
+        # as wheel events, so it needs its own path to zoom around the fingers.
+        if (event.type() == QEvent.Type.NativeGesture
+                and self._after is not None):
+            try:
+                if event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
+                    self._zoom_to(self.scale() * (1.0 + float(event.value())),
+                                  event.position())
+                    return True
+            except AttributeError:
+                pass
+        return super().event(event)
+
     def mousePressEvent(self, event):  # noqa: N802 - Qt API
         if self._after is None:
             return
@@ -624,8 +709,34 @@ class ImageCanvas(QWidget):
         if key == Qt.Key.Key_F:
             self.zoom_fit()
             return
-        if key in (Qt.Key.Key_1, Qt.Key.Key_0):
+        if key == Qt.Key.Key_0:
+            self.zoom_fit()
+            return
+        if key in (Qt.Key.Key_1, Qt.Key.Key_Z):
             self.zoom_actual()
+            return
+        if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self.zoom_in()
+            return
+        if key == Qt.Key.Key_Minus:
+            self.zoom_out()
+            return
+        if key == Qt.Key.Key_Space:
+            if self._before is not None:
+                self.compare_toggle_requested.emit()
+            return
+        step = 20.0 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 80.0
+        if key == Qt.Key.Key_Left:
+            self._nudge(step, 0.0)
+            return
+        if key == Qt.Key.Key_Right:
+            self._nudge(-step, 0.0)
+            return
+        if key == Qt.Key.Key_Up:
+            self._nudge(0.0, step)
+            return
+        if key == Qt.Key.Key_Down:
+            self._nudge(0.0, -step)
             return
         super().keyPressEvent(event)
 
@@ -659,6 +770,9 @@ class ImageCanvas(QWidget):
             painter.restore()
         else:
             painter.drawImage(rect, self._after)
+
+        if self._clip_image is not None:
+            painter.drawImage(rect, self._clip_image)
 
         if self._overlay is not None and self._show_overlay:
             painter.setOpacity(self._overlay_opacity)
@@ -762,6 +876,17 @@ class ImageCanvas(QWidget):
         painter.setPen(QPen(QColor(ACCENT), 1.3))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(crop_rect)
+        if self._crop_mode and crop_rect.width() > 24 and crop_rect.height() > 24:
+            # Rule-of-thirds guides: the horizon and the Milky Way core are
+            # easier to place against them than against a blank rectangle.
+            painter.setPen(QPen(QColor(255, 255, 255, 80), 1))
+            for fraction in (1.0 / 3.0, 2.0 / 3.0):
+                x = crop_rect.left() + crop_rect.width() * fraction
+                y = crop_rect.top() + crop_rect.height() * fraction
+                painter.drawLine(QPointF(x, crop_rect.top()),
+                                 QPointF(x, crop_rect.bottom()))
+                painter.drawLine(QPointF(crop_rect.left(), y),
+                                 QPointF(crop_rect.right(), y))
         if self._crop_mode:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(ACCENT))

@@ -222,6 +222,36 @@ used frames counted differently — without reading the log.
 
 ---
 
+## Interface and shortcuts
+
+The window is designed to stay out of the photograph's way: graphite rails, a
+single sand accent, and collapsible inspector sections. The **Stack** and
+**Develop** workspaces share one canvas, so moving between them never changes
+the picture under your cursor.
+
+- **Canvas keys.** `Space` shows the image before the develop edits, `F` fits,
+  `Z` (or `1`) shows 100%, `+`/`−` zoom, arrows pan (Shift for fine steps), and
+  `Esc` leaves the active tool. `C` starts a crop, `K` picks a neutral sky
+  patch, and `B` arms the streak brush in trails mode. Pinch to zoom works on a
+  trackpad, and right-clicking the image offers the same commands.
+- **Clipping warning.** `View → Clipping Warning` (or `J` in Develop) paints
+  blown highlights red and crushed shadows blue. It is display-only.
+- **Reopen Last Session** restores the light, dark, flat and bias lists and the
+  chosen base frame after a restart.
+- **Keyboard Shortcuts** in the Help menu (⌘/ or Ctrl+/) lists every binding.
+- **Frame report** can also be opened from **View**, and exports to CSV or the
+  clipboard.
+- Hovering any control shows the same wording as its ⓘ card, and every
+  icon-only button has a screen-reader name.
+
+The full audit — measured layout pressure, contrast ratios, tooltips and a
+comparison with PixInsight, Siril, Astro Pixel Processor, Sequator and
+StarStaX — is in [`docs/UI_AUDIT.md`](docs/UI_AUDIT.md). Re-run the structural
+checks with `PYTHONPATH=. QT_QPA_PLATFORM=offscreen .venv/bin/python
+tools/audit_ui.py`.
+
+---
+
 ## Calibration and alignment
 
 - **Darks** should match the light frames' exposure, ISO and sensor temperature.
@@ -347,6 +377,7 @@ tools/
   score_stack.py   star FWHM / elongation / satellite-streak scoring
   compare_runs.py  markdown comparison table from finished runs
   render_master.py re-develop a saved linear master at full resolution
+  audit_ui.py      headless layout, tooltip and accessible-name audit
   run_ab.sh        sequential A/B passes for both frame sets
   make_icon.py     renders assets/AppIcon.icns
   build_app.py     builds the double-clickable .app bundle

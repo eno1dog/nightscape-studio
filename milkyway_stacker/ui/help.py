@@ -364,7 +364,24 @@ HELP: dict[str, HelpTopic] = {
         "Zoom and pan",
         "Inspect stars at 100% or fit the whole frame.",
         "Scroll to zoom around the pointer, drag to pan, and double-click to "
-        "toggle between fit and 100%.",
+        "toggle between fit and 100%. Keyboard: + and - zoom, F fits, Z (or 1) "
+        "shows 100%, and the arrow keys nudge the view. Right-click for the "
+        "same commands without leaving the image.",
+    ),
+    "canvas.clipping": HelpTopic(
+        "Clipping warning",
+        "Paint blown highlights red and crushed shadows blue.",
+        "A display-only check for lost detail. Red pixels are at or above 100% "
+        "and blue pixels are at or below zero; both are unrecoverable in the "
+        "export. Adjust highlights, whites, shadows or exposure until the "
+        "coloured areas shrink. The warning is never baked into a file.",
+    ),
+    "app.shortcuts": HelpTopic(
+        "Keyboard shortcuts",
+        "A complete list of the keys that speed up a session.",
+        "Space toggles before/after, F fits the frame, Z shows 100%, + and - "
+        "zoom, and the arrow keys pan. In Develop, J turns the clipping warning "
+        "on and off. Esc leaves the active tool.",
     ),
     "canvas.mask": HelpTopic(
         "Sky overlay",
@@ -677,6 +694,19 @@ HELP: dict[str, HelpTopic] = {
 }
 
 # ------------------------------------------------------------------ registry
+def help_tooltip(topic: str, fallback: str = "") -> str:
+    """Hover text for a control, using the same words as its help card."""
+    info = HELP.get(topic)
+    if info is None:
+        return fallback
+    return f"{info.title}\n{info.summary}"
+
+
+def help_accessible_name(topic: str, fallback: str = "") -> str:
+    info = HELP.get(topic)
+    return info.title if info is not None else fallback
+
+
 _visible = True
 _buttons: "weakref.WeakSet[HelpButton]" = weakref.WeakSet()
 _cards: list["HelpCard"] = []
@@ -710,9 +740,11 @@ class HelpButton(QToolButton):
         self.setText("i")
         self.setObjectName("helpButton")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedSize(17, 17)
+        self.setFixedSize(19, 19)
         if info is not None:
             self.setToolTip(f"{info.title}\n{info.summary}")
+            self.setAccessibleName(f"Help: {info.title}")
+            self.setAccessibleDescription(info.summary)
         self.clicked.connect(self._open)
         _buttons.add(self)
         self.setVisible(_visible)

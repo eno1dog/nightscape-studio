@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .help import HelpButton
+from .help import HelpButton, help_tooltip
 from .theme import ACCENT, ACCENT_DARK, ACCENT_SOFT, BG, BORDER, BORDER_SOFT, MUTED, PANEL, PANEL_ALT, TEXT, TEXT_DIM
 
 
@@ -226,6 +226,8 @@ class Section(QFrame):
                                   QSizePolicy.Policy.Fixed)
         self._title = title.upper()
         self.header.clicked.connect(self._toggle)
+        self.header.setAccessibleName(f"{title} section")
+        self.header.setToolTip(f"Show or hide {title.lower()}")
         head.addWidget(self.header, 1)
         if topic:
             head.addWidget(HelpButton(topic))
@@ -284,6 +286,9 @@ class ComboField(QWidget):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo.setSizePolicy(QSizePolicy.Policy.Expanding,
                                  QSizePolicy.Policy.Fixed)
+        self.combo.setAccessibleName(label)
+        if topic:
+            self.combo.setToolTip(help_tooltip(topic, label))
         self.set_options(options, tips)
         self.combo.currentIndexChanged.connect(self._emit)
         row.addWidget(self.combo, 1)
@@ -356,6 +361,7 @@ class SliderField(QWidget):
         self.reset_button = QToolButton()
         self.reset_button.setText("↺")
         self.reset_button.setToolTip("Reset to default")
+        self.reset_button.setAccessibleName(f"Reset {label}")
         self.reset_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reset_button.setFixedSize(18, 18)
         self.reset_button.clicked.connect(self.reset)
@@ -372,12 +378,19 @@ class SliderField(QWidget):
         self.value_box.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.value_box.setKeyboardTracking(False)
         self.value_box.setFixedWidth(66)
+        self.value_box.setAccessibleName(label)
+        self.value_box.setToolTip(f"{label}: type an exact value")
         self.value_box.editingFinished.connect(self._from_box)
         top.addWidget(self.value_box, 0)
         outer.addLayout(top)
 
         self.slider = _NoWheelSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 1000)
+        self.slider.setSingleStep(10)
+        self.slider.setPageStep(50)
+        self.slider.setAccessibleName(f"{label} slider")
+        if topic:
+            self.slider.setToolTip(help_tooltip(topic, label))
         bipolar = self.minimum < 0.0 < self.maximum
         neutral = ((0.0 - self.minimum) / (self.maximum - self.minimum)
                    if self.maximum > self.minimum else 0.5)
@@ -459,6 +472,9 @@ class ToggleField(QWidget):
         row.setSpacing(5)
         self.check = QCheckBox(label)
         self.check.setChecked(checked)
+        self.check.setAccessibleName(label)
+        if topic:
+            self.check.setToolTip(help_tooltip(topic, label))
         self.check.toggled.connect(self._emit)
         row.addWidget(self.check, 1)
         if topic:
@@ -494,6 +510,9 @@ class SegmentedControl(QWidget):
             button.setProperty("segment", True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setMinimumWidth(button.sizeHint().width())
+            button.setAccessibleName(label)
+            if topic:
+                button.setToolTip(help_tooltip(topic, label))
             button.clicked.connect(lambda _=False, k=key: self._selected(k))
             self._group.addButton(button)
             self._buttons[key] = button
@@ -540,6 +559,9 @@ class ToneCurve(QWidget):
         self.setMinimumHeight(150)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setAccessibleName("Tone curve")
+        self.setAccessibleDescription(
+            "Drag the control points to shape the luminance curve.")
         self._points: list[list[float]] = [[0.0, 0.0], [1.0, 1.0]]
         self._drag = -1
         self._hover = -1
@@ -728,6 +750,9 @@ class HistogramView(QWidget):
         self.setMinimumHeight(78)
         self.setMaximumHeight(96)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName("Histogram")
+        self.setAccessibleDescription(
+            "Red, green, blue and luminance distribution of the developed image.")
         self._data: dict[str, np.ndarray] = {}
 
     def set_histogram(self, data: dict | None):
@@ -811,6 +836,9 @@ def small_button(text: str, tooltip: str = "", flat: bool = True) -> QPushButton
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     if tooltip:
         button.setToolTip(tooltip)
+        button.setAccessibleName(tooltip.splitlines()[0])
+    else:
+        button.setAccessibleName(text.replace("&", "").strip())
     return button
 
 

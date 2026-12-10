@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -78,6 +79,7 @@ from .gallery import FrameGallery
 from .help import set_help_visible
 from .hints import Hint, collect_hints
 from .mask_editor import edit_mask
+from .shortcuts import ShortcutsDialog
 from .stack_panel import StackPanel
 from .theme import ACCENT, MUTED, OK, WARN, brand_pixmap
 from .widgets import (
@@ -97,6 +99,24 @@ HINT_ACTIONS = {
     "choose_output": "Export…",
 }
 HINT_COLORS = {"warn": WARN, "info": "#7fb4ff", "tip": OK}
+
+
+def format_eta(seconds: float) -> str:
+    """Short, glanceable 'time left' text for the action bar."""
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if not np.isfinite(value) or value < 0:
+        return ""
+    total = int(round(value))
+    if total < 60:
+        return f"~{total}s left"
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f"~{minutes}:{secs:02d} left"
+    hours, minutes = divmod(minutes, 60)
+    return f"~{hours}:{minutes:02d}:{secs:02d} left"
 
 
 class HintBar(QFrame):
@@ -123,17 +143,21 @@ class HintBar(QFrame):
         self.action_button = QPushButton("Fix")
         self.action_button.setProperty("flat", True)
         self.action_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.action_button.setToolTip("Apply the suggested fix")
+        self.action_button.setAccessibleName("Apply the suggested fix")
         self.action_button.clicked.connect(self._trigger_action)
         self.more_button = QPushButton("")
         self.more_button.setProperty("flat", True)
         self.more_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.more_button.setToolTip("Show the next hint")
+        self.more_button.setAccessibleName("Next hint")
         self.more_button.clicked.connect(self._next)
         self.close_button = QPushButton("✕")
         self.close_button.setProperty("flat", True)
         self.close_button.setFixedSize(22, 22)
         self.close_button.setStyleSheet("padding: 0px; font-size: 11px;")
         self.close_button.setToolTip("Dismiss hints")
+        self.close_button.setAccessibleName("Dismiss hints")
         self.close_button.clicked.connect(self.hide)
         row.addWidget(self.dot, 0)
         row.addWidget(self.text, 1)
@@ -246,6 +270,9 @@ class MainWindow(QMainWindow):
         self._bar_timer.timeout.connect(self._update_tool_visibility)
         self._bar_width = -1
 
+        self._job_started = 0.0
+        self._job_eta: float | None = None
+
         self._build_ui()
         self._build_menus()
         self._connect()
@@ -253,6 +280,7 @@ class MainWindow(QMainWindow):
         self._refresh_hints()
         self._update_buttons()
         self._restore_window_state()
+        self._update_title()
 
     def _settings_store(self) -> QSettings:
         return QSettings("Nightscape Studio", "Nightscape Studio")
@@ -363,6 +391,7 @@ class MainWindow(QMainWindow):
         self.help_button.setChecked(True)
         self.help_button.setFixedSize(28, 28)
         self.help_button.setToolTip("Show or hide every ⓘ explanation button")
+        self.help_button.setAccessibleName("Show help buttons")
         self.help_button.toggled.connect(set_help_visible)
         row.addWidget(self.help_button)
 
@@ -370,13 +399,14 @@ class MainWindow(QMainWindow):
         self.export_button = QPushButton("Export…")
         self.export_button.setProperty("secondary", True)
         self.export_button.setToolTip("Export the finished image, a sequence or a movie")
+        self.export_button.setAccessibleName("Export")
         self.export_button.clicked.connect(self._export)
         row.addWidget(self.export_button)
         return bar
 
     def _build_left_column(self) -> QWidget:
         column = QWidget()
-        column.setMinimumWidth(272)
+        column.setMinimumWidth(248)
         layout = QVBoxLayout(column)
         layout.setContentsMargins(0, 0, 4, 0)
         layout.setSpacing(9)
@@ -456,7 +486,7 @@ class MainWindow(QMainWindow):
             row.addWidget(widget)
         self.zoom_label = QLabel("100%")
         self.zoom_label.setObjectName("zoomReadout")
-        self.zoom_label.setMinimumWidth(38)
+        self.zoom_label.setMinimumWidth(58)
         self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row.addWidget(self.zoom_label)
         self.zoom_help = HelpButton("canvas.zoom")
@@ -484,6 +514,7 @@ class MainWindow(QMainWindow):
         self.brush_button.setProperty("flat", True)
         self.brush_button.setCheckable(True)
         self.brush_button.setToolTip("Paint an aircraft or satellite streak to remove")
+        self.brush_button.setShortcut(QKeySequence("B"))
         self.brush_button.clicked.connect(self._toggle_brush)
         row.addWidget(self.brush_button)
         self.brush_help = HelpButton("canvas.streaks")
@@ -501,6 +532,7 @@ class MainWindow(QMainWindow):
         self.crop_button.setProperty("flat", True)
         self.crop_button.setCheckable(True)
         self.crop_button.setToolTip("Drag a crop rectangle on the canvas")
+        self.crop_button.setShortcut(QKeySequence("C"))
         self.crop_button.clicked.connect(self._toggle_crop)
         row.addWidget(self.crop_button)
         self.crop_help = HelpButton("canvas.crop")
@@ -510,6 +542,7 @@ class MainWindow(QMainWindow):
         self.pick_button.setProperty("flat", True)
         self.pick_button.setCheckable(True)
         self.pick_button.setToolTip("Click a neutral sky patch for white balance")
+        self.pick_button.setShortcut(QKeySequence("K"))
         self.pick_button.clicked.connect(self._start_pick)
         row.addWidget(self.pick_button)
         self.pick_help = HelpButton("canvas.pick")
@@ -535,7 +568,7 @@ class MainWindow(QMainWindow):
 
     def _build_right_column(self) -> QWidget:
         wrapper = QWidget()
-        wrapper.setMinimumWidth(304)
+        wrapper.setMinimumWidth(288)
         wrapper.setMaximumWidth(446)
         outer = QVBoxLayout(wrapper)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -614,10 +647,12 @@ class MainWindow(QMainWindow):
         self.preview_button.setProperty("flat", True)
         self.preview_button.setToolTip(
             "Fast stack of a few frames (no files written)")
+        self.preview_button.setAccessibleName("Preview stack")
         self.stack_button = QPushButton("Stack")
         self.stack_button.setProperty("accent", True)
         self.stack_button.setToolTip(
             "Run the full-resolution stack, then develop and export")
+        self.stack_button.setAccessibleName("Stack at full resolution")
         self.preview_button.clicked.connect(lambda: self._start(preview=True))
         self.stack_button.clicked.connect(lambda: self._start(preview=False))
         stack_row.addWidget(self.preview_button)
@@ -652,9 +687,11 @@ class MainWindow(QMainWindow):
         self.progress.setMinimumWidth(150)
         self.progress.setMaximumWidth(280)
         self.progress.setVisible(False)
+        self.progress.setAccessibleName("Job progress")
         row.addWidget(self.progress)
-        self.status_label = QLabel("")
+        self.status_label = ElidedLabel("")
         self.status_label.setObjectName("subtitle")
+        self.status_label.setAccessibleName("Status")
         self.status_label.setMinimumWidth(190)
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight
                                        | Qt.AlignmentFlag.AlignVCenter)
@@ -664,6 +701,7 @@ class MainWindow(QMainWindow):
         self.details_button.setProperty("flat", True)
         self.details_button.setCheckable(True)
         self.details_button.setToolTip("Show the processing log")
+        self.details_button.setAccessibleName("Processing log")
         self.details_button.toggled.connect(self._toggle_details)
         self.report_button = small_button(
             "Frame report",
@@ -685,6 +723,10 @@ class MainWindow(QMainWindow):
         title.setObjectName("sectionTitle")
         head.addWidget(title)
         head.addStretch(1)
+        copy = small_button("Copy", "Copy the log to the clipboard")
+        copy.clicked.connect(
+            lambda: QApplication.clipboard().setText(self.log_view.toPlainText()))
+        head.addWidget(copy)
         clear = small_button("Clear", "Clear the log")
         clear.clicked.connect(lambda: self.log_view.clear())
         head.addWidget(clear)
@@ -712,6 +754,20 @@ class MainWindow(QMainWindow):
         flats = QAction("Add Flat Frames…", self)
         flats.triggered.connect(self._pick_flats)
         file_menu.addAction(flats)
+        bias = QAction("Add Bias Frames…", self)
+        bias.triggered.connect(self._pick_bias)
+        file_menu.addAction(bias)
+        folder = QAction("Add Light Folder…", self)
+        folder.setShortcut(QKeySequence("Ctrl+Shift+A"))
+        folder.triggered.connect(self._pick_folder)
+        file_menu.addAction(folder)
+        file_menu.addSeparator()
+
+        self.reopen_action = QAction("Reopen Last Session", self)
+        self.reopen_action.setShortcut(QKeySequence("Ctrl+Shift+R"))
+        self.reopen_action.triggered.connect(self._reopen_last_session)
+        self.reopen_action.setEnabled(bool(self._stored_paths("session/lights")))
+        file_menu.addAction(self.reopen_action)
         file_menu.addSeparator()
 
         open_recipe = QAction("Open Recipe…", self)
@@ -763,6 +819,17 @@ class MainWindow(QMainWindow):
         actual.setShortcut(QKeySequence("Ctrl+1"))
         actual.triggered.connect(self._zoom_actual)
         view_menu.addAction(actual)
+        self.report_action = QAction("Frame Report…", self)
+        self.report_action.triggered.connect(self._show_frame_report)
+        self.report_action.setEnabled(False)
+        view_menu.addAction(self.report_action)
+        self.clipping_action = QAction("Clipping Warning", self)
+        self.clipping_action.setCheckable(True)
+        self.clipping_action.setShortcut(QKeySequence("J"))
+        self.clipping_action.setToolTip(
+            "Paint blown highlights red and crushed shadows blue")
+        self.clipping_action.toggled.connect(self._set_clipping)
+        view_menu.addAction(self.clipping_action)
         stack_ws = QAction("Stack Workspace", self)
         stack_ws.setShortcut(QKeySequence("Ctrl+2"))
         stack_ws.triggered.connect(lambda: self._show_workspace("stack"))
@@ -776,6 +843,8 @@ class MainWindow(QMainWindow):
         details.setCheckable(True)
         details.toggled.connect(self.details_button.setChecked)
         view_menu.addAction(details)
+        self.details_action = details
+        self.details_button.toggled.connect(details.setChecked)
         help_action = QAction("Show Help Buttons", self)
         help_action.setCheckable(True)
         help_action.setChecked(True)
@@ -784,6 +853,11 @@ class MainWindow(QMainWindow):
         self.help_action = help_action
 
         help_menu = bar.addMenu("&Help")
+        keys = QAction("Keyboard Shortcuts", self)
+        keys.setShortcut(QKeySequence("Ctrl+/"))
+        keys.triggered.connect(self._show_shortcuts)
+        help_menu.addAction(keys)
+        help_menu.addSeparator()
         quick = QAction("Quick Start", self)
         quick.triggered.connect(self._quick_start)
         help_menu.addAction(quick)
@@ -810,6 +884,7 @@ class MainWindow(QMainWindow):
         self.stack_panel.output_changed.connect(self._on_output_changed)
         self.stack_panel.edit_mask_requested.connect(self._edit_sky_mask)
         self.stack_panel.clear_streaks_requested.connect(self._clear_streaks)
+        self.stack_panel.reset_requested.connect(self._reset_stack_settings)
 
         self.develop_panel.changed.connect(self._on_develop_changed)
         self.develop_panel.preset_applied.connect(self._on_preset_applied)
@@ -822,6 +897,9 @@ class MainWindow(QMainWindow):
 
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
         self.canvas.compare_changed.connect(self._on_compare_changed)
+        self.canvas.compare_toggle_requested.connect(self._toggle_quick_compare)
+        self.canvas.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.canvas.customContextMenuRequested.connect(self._canvas_menu)
         self.canvas.streak_painted.connect(self._on_streak_painted)
         self.canvas.crop_changed.connect(self._on_crop_changed)
         self.canvas.point_picked.connect(self._on_point_picked)
@@ -988,8 +1066,18 @@ class MainWindow(QMainWindow):
         self._update_history_ui()
         self.develop_panel.setEnabled(False)
         self.develop_export_button.setEnabled(False)
+        action = getattr(self, "clipping_action", None)
+        if action is not None and action.isChecked():
+            action.setChecked(False)
         self._update_buttons()
         self._update_tool_visibility()
+
+    def _reset_stack_settings(self):
+        self.stack_settings = StackSettings()
+        self.stack_panel.set_settings(self.stack_settings)
+        self.stack_panel.set_mask_label(self.mask)
+        self._on_stack_changed()
+        self._status("Stack settings reset to defaults")
 
     def _on_stack_changed(self):
         self.stack_settings = self.stack_panel.collect()
@@ -1037,6 +1125,12 @@ class MainWindow(QMainWindow):
         self.develop_export_button.setEnabled(has_result and not busy)
         self.report_button.setEnabled(
             has_result and not busy and bool(self._result.stats.get("frames")))
+        report_action = getattr(self, "report_action", None)
+        if report_action is not None:
+            report_action.setEnabled(self.report_button.isEnabled())
+        clipping_action = getattr(self, "clipping_action", None)
+        if clipping_action is not None:
+            clipping_action.setEnabled(has_result)
         self.workspace_toggle.setEnabled(not busy)
         self.brush_button.setEnabled(
             not busy and self._workspace == "stack"
@@ -1113,6 +1207,69 @@ class MainWindow(QMainWindow):
             self, "Add flat frames", "", FILTER_IMAGES)
         if paths:
             self.flat_panel.add_paths(paths)
+
+    def _pick_bias(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add bias frames", "", FILTER_IMAGES)
+        if paths:
+            self.bias_panel.add_paths(paths)
+
+    def _pick_folder(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "Add every light frame in a folder")
+        if not folder:
+            return
+        added = self.gallery.add_paths([folder])
+        if not added:
+            QMessageBox.information(
+                self, APP_NAME,
+                "No new supported images were found in that folder "
+                "(duplicates are skipped).")
+
+    # ------------------------------------------------------------- session
+    def _stored_paths(self, key: str) -> list[str]:
+        value = self._settings_store().value(key, [])
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, (list, tuple)):
+            return []
+        return [str(p) for p in value if os.path.isfile(str(p))]
+
+    def _save_session(self):
+        """Remember the file list so a long project survives a restart."""
+        store = self._settings_store()
+        lights = self.gallery.paths()
+        if lights:
+            store.setValue("session/lights", lights)
+            store.setValue("session/base", int(self.gallery.base_index()))
+        else:
+            store.remove("session/lights")
+            store.remove("session/base")
+        store.setValue("session/darks", self.dark_panel.paths())
+        store.setValue("session/flats", self.flat_panel.paths())
+        store.setValue("session/bias", self.bias_panel.paths())
+
+    def _reopen_last_session(self):
+        if self._busy:
+            return
+        lights = self._stored_paths("session/lights")
+        if not lights:
+            self._status("No previous session to reopen")
+            return
+        self.gallery.add_paths(lights)
+        self.dark_panel.add_paths(self._stored_paths("session/darks"))
+        self.flat_panel.add_paths(self._stored_paths("session/flats"))
+        self.bias_panel.add_paths(self._stored_paths("session/bias"))
+        base = self._settings_store().value("session/base", -1)
+        try:
+            base = int(base)
+        except (TypeError, ValueError):
+            base = -1
+        if 0 <= base < self.gallery.count():
+            self.gallery.set_base_index(base)
+        self._on_gallery_changed()
+        self._status(f"Reopened {self.gallery.count()} frames")
+        self.log(f"Reopened last session: {self.gallery.count()} frames.")
 
     # ------------------------------------------------------------------ sample
     def _open_sample(self):
@@ -1445,6 +1602,12 @@ class MainWindow(QMainWindow):
 
     def _set_running(self, running: bool):
         self._busy = running
+        if running:
+            self._job_started = time.monotonic()
+            self._job_eta = None
+        else:
+            self._job_started = 0.0
+            self._job_eta = None
         for widget in (self.gallery, self.calibration_tabs,
                        self.stack_panel):
             widget.setEnabled(not running)
@@ -1477,8 +1640,21 @@ class MainWindow(QMainWindow):
         self.log("Cancelling — finishing the current step…")
 
     def _on_progress(self, frac: float, message: str):
-        self.progress.setValue(int(round(np.clip(frac, 0.0, 1.0) * 1000)))
-        self.status_label.setText(message)
+        frac = float(np.clip(frac, 0.0, 1.0))
+        self.progress.setValue(int(round(frac * 1000)))
+        eta = ""
+        if self._job_started > 0.0 and 0.03 <= frac < 0.999:
+            elapsed = time.monotonic() - self._job_started
+            if elapsed >= 2.0:
+                estimate = elapsed * (1.0 - frac) / frac
+                if self._job_eta is not None:
+                    # Phase changes make the instantaneous rate jumpy; keep
+                    # the read-out calm instead of flickering every frame.
+                    estimate = 0.7 * self._job_eta + 0.3 * estimate
+                self._job_eta = estimate
+                eta = format_eta(estimate)
+        self.status_label.setText(f"{message} · {eta}" if eta else message)
+        self.status_label.setToolTip(message)
 
     def _status(self, message: str, timeout: int = 0):
         """Show a short status message in the action bar."""
@@ -1500,6 +1676,14 @@ class MainWindow(QMainWindow):
         if not rows:
             return
         FrameReportDialog(rows, self).exec()
+
+    def _show_shortcuts(self):
+        ShortcutsDialog(self).exec()
+
+    def _set_clipping(self, checked: bool):
+        self.canvas.set_clipping(bool(checked) and self.canvas.has_image())
+        if checked and self._workspace == "develop":
+            self.canvas.setFocus()
 
     def _set_help(self, checked: bool):
         set_help_visible(bool(checked))
@@ -1951,7 +2135,8 @@ class MainWindow(QMainWindow):
         self.canvas.zoom_out()
 
     def _on_zoom_changed(self, scale: float):
-        self.zoom_label.setText(f"{scale * 100:.0f}%")
+        prefix = "Fit " if self.canvas.is_fit() else ""
+        self.zoom_label.setText(f"{prefix}{scale * 100:.0f}%")
 
     def _on_cursor_info(self, x: int, y: int):
         self.cursor_label.setText(f"x {x}  y {y}")
@@ -1962,6 +2147,43 @@ class MainWindow(QMainWindow):
             self.canvas.set_show_before(True)
         elif mode == "off":
             self.canvas.set_show_before(False)
+
+    def _toggle_quick_compare(self):
+        """Space shows the before image, like holding a proof in Lightroom."""
+        if not self.canvas.has_image():
+            return
+        mode = "off" if self.canvas.compare_mode() != "off" else "toggle"
+        self.compare.set_key(mode)
+        self._canvas_compare(mode)
+
+    def _canvas_menu(self, position):
+        """Right-click menu for the gestures that have no visible button."""
+        if self.canvas.paint_mode() != "none":
+            return
+        if not self.canvas.has_image():
+            return
+        menu = QMenu(self)
+        menu.addAction("Fit to window", self._zoom_fit)
+        menu.addAction("Actual size (100%)", self._zoom_actual)
+        if self.canvas.compare_mode() != "off" or self._workspace == "develop":
+            label = ("Show after" if self.canvas.compare_mode() != "off"
+                     else "Show before")
+            menu.addAction(label, self._toggle_quick_compare)
+        develop = self._workspace == "develop" and self._result is not None
+        if develop:
+            menu.addSeparator()
+            crop = menu.addAction("Crop…", lambda: self.crop_button.click())
+            crop.setCheckable(True)
+            crop.setChecked(self.crop_button.isChecked())
+            pick = menu.addAction("Pick neutral sky…",
+                                  lambda: self.pick_button.click())
+            pick.setCheckable(True)
+            pick.setChecked(self.pick_button.isChecked())
+            clip = menu.addAction("Clipping warning", self._set_clipping)
+            clip.setCheckable(True)
+            clip.setChecked(bool(self.clipping_action.isChecked()))
+            clip.setEnabled(self.clipping_action.isEnabled())
+        menu.exec(self.canvas.mapToGlobal(position))
 
     def _on_compare_changed(self, mode: str):
         self.compare.set_key(mode)
@@ -1979,7 +2201,10 @@ class MainWindow(QMainWindow):
         label = APP_NAME
         if self._recipe_path:
             label = f"{APP_NAME} — {os.path.basename(self._recipe_path)}"
-        self.setWindowTitle(label + (" *" if self._recipe_dirty else ""))
+        self.setWindowTitle(label + "[*]")
+        # Qt renders [*] as the platform's modified marker (a dot in the
+        # close button on macOS) instead of a trailing asterisk.
+        self.setWindowModified(bool(self._recipe_dirty))
 
     def _maybe_save_recipe(self) -> bool:
         """Offer to keep unsaved recipe edits.  False means "cancel".
@@ -2419,6 +2644,7 @@ class MainWindow(QMainWindow):
         if not self._maybe_save_recipe():
             event.ignore()
             return
+        self._save_session()
         self._save_window_state()
         event.accept()
 

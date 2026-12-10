@@ -18,15 +18,19 @@ import numpy as np
 import tifffile
 from PIL import Image
 
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog
 
 import milkyway_stacker.ui.main_window as mw
 from milkyway_stacker.config import ExportSettings
 from milkyway_stacker.mask import SkyMask
 from milkyway_stacker.recipe import Recipe, RecipeError
+from milkyway_stacker.ui.canvas import ImageCanvas, clipping_overlay
 from milkyway_stacker.ui.help import help_visible
-from milkyway_stacker.ui.main_window import MainWindow
+from milkyway_stacker.ui.main_window import MainWindow, format_eta
 from milkyway_stacker.ui.mask_editor import MaskEditorDialog
+from milkyway_stacker.ui.shortcuts import ShortcutsDialog
 from milkyway_stacker.ui.theme import apply_theme
 from tests.test_pipeline import make_dataset
 
@@ -488,6 +492,86 @@ def main():
         window.develop_panel.set_crop(None)
         window._render_timer.stop()
         print("crop frame mapping ok")
+
+        # ----------------------------------------------------- shell polish
+        window.resize(1080, 700)
+        spin(app, 0.15)
+        # The advertised minimum window must actually fit its own content.
+        assert window.minimumSizeHint().width() <= 1080, \
+            window.minimumSizeHint().toTuple()
+        assert window.canvas.width() >= 320, window.canvas.size().toTuple()
+        window.resize(1420, 900)
+        spin(app)
+        assert format_eta(45) == "~45s left"
+        assert format_eta(125) == "~2:05 left"
+        assert format_eta(3725) == "~1:02:05 left"
+        assert format_eta(-1) == "" and format_eta(float("nan")) == ""
+        print("responsive shell ok")
+
+        # Field widgets carry the same words as their help card, so a hover
+        # or a screen reader gets an explanation without hunting for the ⓘ.
+        assert panel.method.combo.toolTip()
+        assert panel.method.combo.accessibleName() == "Method"
+        assert panel.noise.check.toolTip()
+        assert panel.noise.check.accessibleName() == "Reduce dynamic noise"
+        assert panel.sigma.slider.accessibleName() == "Sigma clip slider"
+        assert panel.mode._buttons["stars"].accessibleName() == "Deep sky"
+        print("control accessibility ok")
+
+        # ---------------------------------------------------------- shortcuts
+        sheet = ShortcutsDialog(window)
+        assert sheet.row_count() >= 20
+        assert [g for g, _ in sheet.groups] == ["Files", "Canvas", "Develop",
+                                                "Workspace"]
+        sheet.close()
+        print("shortcut sheet ok")
+
+        # ------------------------------------------------------- canvas keys
+        canvas = ImageCanvas()
+        canvas.resize(420, 320)
+        canvas.show()
+        base = np.full((120, 160, 3), 0.4, dtype=np.float32)
+        canvas.set_images(base, base * 0.6)
+        toggles = []
+        canvas.compare_toggle_requested.connect(lambda: toggles.append(True))
+        QTest.keyClick(canvas, Qt.Key.Key_Space)
+        assert toggles, "Space did not request a before/after toggle"
+        before = canvas.scale()
+        QTest.keyClick(canvas, Qt.Key.Key_Plus)
+        assert canvas.scale() > before
+        QTest.keyClick(canvas, Qt.Key.Key_0)
+        assert abs(canvas.scale() - before) < 1e-6
+        canvas.set_clipping(True)
+        assert canvas.clipping() and canvas._clip_image is not None
+        canvas.set_clipping(False)
+        canvas.close()
+
+        clip = np.full((8, 8, 3), 40, dtype=np.uint8)
+        clip[0, 0] = 0
+        clip[1, 1] = 255
+        mask = clipping_overlay(clip)
+        assert tuple(mask[0, 0]) == (70, 130, 255, 150), mask[0, 0]
+        assert tuple(mask[1, 1]) == (255, 70, 70, 150), mask[1, 1]
+        assert mask[4, 4, 3] == 0
+        print("canvas keys and clipping ok")
+
+        # ---------------------------------------------------- last session
+        store = QSettings(os.path.join(root, "settings.ini"),
+                          QSettings.Format.IniFormat)
+        original_store = window._settings_store
+        window._settings_store = lambda: store
+        saved_base = window.gallery.base_index()
+        window._save_session()
+        window.gallery.clear()
+        assert window.gallery.count() == 0
+        window._reopen_last_session()
+        spin(app, 0.2)
+        assert window.gallery.count() == 6
+        assert window.gallery.base_index() == saved_base
+        assert window.bias_panel.count() == 0
+        window._settings_store = original_store
+        window._update_buttons()
+        print("last session ok")
 
         # ------------------------------------------------- help topic wiring
         from milkyway_stacker.ui.help import HELP, HelpButton

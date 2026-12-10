@@ -55,6 +55,7 @@ class StackPanel(QScrollArea):
     output_changed = Signal()
     edit_mask_requested = Signal()
     clear_streaks_requested = Signal()
+    reset_requested = Signal()
 
     def __init__(self, settings: StackSettings | None = None, parent=None):
         super().__init__(parent)
@@ -75,6 +76,16 @@ class StackPanel(QScrollArea):
         layout.addWidget(self._build_align())
         layout.addWidget(self._build_enhance())
         layout.addWidget(self._build_output())
+
+        footer = QHBoxLayout()
+        footer.setSpacing(6)
+        reset = small_button(
+            "Reset stack settings",
+            "Return every stacking option to its recommended default")
+        reset.clicked.connect(self.reset_requested.emit)
+        footer.addWidget(reset)
+        footer.addStretch(1)
+        layout.addLayout(footer)
         layout.addStretch(1)
 
         self._connect()
