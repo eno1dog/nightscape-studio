@@ -182,6 +182,9 @@ class StackPanel(QScrollArea):
         self.noise = ToggleField(
             "Reduce dynamic noise", "align.noise", self.settings.reduce_dynamic_noise)
         section.add(self.noise)
+        self.wcs = ToggleField(
+            "Use FITS plate solution", "align.wcs", self.settings.wcs_align)
+        section.add(self.wcs)
         self.unify = ToggleField(
             "Unify exposure", "align.unify", self.settings.unify_exposure)
         section.add(self.unify)
@@ -264,7 +267,7 @@ class StackPanel(QScrollArea):
             combo.changed.connect(self._changed)
         for toggle in (
             self.trail_comet, self.trail_align, self.gap_fill, self.gap_auto,
-            self.auto_segment, self.show_mask, self.noise, self.unify,
+            self.auto_segment, self.show_mask, self.noise, self.wcs, self.unify,
             self.homogenize, self.auto_brightness, self.hdr, self.iaa,
             self.enhance_stars, self.merge_pixels, self.timelapse,
         ):
@@ -376,6 +379,7 @@ class StackPanel(QScrollArea):
         self.distortion.set_key(
             settings.align_model or _legacy_model(settings.distortion))
         self.noise.setChecked(settings.reduce_dynamic_noise)
+        self.wcs.setChecked(settings.wcs_align)
         self.unify.setChecked(settings.unify_exposure)
         self.homogenize.setChecked(settings.homogenize_flats)
         self.auto_brightness.setChecked(settings.auto_brightness)
@@ -423,6 +427,7 @@ class StackPanel(QScrollArea):
             auto_brightness=False if trails else self.auto_brightness.isChecked(),
             hdr=False if trails else self.hdr.isChecked(),
             reduce_dynamic_noise=self.noise.isChecked(),
+            wcs_align=self.wcs.isChecked(),
             unify_exposure=self.unify.isChecked(),
             homogenize_flats=self.homogenize.isChecked(),
             distortion={"lens": "lens", "complex": "complex"}.get(

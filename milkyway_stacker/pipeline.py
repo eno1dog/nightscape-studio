@@ -20,6 +20,7 @@ from .calibration import (
     build_master_bias,
     build_master_dark,
     build_master_flat,
+    column_defect_map,
     cosmetic_correct,
     dark_scale as dark_scale_for,
     hot_pixel_map,
@@ -38,6 +39,7 @@ from .imageops import (
 )
 from .mask import SkyMask
 from .output import format_extension, save_result
+from .wcs import Wcs, homography as wcs_homography
 from .quality import screen_detections, summarize as summarize_quality
 from .rawio import ImageLoadError, decode_image
 from .segmentation import auto_sky_alpha
@@ -94,6 +96,7 @@ class LoadedSet:
     source_kind: str = "raw"
     paths: list[str] = field(default_factory=list)
     failed_paths: list[str] = field(default_factory=list)
+    wcs: list = field(default_factory=list)
 
     def cleanup(self):
         if self.memmap:
@@ -258,9 +261,11 @@ def _load_arrays(
     medians: list[float] = []
     loaded_paths: list[str] = []
     failed_paths: list[str] = []
+    frame_wcs: list = []
     alpha = None
     scale_cache: dict[tuple[float | None, float | None], float] = {}
     defects = None
+    lines = None
 
     total_bytes_est = 0
     saw_raw = False
@@ -297,6 +302,7 @@ def _load_arrays(
             else:
                 saw_still = True
 
+            scale_x = scale_y = 1.0
             if first:
                 h, w = arr.shape[:2]
                 alpha = job.mask.alpha(h, w)
@@ -312,6 +318,9 @@ def _load_arrays(
                 first = False
             elif arr.shape[:2] != (h, w):
                 if preview:
+                    src_h, src_w = arr.shape[:2]
+                    scale_x = w / float(src_w)
+                    scale_y = h / float(src_h)
                     arr = resize(arr, w, h)
                 else:
                     raise PipelineError(
@@ -319,6 +328,28 @@ def _load_arrays(
                         f"from the same camera.\n\n{os.path.basename(path)} is "
                         f"{arr.shape[1]}x{arr.shape[0]}, expected {w}x{h}."
                     )
+
+            # A plate solution is only useful if it describes the array the
+            # star detector sees.  The decoder (and, in a preview, the
+            # different-size resize above) may already have shrunk the frame,
+            # so scale the header solution by the final array / header pixel
+            # ratio.  ``arr`` is final at this point.
+            solution = None
+            header = info.get("fits_header") if isinstance(info, dict) else None
+            if header and getattr(settings, "wcs_align", True):
+                solution = Wcs.from_header(header)
+                if solution is not None:
+                    try:
+                        hdr_w = float(header.get("NAXIS1") or 0)
+                        hdr_h = float(header.get("NAXIS2") or 0)
+                    except (TypeError, ValueError):
+                        hdr_w = hdr_h = 0.0
+                    if hdr_w > 0 and hdr_h > 0:
+                        fx = arr.shape[1] / hdr_w
+                        fy = arr.shape[0] / hdr_h
+                        if abs(fx - 1.0) > 1e-6 or abs(fy - 1.0) > 1e-6:
+                            solution = solution.scaled(fx, fy)
+            frame_wcs.append(solution)
 
             dark_m = _match_master(dark, (h, w), preview)
             flat_m = _match_master(flat, (h, w), preview)
@@ -352,8 +383,15 @@ def _load_arrays(
                     if defects.size and defects.any():
                         log(f"Found {int(np.count_nonzero(defects))} hot pixels "
                             "in the master dark; repairing them.")
-                if defects is not None and defects.size:
-                    arr = cosmetic_correct(arr, defects)
+                    lines = column_defect_map(dark_m)
+                    n_cols = int(np.count_nonzero(lines.all(axis=0)))
+                    n_rows = int(np.count_nonzero(lines.all(axis=1)))
+                    if n_cols or n_rows:
+                        log(f"Repairing {n_cols} hot column(s) and "
+                            f"{n_rows} hot row(s) from the master dark.")
+                if (defects is not None and defects.size) or (
+                        lines is not None and lines.any()):
+                    arr = cosmetic_correct(arr, defects, lines=lines)
             if settings.reduce_dynamic_noise:
                 arr = hot_pixel_clean(arr)
 
@@ -415,6 +453,7 @@ def _load_arrays(
             source_kind=source_kind,
             paths=loaded_paths,
             failed_paths=failed_paths,
+            wcs=frame_wcs,
         ), alpha
     except BaseException:
         # Never strand the multi-gigabyte frame cache: a cancelled or
@@ -519,10 +558,10 @@ def _detect_all(
 
 def _align_one(payload):
     """Align one frame.  Module-level so a process pool can pickle it."""
-    base_stars, stars, shape, src_shape, mode = payload
+    base_stars, stars, shape, src_shape, mode, seed = payload
     try:
         return estimate_alignment(
-            base_stars, stars, shape, src_shape, mode=mode
+            base_stars, stars, shape, src_shape, mode=mode, seed_H=seed
         )
     except Exception as exc:  # keep going, report the frame
         return Alignment(success=False, note=str(exc))
@@ -539,6 +578,7 @@ def _align_parallel(
     progress: ProgressFn,
     n: int,
     done: int,
+    seeds: dict[int, np.ndarray] | None = None,
 ) -> dict[int, Alignment]:
     """Align frames in worker processes; return ``{}`` if that is not possible.
 
@@ -554,8 +594,10 @@ def _align_parallel(
     out: dict[int, Alignment] = {}
     if workers < 2:
         return out
+    seeds = seeds or {}
     payloads = {
-        i: (base_stars, detections[i], shape, arrays[i].shape[:2], mode)
+        i: (base_stars, detections[i], shape, arrays[i].shape[:2], mode,
+            seeds.get(i))
         for i in pending
     }
     try:
@@ -596,6 +638,7 @@ def _align_arrays(
     log: LogFn,
     cancel: CancelFn,
     timings: dict | None = None,
+    wcs_list: list | None = None,
 ):
     n = len(arrays)
     max_dim = 1200 if preview else int(getattr(settings, "max_detect_dim", 2000))
@@ -618,10 +661,11 @@ def _align_arrays(
         timings["detect"] = time.perf_counter() - detect_started
     align_started = time.perf_counter()
 
-    quality: list = []
-    usable = list(range(n))
+    # Always score the frames: screening can be off while the report still
+    # wants to say which frames were thin or dim.
+    screened, quality = screen_detections(detections, base)
+    usable = screened if getattr(settings, "quality_screen", True) else list(range(n))
     if getattr(settings, "quality_screen", True):
-        usable, quality = screen_detections(detections, base)
         info = summarize_quality(quality)
         if info["skipped"]:
             log(
@@ -668,12 +712,27 @@ def _align_arrays(
     transforms[base] = identity_alignment()
     done = len(failed)
 
+    # ---- plate-solution seeds ------------------------------------------------
+    seeds: dict[int, np.ndarray] = {}
+    if wcs_list and base < len(wcs_list) and wcs_list[base] is not None:
+        for i in usable:
+            if i == base or i >= len(wcs_list) or wcs_list[i] is None:
+                continue
+            H = wcs_homography(wcs_list[base], wcs_list[i], (h, w))
+            if H is not None:
+                seeds[i] = H
+        if seeds:
+            log(
+                f"Using the FITS plate solution to seed {len(seeds)} of "
+                f"{len(usable) - 1} frame alignments."
+            )
+
     pending = [i for i in usable if i != base]
     aligned: dict[int, Alignment] = {}
     if len(pending) > 2:
         aligned = _align_parallel(
             pending, detections, base_stars, (h, w), arrays, mode,
-            cancel, progress, n, done,
+            cancel, progress, n, done, seeds=seeds,
         )
         done += len(aligned)
 
@@ -683,7 +742,8 @@ def _align_arrays(
         al = aligned.get(i)
         if al is None:
             al = _align_one(
-                (base_stars, detections[i], (h, w), arrays[i].shape[:2], mode)
+                (base_stars, detections[i], (h, w), arrays[i].shape[:2], mode,
+                 seeds.get(i))
             )
             done += 1
             progress(0.46 + 0.10 * done / max(1, n),
@@ -693,11 +753,39 @@ def _align_arrays(
             ok.append(i)
             log(f"Frame {i + 1}: {al.summary()}")
         else:
+            transforms[i] = al      # keep the reason for the frame report
             failed.append(i)
             reason = al.note or "too few matched stars"
             if al.success and al.rms > rms_limit:
                 reason = f"alignment residual {al.rms:.1f} px is too high"
             log(f"Frame {i + 1}: could not align ({reason}) — skipped.")
+
+    # ---- recover failures from a neighbouring frame -------------------------
+    # A long fixed-tripod sequence moves only a fraction of a degree between
+    # neighbours, so the previous good transform is an excellent seed even
+    # when a single frame's own star pattern is too sparse for triangle voting.
+    if failed and ok:
+        recovered: list[int] = []
+        for i in sorted(failed):
+            if i not in usable:
+                continue
+            j = min(ok, key=lambda k: (abs(k - i), k))
+            seed = transforms[j].H if transforms[j] is not None else None
+            if seed is None:
+                continue
+            al = _align_one(
+                (base_stars, detections[i], (h, w), arrays[i].shape[:2], mode,
+                 seed)
+            )
+            if al.success and al.inliers >= 6 and al.rms <= rms_limit:
+                transforms[i] = al
+                ok.append(i)
+                recovered.append(i)
+                log(f"Frame {i + 1}: recovered using frame {j + 1} "
+                    f"({al.summary()})")
+        if recovered:
+            failed = [i for i in failed if i not in recovered]
+            log(f"Recovered {len(recovered)} frame(s) from neighbouring frames.")
 
     ok = sorted(set(ok))
     if not ok:
@@ -720,6 +808,49 @@ def _map_progress(progress: ProgressFn, base: float, span: float) -> ProgressFn:
     def fn(frac: float, msg: str):
         progress(base + span * max(0.0, min(1.0, frac)), msg)
     return fn
+
+
+def _frame_report(
+    quality: list,
+    transforms: list,
+    ok_idx: list[int],
+    failed_idx: list[int],
+    names: list[str],
+) -> list[dict]:
+    """One row per loaded frame for the UI's frame report."""
+    used = set(ok_idx)
+    failed = set(failed_idx)
+    scores = {q.index: q for q in quality} if quality else {}
+    rows: list[dict] = []
+    for i, name in enumerate(names):
+        score = scores.get(i)
+        al = transforms[i] if i < len(transforms) else None
+        if i in used:
+            status = "used"
+        elif i in failed:
+            status = "skipped"
+        else:
+            status = "not used"
+        reason = ""
+        if status != "used":
+            if score is not None and score.reason:
+                reason = score.reason
+            if al is not None:
+                if not al.success:
+                    reason = reason or al.note
+                elif al.rms:
+                    reason = reason or f"residual {al.rms:.1f} px"
+        rows.append({
+            "index": i,
+            "name": name,
+            "stars": int(score.stars) if score is not None else 0,
+            "brightness": round(float(score.ratio), 3) if score is not None else 0.0,
+            "status": status,
+            "rms": round(float(al.rms), 2) if al is not None else 0.0,
+            "model": al.kind if al is not None and al.success else "",
+            "reason": reason,
+        })
+    return rows
 
 
 def _preview(image: np.ndarray, still_input: bool) -> np.ndarray:
@@ -846,7 +977,7 @@ def run_job(
         progress(0.36, "Preparing alignment…")
         transforms, ok_idx, failed_idx, _base_stars, quality, base = _align_arrays(
             arrays, alpha, base, settings, job.preview, progress, log, cancel,
-            timings=timings,
+            timings=timings, wcs_list=getattr(loaded, "wcs", None),
         )
 
         names = [os.path.basename(p) for p in (loaded.paths or job.star_paths)]
@@ -1011,7 +1142,14 @@ def run_job(
             "preview": job.preview,
             "source": loaded.source_kind,
             "align_model": getattr(settings, "align_model", ""),
+            "wcs_frames": sum(
+                1 for w in (getattr(loaded, "wcs", None) or []) if w is not None
+            ),
             "quality": summarize_quality(quality) if quality else {},
+            "frames": _frame_report(
+                quality, transforms, ok_idx, failed_idx,
+                [os.path.basename(p) for p in (loaded.paths or job.star_paths)],
+            ),
         }
         total = time.time() - started
         stats["timings"] = dict(timings, total=total)

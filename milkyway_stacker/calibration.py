@@ -339,6 +339,66 @@ def dark_scale(light: FrameMeta, dark: MasterMeta,
     return float(np.clip(scale, 0.05, 20.0))
 
 
+def column_defect_map(dark: np.ndarray, k: float = 6.0,
+                      min_fraction: float = 0.6,
+                      max_lines: float = 0.05) -> np.ndarray:
+    """Boolean map of whole columns and rows that are stuck high in a dark.
+
+    A hot column is a readout defect: every pixel in it carries extra charge,
+    which a per-pixel ``hot_pixel_map`` misses because the excess is modest.
+    The line is found from the *median* of its pixels (robust to a bright star
+    or a cosmic ray) and confirmed by the fraction of pixels above a global
+    threshold.  ``max_lines`` refuses to "repair" a solution where a large
+    fraction of lines look hot, which is a gradient or a broken master, not a
+    defect.
+    """
+    if dark is None or not getattr(dark, "size", 0):
+        return np.zeros((0, 0), bool)
+    light = luma(np.asarray(dark, np.float32))
+    if light.ndim != 2 or min(light.shape) < 8:
+        return np.zeros(light.shape[:2], bool)
+
+    sample = light.reshape(-1)
+    stride = max(1, sample.size // 200_000)
+    sample = sample[::stride]
+    med = float(np.median(sample))
+    mad = float(np.median(np.abs(sample - med))) * 1.4826
+    if not np.isfinite(mad) or mad <= 0.0:
+        mad = float(np.std(sample))
+    if not np.isfinite(mad) or mad <= 0.0:
+        mad = 1e-6
+    pixel_threshold = med + float(k) * mad
+
+    mask = np.zeros(light.shape[:2], bool)
+
+    def _flag(profile: np.ndarray, axis: int) -> np.ndarray | None:
+        base = float(np.median(profile))
+        spread = float(np.median(np.abs(profile - base))) * 1.4826
+        if not np.isfinite(spread) or spread <= 0.0:
+            spread = float(np.std(profile))
+        if not np.isfinite(spread) or spread <= 0.0:
+            return None
+        candidates = np.flatnonzero(profile > base + float(k) * spread)
+        if candidates.size == 0 or candidates.size > max_lines * profile.size:
+            return None
+        kept = []
+        for index in candidates:
+            line = light[:, index] if axis == 0 else light[index, :]
+            if float(np.mean(line > pixel_threshold)) >= min_fraction:
+                kept.append(int(index))
+        return np.asarray(kept, np.int64) if kept else None
+
+    # A line is judged on its median against the other lines' spread, then
+    # confirmed by the fraction of its pixels above the global threshold.
+    cols = _flag(np.median(light, axis=0), 0)
+    rows = _flag(np.median(light, axis=1), 1)
+    if cols is not None:
+        mask[:, cols] = True
+    if rows is not None:
+        mask[rows, :] = True
+    return mask
+
+
 def hot_pixel_map(dark: np.ndarray, k: float = 8.0,
                   min_value: float = 0.002) -> np.ndarray:
     """Boolean map of pixels that are hot in a master dark."""
@@ -360,14 +420,70 @@ def hot_pixel_map(dark: np.ndarray, k: float = 8.0,
     return light > threshold
 
 
+def _fill_lines(x: np.ndarray, lines: np.ndarray) -> np.ndarray:
+    """Interpolate flagged full-height columns / full-width rows.
+
+    A 3x3 median is the right repair for an isolated hot pixel, but on a
+    one-pixel-wide line three of the nine samples are themselves defective.
+    Whole lines are therefore rebuilt from the average of their nearest clean
+    neighbours, which is exact for a readout offset.
+    """
+    if lines is None or not lines.any():
+        return x
+    h, w = lines.shape[:2]
+    cols = np.flatnonzero(lines.all(axis=0))
+    rows = np.flatnonzero(lines.all(axis=1))
+    stray = int(np.count_nonzero(lines)) - int(cols.size) * h \
+        - int(rows.size) * w + int(cols.size) * int(rows.size)
+    if stray > 0:  # not a pure line mask; leave it to the median
+        return x
+    valid_cols = np.flatnonzero(~np.isin(np.arange(w), cols))
+    valid_rows = np.flatnonzero(~np.isin(np.arange(h), rows))
+    if cols.size:
+        if valid_cols.size == 0:
+            return x
+        for c in cols:
+            left = valid_cols[valid_cols < c]
+            right = valid_cols[valid_cols > c]
+            if left.size and right.size:
+                x[:, c] = 0.5 * (x[:, left[-1]] + x[:, right[0]])
+            elif left.size:
+                x[:, c] = x[:, left[-1]]
+            else:
+                x[:, c] = x[:, right[0]]
+    if rows.size:
+        if valid_rows.size == 0:
+            return x
+        for r in rows:
+            above = valid_rows[valid_rows < r]
+            below = valid_rows[valid_rows > r]
+            if above.size and below.size:
+                x[r, :] = 0.5 * (x[above[-1], :] + x[below[0], :])
+            elif above.size:
+                x[r, :] = x[above[-1], :]
+            else:
+                x[r, :] = x[below[0], :]
+    return x
+
+
 def cosmetic_correct(arr: np.ndarray, defects: np.ndarray,
-                     dilate: int = 0) -> np.ndarray:
-    """Replace hot pixels with the median of their neighbours (uint16 in/out)."""
-    if defects is None or arr is None or defects.size == 0:
+                     dilate: int = 0,
+                     lines: np.ndarray | None = None) -> np.ndarray:
+    """Replace hot pixels with the median of their neighbours (uint16 in/out).
+
+    ``lines`` optionally marks whole columns and rows that are defective; they
+    are rebuilt by interpolation instead of the median filter.
+    """
+    if ((defects is None or defects.size == 0)
+            and (lines is None or not lines.any())):
         return arr
     h, w = arr.shape[:2]
-    if defects.shape[:2] != (h, w):
-        return arr
+    if defects is not None and defects.shape[:2] != (h, w):
+        defects = None
+    if lines is not None and lines.shape[:2] != (h, w):
+        lines = None
+    if defects is None:
+        defects = np.zeros((h, w), bool)
     mask = defects
     if dilate > 0:
         if cv2 is None:
@@ -375,17 +491,20 @@ def cosmetic_correct(arr: np.ndarray, defects: np.ndarray,
         mask = cv2.dilate(mask.astype(np.uint8),
                           np.ones((2 * int(dilate) + 1,) * 2, np.uint8),
                           iterations=1).astype(bool)
-    if not mask.any():
+    if not mask.any() and (lines is None or not lines.any()):
         return arr
     x = to_float(arr).astype(np.float32)
-    if cv2 is not None:
-        repaired = cv2.medianBlur(x, 3)
-    else:  # pragma: no cover - OpenCV is a hard dependency in practice
-        padded = np.pad(x, ((1, 1), (1, 1), (0, 0)), mode="edge")
-        neighbours = [padded[dy:dy + h, dx:dx + w]
-                      for dy in range(3) for dx in range(3)]
-        repaired = np.median(np.stack(neighbours, axis=0), axis=0)
-    x[mask] = repaired[mask]
+    if lines is not None and lines.any():
+        x = np.ascontiguousarray(_fill_lines(x, lines))
+    if mask.any():
+        if cv2 is not None:
+            repaired = cv2.medianBlur(x, 3)
+        else:  # pragma: no cover - OpenCV is a hard dependency in practice
+            padded = np.pad(x, ((1, 1), (1, 1), (0, 0)), mode="edge")
+            neighbours = [padded[dy:dy + h, dx:dx + w]
+                          for dy in range(3) for dx in range(3)]
+            repaired = np.median(np.stack(neighbours, axis=0), axis=0)
+        x[mask] = repaired[mask]
     return np.clip(x * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
 
 

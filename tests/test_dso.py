@@ -110,6 +110,40 @@ def test_hot_pixels_and_cosmetic():
     print("hot pixel map and cosmetic correction: ok")
 
 
+def test_hot_columns_and_rows():
+    """A stuck readout line is rebuilt from its clean neighbours."""
+    h, w, cols, rows = 48, 64, (17,), (30,)
+    rng = np.random.default_rng(3)
+    dark = 0.010 + rng.normal(0, 1.5e-4, (h, w, 3)).astype(np.float32)
+    dark[:, 17, :] += 0.004          # a modest offset, not a hot pixel
+    dark[30, :, :] += 0.003
+
+    lines = cal.column_defect_map(dark)
+    assert lines.any(), "no lines detected"
+    assert lines.all(axis=0)[17], "hot column missed"
+    assert lines.all(axis=1)[30], "hot row missed"
+    flagged_cols = np.flatnonzero(lines.all(axis=0))
+    flagged_rows = np.flatnonzero(lines.all(axis=1))
+    assert list(flagged_cols) == list(cols), flagged_cols
+    assert list(flagged_rows) == list(rows), flagged_rows
+    assert int(np.count_nonzero(lines)) == h * len(cols) + w * len(rows) \
+        - len(cols) * len(rows), "line mask should be pure"
+
+    frame = np.clip((0.02 + rng.normal(0, 0.01, (h, w, 3))) * 65535,
+                    0, 65535).astype(np.uint16)
+    frame[:, 17, :] = 60000
+    frame[30, :, :] = 60000
+    before = frame.astype(np.float32).mean()
+    fixed = cal.cosmetic_correct(frame, None, lines=lines)
+    column = fixed[:, 17, :].astype(np.float32).mean()
+    row = fixed[30, :, :].astype(np.float32).mean()
+    clean = fixed[10:20, 30:40, :].astype(np.float32).mean()
+    assert abs(column - clean) < 0.10 * clean, (column, clean)
+    assert abs(row - clean) < 0.10 * clean, (row, clean)
+    assert fixed.astype(np.float32).mean() < before * 0.8
+    print("hot column / row detection and interpolation: ok")
+
+
 def test_fits_roundtrip():
     img = np.zeros((24, 36, 3), np.float32)
     img[..., 0] = np.linspace(0, 1, 36)[None, :]
@@ -259,6 +293,7 @@ if __name__ == "__main__":
     test_master_flat_normalises()
     test_dark_scaling()
     test_hot_pixels_and_cosmetic()
+    test_hot_columns_and_rows()
     test_fits_roundtrip()
     test_stretches()
     test_scaled_dark_application()

@@ -916,6 +916,8 @@ class MainWindow(QMainWindow):
         bits = []
         if stats.get("frames_used"):
             bits.append(f"{stats['frames_used']} frames")
+        if stats.get("wcs_frames"):
+            bits.append(f"{stats['wcs_frames']} plate-solved")
         stack = stats.get("stack") or {}
         blend = stack.get("blend")
         if blend:

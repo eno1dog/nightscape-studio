@@ -782,6 +782,48 @@ def _similarity_alignment(a: complex, t: complex, cx: float, cy: float,
                      radial_order="distort_first")
 
 
+def _seed_alignment(
+    seed_H,
+    ref_stars: np.ndarray,
+    img_stars: np.ndarray,
+    gate: float,
+    cx: float,
+    cy: float,
+    rn: float,
+):
+    """Bootstrap the fit from a known-good coarse transform.
+
+    A FITS WCS supplies such a transform, and so does the previously aligned
+    frame of a time sequence.  Guided matching through the seed produces
+    correspondences even when the star pattern is too sparse for triangle
+    voting, which is the usual reason a frame at the end of a long rotation
+    fails.  Returns ``(alignment, a, t, matches)`` or ``None``.
+    """
+    if seed_H is None:
+        return None
+    H = np.asarray(seed_H, dtype=np.float64)
+    if H.shape != (3, 3) or not np.all(np.isfinite(H)):
+        return None
+    det = float(H[0, 0] * H[1, 1] - H[0, 1] * H[1, 0])
+    if not (0.05 < abs(det) < 20.0):
+        return None
+    al0 = Alignment(H=H, kind="seed")
+    P, Q = _guided_matches(ref_stars, img_stars, al0, gate, ratio=0.9)
+    if len(P) < 6:
+        P, Q = _guided_matches(ref_stars, img_stars, al0, gate, ratio=1e9)
+    if len(P) < 6:
+        return None
+    # The seed can be tens of pixels off at the frame corners while still
+    # being right in the middle, so reject gross errors with a tolerance that
+    # scales with the gate rather than with the star spacing.
+    a, t, inl = _ransac_similarity(
+        P, Q, tol=max(6.0, 0.10 * gate), iters=4000)
+    if int(inl.sum()) < 6:
+        return None
+    a, t = _fit_similarity(P[inl], Q[inl])
+    return _similarity_alignment(a, t, cx, cy, rn), a, t, int(len(P))
+
+
 # ---------------------------------------------------------------------------
 # Public alignment API
 # ---------------------------------------------------------------------------
@@ -792,12 +834,15 @@ def estimate_alignment(
     img_shape: tuple[int, int],
     mode: str = "off",
     log=None,
+    seed_H: np.ndarray | None = None,
 ) -> Alignment:
     """Estimate the reference -> image transform from two star lists.
 
     ``mode`` is one of ``off`` (similarity), ``rotation`` (fixed-tripod
     ``K R K^-1`` homography with a fitted focal length), ``lens`` (similarity
-    plus radial distortion) or ``complex`` (free homography).
+    plus radial distortion) or ``complex`` (free homography).  ``seed_H`` is
+    an optional coarse reference -> image transform (FITS WCS or a
+    neighbouring frame) used to skip triangle voting.
     """
     rh, rw = ref_shape[:2]
     ih, iw = img_shape[:2]
@@ -809,31 +854,40 @@ def estimate_alignment(
         note = f"too few stars (reference {len(ref_stars)}, image {len(img_stars)})"
         return Alignment(success=False, note=note)
 
-    # ---- coarse: triangle invariants + deterministic vote -------------------
-    P3 = Q3 = np.zeros((0, 3, 2))
-    P = Q = np.zeros((0, 2))
-    pairs = 0
-    for max_stars, inv_tol in ((80, 0.0015), (120, 0.003)):
-        P3, Q3, P, Q, pairs = _match_triangles(ref_stars, img_stars,
-                                               max_stars=max_stars, tol=inv_tol)
-        if pairs >= 6 and len(P) >= 6:
-            break
-    if len(P) < 6:
-        return Alignment(success=False, note="not enough matching star patterns")
+    # ---- coarse: a supplied seed, else triangle invariants + vote -----------
+    gate_tight = max(4.0, 0.0010 * diag)
+    spacing = _nearest_spacing(img_stars)
+    gate_wide = max(12.0, min(0.55 * spacing, 0.12 * diag))
 
-    tol_coarse = max(3.0, 0.0008 * diag)
-    voted = _vote_similarity(P3, Q3, P, Q, tol_coarse)
-    if voted is not None:
-        a, t, inl = voted
+    seeded = _seed_alignment(seed_H, ref_stars, img_stars, gate_wide,
+                             cx, cy, rn)
+    if seeded is not None:
+        al, a, t, pairs = seeded
     else:
-        a, t, inl = _ransac_similarity(P, Q, tol=tol_coarse, iters=8000)
-    if inl.sum() < 6:
-        return Alignment(success=False,
-                         note=f"alignment failed ({pairs} triangle matches)")
+        P3 = Q3 = np.zeros((0, 3, 2))
+        P = Q = np.zeros((0, 2))
+        pairs = 0
+        for max_stars, inv_tol in ((80, 0.0015), (120, 0.003)):
+            P3, Q3, P, Q, pairs = _match_triangles(
+                ref_stars, img_stars, max_stars=max_stars, tol=inv_tol)
+            if pairs >= 6 and len(P) >= 6:
+                break
+        if len(P) < 6:
+            return Alignment(success=False,
+                             note="not enough matching star patterns")
+
+        tol_coarse = max(3.0, 0.0008 * diag)
+        voted = _vote_similarity(P3, Q3, P, Q, tol_coarse)
+        if voted is not None:
+            a, t, inl = voted
+        else:
+            a, t, inl = _ransac_similarity(P, Q, tol=tol_coarse, iters=8000)
+        if inl.sum() < 6:
+            return Alignment(success=False,
+                             note=f"alignment failed ({pairs} triangle matches)")
+        al = _similarity_alignment(a, t, cx, cy, rn)
 
     # ---- refine: predict, re-match, re-fit ---------------------------------
-    gate_tight = max(4.0, 0.0010 * diag)
-    al = _similarity_alignment(a, t, cx, cy, rn)
     for _ in range(2):
         Pg, Qg = _guided_matches(ref_stars, img_stars, al, gate_tight, ratio=0.9)
         if len(Pg) < 6:
@@ -859,8 +913,6 @@ def estimate_alignment(
     note = ""
     out_inliers: int | None = None
     out_matches: int | None = None
-    spacing = _nearest_spacing(img_stars)
-    gate_wide = max(12.0, min(0.55 * spacing, 0.12 * diag))
 
     # ---- complex distortion: guided homography -----------------------------
     if mode == "complex":

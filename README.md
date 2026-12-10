@@ -231,6 +231,13 @@ darks/flats, unmarked horizon, missing ffmpeg) with a one-click action.
   **Similarity** is a rotation/scale/shift fit for tracked mounts, **lens** adds
   a radial `k1` term for very wide glass, **complex** is a full homography for
   irregular distortion, and **off** trusts a locked-off camera.
+- **Plate solutions.** A FITS frame that carries a `TAN` world-coordinate
+  solution is read (CD matrix, CDELT/PC/CROTA, CRPIX/CRVAL, CUNIT) and used to
+  predict where each reference star should land before matching starts. That
+  turns a sparse field from a coin flip into a one-pass fit, and a frame that
+  still fails is retried from its nearest aligned neighbour. The toggle lives
+  in **Align + sky → Use FITS plate solution**; frames without a header simply
+  use normal star matching.
 - Every alignment reports its residual; frames whose star match is too weak are
   skipped and counted instead of silently dragging the stack.
 - The **sky region** can be a horizon boundary, a boundary with a soft gradient,
@@ -270,7 +277,7 @@ darks/flats, unmarked horizon, missing ffmpeg) with a one-click action.
 ```
 milkyway_stacker/
   align.py         star alignment: similarity, homography, radial lens model
-  calibration.py   master bias / dark / flat, hot pixels, calibration application
+  calibration.py   master bias / dark / flat, hot pixels and stuck lines
   config.py        settings models and UI labels
   deconv.py        Richardson-Lucy deconvolution and PSF / FWHM helpers
   develop.py       non-destructive developer, presets, histogram, white balance
@@ -282,6 +289,7 @@ milkyway_stacker/
   mask.py          sky masks and session serialisation
   output.py        stacked-result writers (TIFF / JPEG / PNG / FITS)
   tifftags.py      TIFF transfer-curve tags for linear masters
+  wcs.py           FITS world coordinates (TAN) and plate-solution seeding
   pipeline.py      end-to-end job orchestration
   rawio.py         RAW / TIFF / FITS / PNG / JPEG decoding
   recipe.py        .nsp recipes and legacy .mws.json sessions
@@ -304,9 +312,11 @@ tests/
   test_align_rotation.py  fixed-tripod rotation model
   test_dso.py      calibration, FITS, deconvolution and star-balance tests
   test_output.py   output encoding and atomic-write tests
+  test_wcs.py      FITS WCS parsing, scaling and seeded alignment tests
   test_ui.py       offscreen GUI tests
 tools/
   bench_core.py    A/B runner: stack, score and develop one frame set
+  bench_dso.py     calibrated FITS sequence runner (public-data regression)
   score_stack.py   star FWHM / elongation / satellite-streak scoring
   compare_runs.py  markdown comparison table from finished runs
   render_master.py re-develop a saved linear master at full resolution
@@ -330,6 +340,7 @@ tools/
 .venv/bin/python tests/test_align_rotation.py
 .venv/bin/python tests/test_dso.py
 .venv/bin/python tests/test_output.py
+.venv/bin/python tests/test_wcs.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_ui.py
 .venv/bin/python -m pyflakes milkyway_stacker tests tools
 ```
@@ -348,6 +359,17 @@ PYTHONPATH=. .venv/bin/python tools/bench_core.py \
 PYTHONPATH=. .venv/bin/python tools/compare_runs.py \
     --run old-core=_runs/bench/old_core \
     --run new-core=_runs/bench/new_core --out _runs/bench/compare.md
+```
+
+For a scientific sequence use `tools/bench_dso.py`. It takes a folder of FITS
+lights plus optional bias / dark / flat folders, stacks at native resolution,
+writes a scene-linear float32 master that keeps the base frame's plate solution
+and records frame counts, timings and background statistics:
+
+```sh
+PYTHONPATH=. .venv/bin/python tools/bench_dso.py \
+    --src _runs/data/bath_m51/red --darks _runs/data/bath_m51/darks \
+    --bias _runs/data/bath_m51/bias --out _runs/bench/m51
 ```
 
 `tools/run_ab.sh [start-step] [review|full]` chains the four deliverable runs
@@ -401,19 +423,23 @@ is ordered by dependency. Items marked **done** are implemented and covered by
 | DSO-0 | **Calibration engine** | done | Master bias, dark and flat built with a two-pass kappa-sigma clip (a cosmic ray in one frame cannot leak into the master), exposure/temperature matching, a hot-pixel map derived from the dark, cosmetic correction, and a scaled dark that survives a temperature change between sessions. |
 | DSO-1 | **Linear processing** | done | Star-measured white balance (works when the Milky Way fills the frame), a 2-D polynomial background fit with chroma flattening, an STF preview stretch that clips nothing at the top, and an asinh linear stretch. |
 | DSO-1b | **Deconvolution** | done | Richardson-Lucy with a Gaussian PSF, applied only to linear data, with iteration and PSF-radius controls. FWHM reduction is asserted on a synthetic star and flux is preserved. |
-| DSO-2 | **Registration quality** | next | Plate-solved (WCS) alignment so mosaics and meridian flips land in one frame, plus per-frame distortion from a lens model rather than one global fit. The star matcher already handles the current fields; WCS should be a fallback, not a replacement. |
+| DSO-2 | **Registration quality** | partial | FITS plate solutions (TAN) are read and used to seed star matching, so a sparse or widely rotated field aligns on the first pass; a frame that still fails is retried from its nearest aligned neighbour. Missing: SIP distortion terms, a mosaic canvas larger than one frame, and explicit meridian-flip handling. |
 | DSO-3 | **Multi-session integration** | planned | Per-session normalisation (sky level and transparency), frame weighting by measured FWHM and sky noise, and optional drizzle for undersampled rigs. |
 | DSO-4 | **Narrowband** | planned | Channel combination (HOO, SHO), continuum subtraction, and per-channel alignment for filter wheels that shift focus. |
 | DSO-5 | **Rejection tuned for DSO** | partial | Sigma clipping already rejects satellites and cosmic rays. Still missing: local normalisation before clipping, FWHM-weighted rejection, and a per-frame weight map instead of one scalar. |
-| DSO-6 | **Sensor defects in linear data** | partial | Hot pixels are mapped from the master dark and repaired. Still missing: column/row defect interpolation, adaptive debanding and amp-glow modelling. |
+| DSO-6 | **Sensor defects in linear data** | partial | Hot pixels are mapped from the master dark and repaired with a 3×3 median; whole stuck columns and rows are detected separately and rebuilt by interpolating their clean neighbours (a median cannot fix a one-pixel-wide line). Still missing: adaptive debanding and amp-glow modelling. |
 | DSO-7 | **Export and interchange** | done | FITS read/write (8/16/32-bit, BZERO, WCS keywords preserved), 32-bit float FITS output, linear 16-bit TIFF with a linear transfer tag, and a linear JPG/PNG refusal so a tone curve cannot be faked by the format. |
 
-The gating question for the remaining items is data, not code: validating
-calibration and integration needs 20–40 real lights with matched darks and
-flats. The current calibration tests use synthetic ground truth (known bias,
-dark current, defect positions, a known star PSF), which proves the math but
-not a real sensor. WCS registration and drizzle should be built against a real
-plate-solved set before they are trusted.
+The gating question for the remaining items was data, not code. Calibration is
+proven on synthetic ground truth (known bias, dark current, defect positions, a
+known star PSF) *and* on a public plate-solved set: the University of Bath
+observatory M51 release (16 LRGB lights, bias and darks, ZWO ASI1600MM Pro),
+downloaded by hand into `_runs/data/bath_m51` and stacked with
+`tools/bench_dso.py`. That run exercises the real header path (16/16 frames
+carry a TAN solution), a 30 s dark scaled to 32 s lights, and writes a
+float32 master that keeps the base frame's WCS. Mosaic canvases, SIP
+distortion and drizzle still need a solved multi-panel set before they are
+worth building.
 
 ## Scope
 

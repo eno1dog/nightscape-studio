@@ -182,6 +182,17 @@ HELP: dict[str, HelpTopic] = {
         "A light median-based clean-up. Useful when you have no dark frames. It "
         "is skipped on very clean data automatically.",
     ),
+    "align.wcs": HelpTopic(
+        "Plate solution",
+        "Seed alignment from the sky coordinates stored in the FITS header.",
+        "Deep-sky cameras and acquisition software often write a world-coordinate "
+        "solution (WCS) into each frame. When present, it predicts where a star "
+        "should land before any star matching starts, which makes sparse fields "
+        "and large rotations align reliably. Frames without a solution fall back "
+        "to normal star matching, so leaving this on is safe for JPEG and RAW "
+        "sequences. Only the gnomonic (TAN) projection is used; SIP distortion "
+        "terms are ignored and the star fit absorbs the difference.",
+    ),
     "align.unify": HelpTopic(
         "Unify exposure",
         "Match the background brightness of frames shot at different exposures.",

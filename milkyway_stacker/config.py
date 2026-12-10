@@ -217,6 +217,7 @@ class StackSettings:
     distortion: str = "off"             # off | lens | complex
     align_model: str = "rotation"       # rotation | similarity | lens | complex
     max_detect_dim: int = 2000
+    wcs_align: bool = True              # seed from FITS plate solutions
     quality_screen: bool = True
     # ---- rejection / integration
     reject_low: float = 4.0
