@@ -459,7 +459,12 @@ def _accumulate_direction(acc: np.ndarray, accw: np.ndarray, sub: np.ndarray,
         level = 0.5 * (lc + rc)
         agree = np.all(np.abs(lc - rc) <= 0.35 * level + 0.02, axis=1)
         hole = sub[iy, ix]
-        dark = np.all(hole <= np.minimum(lc, rc) + 0.06, axis=1)
+        # A real dash is a hole in a trail: it is *much* darker than both ends.
+        # A gap that is only slightly darker is the lit sky between two
+        # neighbouring arcs, and bridging there draws a veil of thin filaments
+        # across the field (very visible near the celestial pole, where the
+        # arcs crowd together).
+        dark = np.all(hole <= np.minimum(lc, rc) * 0.55 + 0.02, axis=1)
         same = agree & dark
         if not same.any():
             continue
