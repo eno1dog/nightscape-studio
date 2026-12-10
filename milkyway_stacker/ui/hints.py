@@ -22,8 +22,31 @@ def collect_hints(
     n_flats: int,
     mask: SkyMask,
     output_path: str,
+    workspace: str = "stack",
+    has_result: bool = False,
 ) -> list[Hint]:
     hints: list[Hint] = []
+
+    if workspace == "develop":
+        # Developing cannot begin without a stack, and once one exists the
+        # stacking advice below is irrelevant.
+        if not has_result:
+            hints.append(Hint(
+                "info",
+                "Stack your star frames first — Develop unlocks as soon as a "
+                "stack finishes.",
+                "add_stars"))
+        else:
+            hints.append(Hint(
+                "tip",
+                "The Sky and Foreground targets take separate adjustments, so "
+                "you can lift the Milky Way without brightening the landscape."))
+            hints.append(Hint(
+                "info",
+                "Export writes a full-resolution JPEG for sharing or a 16-bit "
+                "TIFF for further editing.",
+                "choose_output"))
+        return hints
 
     if n_stars == 0:
         hints.append(Hint("info", "Add your star photos to get started. "

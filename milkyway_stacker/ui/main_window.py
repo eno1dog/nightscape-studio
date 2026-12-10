@@ -246,7 +246,8 @@ class MainWindow(QMainWindow):
         body_layout.addWidget(self.splitter, 1)
         root.addWidget(body, 1)
 
-        self.splitter.addWidget(self._build_left_column())
+        self.left_column = self._build_left_column()
+        self.splitter.addWidget(self.left_column)
         self.splitter.addWidget(self._build_center_column())
         self.splitter.addWidget(self._build_right_column())
         self.splitter.setStretchFactor(0, 0)
@@ -734,6 +735,9 @@ class MainWindow(QMainWindow):
         self._workspace = key if key in ("stack", "develop") else "stack"
         self.workspace_toggle.set_key(self._workspace)
         develop = self._workspace == "develop"
+        # Frame lists only matter while stacking; in Develop the canvas gets
+        # the space back so the image is as large as possible.
+        self.left_column.setVisible(not develop)
         self.inspector.setCurrentWidget(
             self.develop_panel if develop else self.stack_panel)
         self.inspector_title.setText("Develop" if develop else "Stack")
@@ -784,6 +788,7 @@ class MainWindow(QMainWindow):
                 self._load_base_preview()
             if self.brush_button.isChecked():
                 self.canvas.set_paint_mode("streak", self.brush_slider.value())
+        self._refresh_hints()
         self._update_buttons()
 
     def _update_tool_visibility(self):
@@ -918,6 +923,9 @@ class MainWindow(QMainWindow):
             self.flat_panel.count(),
             self.mask,
             "",
+            self._workspace,
+            has_result=(
+                self._result is not None and self._result.image is not None),
         )
         self.hint_bar.set_hints(hints)
         self.stack_panel.set_mask_label(self.mask)
