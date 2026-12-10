@@ -56,16 +56,27 @@ def _refine_full(
     scale: float,
     max_refine: int = 600,
 ) -> np.ndarray:
-    """Refine detections on the full-resolution image (local windows only)."""
-    if scale >= 0.97 or len(stars) == 0:
+    """Map detections to full-resolution coordinates and refine centroids.
+
+    Every detection is rescaled, not only the ones that get a refinement
+    window.  The old code left the outer stars (and every star rejected by the
+    border test) in preview coordinates inside a full-resolution list, which
+    displaced them by thousands of pixels and poisoned triangle matching.
+    """
+    if len(stars) == 0:
         return stars
     full_h, full_w = rgb.shape[:2]
     stars = stars.copy()
     half = 5
+    safe_scale = max(float(scale), 1e-6)
     count = min(len(stars), max_refine)
-    for i in range(count):
-        xf = (stars[i, 0] + 0.5) / scale - 0.5
-        yf = (stars[i, 1] + 0.5) / scale - 0.5
+    for i in range(len(stars)):
+        xf = (stars[i, 0] + 0.5) / safe_scale - 0.5
+        yf = (stars[i, 1] + 0.5) / safe_scale - 0.5
+        stars[i, 0] = xf
+        stars[i, 1] = yf
+        if i >= count:
+            continue
         xi, yi = int(round(xf)), int(round(yf))
         if xi < half or yi < half or xi >= full_w - half or yi >= full_h - half:
             continue

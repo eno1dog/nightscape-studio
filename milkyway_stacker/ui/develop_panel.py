@@ -171,6 +171,14 @@ class DevelopPanel(QScrollArea):
             self.develop.auto_stretch)
         self.auto_stretch.changed.connect(self._auto_stretch_changed)
         section.add(self.auto_stretch)
+
+        self.stretch = SliderField(
+            "Linear stretch", "develop.stretch", 0, 100,
+            float(getattr(self.develop, "stretch", 0.0)), step=1,
+            default=0.0)
+        self.stretch.changed.connect(self._stretch_changed)
+        section.add(self.stretch)
+        self.stretch.setEnabled(not self.develop.auto_stretch)
         return section
 
     def _build_light(self) -> Section:
@@ -206,12 +214,14 @@ class DevelopPanel(QScrollArea):
         return section
 
     def _build_calibration(self) -> Section:
-        section = Section("Calibration", "develop.background", expanded=False)
+        section = Section("Pre-processing", "develop.background",
+                          expanded=False)
         for key, label in (
             ("background", "Subtract sky gradient"),
             ("neutralize", "Neutral sky colour"),
             ("scnr", "Remove green cast"),
             ("repair_cores", "Repair star cores"),
+            ("star_balance", "Balance from the stars"),
         ):
             field = ToggleField(label, f"develop.{key}",
                                 bool(getattr(self.develop, key)))
@@ -219,6 +229,25 @@ class DevelopPanel(QScrollArea):
                 lambda value, k=key: self._flag_changed(k, value))
             section.add(field)
             setattr(self, f"flag_{key}", field)
+
+        self.deconvolve = SliderField(
+            "Deconvolve (linear)", "develop.deconvolve", 0.0, 40.0,
+            float(getattr(self.develop, "deconvolve", 0)), step=1,
+            default=0.0)
+        self.deconvolve.changed.connect(self._deconvolve_changed)
+        section.add(self.deconvolve)
+        self.deconvolve_sigma = SliderField(
+            "Deconvolve radius", "develop.deconvolve_sigma", 0.6, 3.0,
+            float(getattr(self.develop, "deconvolve_sigma", 1.2)),
+            step=0.1, decimals=1, suffix=" px", default=1.2)
+        self.deconvolve_sigma.changed.connect(self._deconvolve_sigma_changed)
+        section.add(self.deconvolve_sigma)
+        deconv_hint = QLabel(
+            "Deconvolution runs at full resolution on export; this proxy "
+            "preview shows only a small part of it.")
+        deconv_hint.setObjectName("hint")
+        deconv_hint.setWordWrap(True)
+        section.add(deconv_hint)
         return section
 
     def _build_detail(self) -> Section:
@@ -345,10 +374,16 @@ class DevelopPanel(QScrollArea):
         self.segment_toggle.setChecked(self.develop.segmentation)
         self.feather.set_value(self.develop.edge)
         self.auto_stretch.setChecked(self.develop.auto_stretch)
-        for key in ("background", "neutralize", "scnr", "repair_cores"):
+        self.stretch.set_value(float(getattr(self.develop, "stretch", 0.0)))
+        self.stretch.setEnabled(not self.develop.auto_stretch)
+        for key in ("background", "neutralize", "scnr", "repair_cores",
+                    "star_balance"):
             field = getattr(self, f"flag_{key}", None)
             if field is not None:
                 field.setChecked(bool(getattr(self.develop, key)))
+        self.deconvolve.set_value(float(getattr(self.develop, "deconvolve", 0)))
+        self.deconvolve_sigma.set_value(
+            float(getattr(self.develop, "deconvolve_sigma", 1.2)))
         self.rotation.set_value(self.develop.rotation)
         self.curve.set_points(adj.curve_points)
         self._refresh_temp_tint(adj)
@@ -425,12 +460,31 @@ class DevelopPanel(QScrollArea):
         if self._loading:
             return
         self.develop.auto_stretch = bool(flag)
+        self.stretch.setEnabled(not flag)
+        self.changed.emit()
+
+    def _stretch_changed(self, value: float):
+        if self._loading:
+            return
+        self.develop.stretch = float(value)
         self.changed.emit()
 
     def _flag_changed(self, key: str, value: bool):
         if self._loading:
             return
         setattr(self.develop, key, bool(value))
+        self.changed.emit()
+
+    def _deconvolve_changed(self, value: float):
+        if self._loading:
+            return
+        self.develop.deconvolve = int(round(float(value)))
+        self.changed.emit()
+
+    def _deconvolve_sigma_changed(self, value: float):
+        if self._loading:
+            return
+        self.develop.deconvolve_sigma = float(value)
         self.changed.emit()
 
     def _rotation_changed(self, value: float):
@@ -452,7 +506,6 @@ class DevelopPanel(QScrollArea):
         new.rotation = old.rotation
         new.segmentation = old.segmentation
         new.edge = old.edge
-        new.horizon = old.horizon
         new.part = self._part
         new.preset = name if name in PRESETS else "Neutral"
         self.set_develop(new)

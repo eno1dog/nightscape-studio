@@ -24,10 +24,22 @@ _WHOLE_FRAME_KINDS = frozenset(
     {"identity", "similarity", "homography", "rotation"}
 )
 
-# The median absolute deviation of a handful of group means is biased low for
-# small group counts. This factor makes it a consistent single-frame noise
-# estimate (verified for G = 5 and G = 7).
-_MAD_CORRECTION = 1.45
+# The median absolute deviation *about the sample median* is biased low for a
+# small number of group means.  These are the exact bias corrections for the
+# code's convention (median of G planes), measured by Monte Carlo at 1 Mpixel
+# per group count: MAD * 1.4826 * sqrt(n / G) * correction estimates the
+# single-frame sigma without bias.  The old single factor 1.45 was a guess and
+# made a nominal 3-sigma window behave as 3.6 sigma at G = 7.
+_MAD_BIAS = {
+    2: 1.4131, 3: 1.8690, 4: 1.4881, 5: 1.3405, 6: 1.2643,
+    7: 1.2078, 8: 1.1784, 9: 1.1506, 10: 1.1338, 11: 1.1184,
+    12: 1.1070, 13: 1.0952, 14: 1.0895, 15: 1.0821, 16: 1.0773,
+    17: 1.0710, 18: 1.0671, 19: 1.0631, 20: 1.0600,
+}
+
+
+def _mad_correction(groups: int) -> float:
+    return float(_MAD_BIAS.get(int(groups), 1.0))
 
 
 def _check_cancel(cancel: CancelFn | None):
@@ -337,10 +349,13 @@ def _group_median(
             hh = y1 - y0
             band = band_buf[:hh]
             np.multiply(warped[y0:y1], unit, out=band)
-            # The warp writes 0 outside its validity mask, so an unmasked add
-            # is numerically identical to a masked one -- and about twice as
-            # fast.  Only the count needs the mask.
-            cv2.add(dst[y0:y1], band, dst[y0:y1])
+            # Mask the add: windowed warps leave partial values in pixels the
+            # validity mask marks as absent, and adding them biased every group
+            # mean on the 1-2 px border ring.
+            if valid is None:
+                cv2.add(dst[y0:y1], band, dst[y0:y1])
+            else:
+                cv2.add(dst[y0:y1], band, dst[y0:y1], mask=valid[y0:y1])
             if count_dtype is np.uint32:
                 # cv2.add has no unsigned 32-bit path; that many frames per
                 # group is unrealistic, but keep numpy as the fallback.
@@ -375,7 +390,7 @@ def _group_median(
     centre = np.empty((h, w, 3), np.float32)
     sigma = np.empty((h, w, 3), np.float32) if compute_sigma else None
     factor = np.float32(
-        1.4826 * _MAD_CORRECTION * math.sqrt(max(1.0, n / groups))
+        1.4826 * _mad_correction(groups) * math.sqrt(max(1.0, n / groups))
     )
     for y0, y1 in bands:
         cur = [sums[g][y0:y1] for g in range(groups)]
@@ -444,7 +459,6 @@ def _stack_select(
     reject_low = float(getattr(settings, "reject_low", 4.0))
     reject_high = float(getattr(settings, "reject_high", 4.0))
     reject_dilate = int(getattr(settings, "reject_dilate", 1))
-    weighted = bool(getattr(settings, "weighted", False))
 
     p_mid = p0 + 0.806 * (p1 - p0)
     centre, sigma = _group_median(
@@ -490,13 +504,6 @@ def _stack_select(
         _check_cancel(cancel)
         warped, valid = _warp_frame_u16(arrays[i], transforms[i])
 
-        wt = 1.0
-        if weighted:
-            sub = to_float(warped[::8, ::8]) - centre[::8, ::8]
-            scale = float(np.median(np.abs(sub))) * 1.4826
-            del sub
-            wt = 1.0 / max(scale * scale, 1e-8)
-
         for y0, y1 in bands:
             hh = y1 - y0
             band = band_f[:hh]
@@ -505,8 +512,6 @@ def _stack_select(
                 bp = bad_pixels[y0:y1]
                 if bp.any():
                     band[bp] = centre[y0:y1][bp]
-            if weighted:
-                np.multiply(band, np.float32(wt), out=band)
 
             # kept = pixel within [lo, hi] on every channel, dilated rejection.
             cv2.inRange(band, lo[y0:y1], hi[y0:y1], good_u8[:hh])

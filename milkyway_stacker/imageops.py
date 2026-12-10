@@ -77,6 +77,16 @@ def apply_color_space(img: np.ndarray, space: str) -> np.ndarray:
     ).astype(np.float32)
 
 
+def srgb_decode(img: np.ndarray) -> np.ndarray:
+    """Invert the sRGB transfer curve (display 0..1 -> scene-linear 0..1)."""
+    x = np.clip(img, 0.0, 1.0)
+    return np.where(
+        x <= 0.04045,
+        x / 12.92,
+        np.power((x + 0.055) / 1.055, 2.4),
+    ).astype(np.float32)
+
+
 # --------------------------------------------------------------------- resize
 def resize(arr: np.ndarray, width: int, height: int, area: bool = True) -> np.ndarray:
     width = max(1, int(width))
@@ -149,6 +159,34 @@ def mtf_stretch(
     return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 
+def asinh_stretch(
+    linear: np.ndarray,
+    strength: float,
+    black: float = 0.0,
+    white: float = 1.0,
+) -> np.ndarray:
+    """Asinh stretch (Lupton et al. 2004); ``strength`` 0..100, 0 is identity.
+
+    ``y = asinh(a x) / asinh(a)`` with ``a = 10 ** (2.5 * strength / 100)``.  All
+    channels share one curve, so a grey sky stays grey and star colours keep
+    their ratios until the shoulder compresses them.  It is monotonic and never
+    clips the top of the range, which is what makes it usable as a linear
+    deep-sky stretch rather than a preview.
+    """
+    x = np.asarray(linear, dtype=np.float32)
+    s = float(np.clip(strength, 0.0, 100.0)) / 100.0
+    low = float(np.clip(black, 0.0, 0.9))
+    high = float(np.clip(white, low + 1e-4, 1.0))
+    if low > 0.0 or high < 1.0:
+        x = np.clip((x - low) / (high - low), 0.0, 1.0)
+    else:
+        x = np.clip(x, 0.0, 1.0)
+    if s <= 0.0:
+        return x.astype(np.float32, copy=False)
+    a = float(10.0 ** (2.5 * s))
+    return (np.arcsinh(a * x) / np.arcsinh(a)).astype(np.float32)
+
+
 def target_midtone(x: float, target: float = 0.10) -> float:
     """Return the MTF ``m`` that maps normalised level ``x`` to ``target``.
 
@@ -217,6 +255,28 @@ def _display_stretch(rgb: np.ndarray, still: bool) -> np.ndarray:
     midtone = target_midtone(median_norm, 0.25)
     out = mtf_stretch(rgb, shadows, highlights, midtone)
     return _soft_highlight_rolloff(out, amount=0.20)
+
+
+def preview_encode(
+    img: np.ndarray,
+    max_dim: int = 1400,
+) -> np.ndarray:
+    """Linear float image -> 8-bit sRGB preview with no stretch.
+
+    This is the display transform that ``output.save_result`` applies (sRGB
+    encode only), so a preview of already-developed stills matches the file
+    instead of being brightened by a measured MTF stretch.
+    """
+    small, _ = resize_to_max(img, max_dim, area=True)
+    if small.ndim == 2:
+        rgb = np.repeat(small[..., None], 3, axis=2)
+    else:
+        rgb = small
+    if rgb.size == 0:
+        return np.zeros((2, 2, 3), np.uint8)
+    rgb = np.asarray(rgb, dtype=np.float32)
+    srgb = apply_color_space(np.clip(rgb, 0.0, 1.0), "srgb")
+    return (np.clip(srgb, 0, 1) * 255.0 + 0.5).astype(np.uint8)
 
 
 def preview_from_linear(

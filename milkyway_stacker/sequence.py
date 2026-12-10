@@ -11,11 +11,14 @@ from collections.abc import Callable, Iterator
 
 import numpy as np
 
+from .align import estimate_alignment, warp_tile
 from .config import StackSettings
 from .develop import render_preview
-from .imageops import to_float
+from .imageops import gaussian_blur, to_float
 from .mask import SkyMask
 from .rawio import decode_image
+from .stars import detect_stars
+from .trails import estimate_gap_length, fill_gaps
 
 ProgressFn = Callable[[float, str], None]
 CancelFn = Callable[[], bool]
@@ -35,11 +38,15 @@ def _check(cancel: CancelFn | None):
         raise InterruptedError("Export cancelled.")
 
 
-def _blend(accumulator: np.ndarray, frame: np.ndarray, mode: str) -> np.ndarray:
+def _blend(accumulator: np.ndarray, frame: np.ndarray, mode: str,
+           count: int = 1) -> np.ndarray:
     if mode == "darken":
         return np.minimum(accumulator, frame)
     if mode == "average":
-        return (accumulator + frame) * 0.5
+        # A true running mean; ``(a + frame) * 0.5`` is an exponential average
+        # where the last frame dominates, so an averaged movie did not match
+        # the averaged stack.
+        return accumulator + (frame - accumulator) / max(int(count), 1)
     if mode == "add":
         return np.clip(accumulator + frame, 0.0, 1.0)
     if mode == "multiply":
@@ -58,19 +65,35 @@ def iter_trail_buildup(
     progress: ProgressFn | None = None,
     cancel: CancelFn | None = None,
 ) -> Iterator[np.ndarray]:
-    """Yield the cumulative trail image after each source frame."""
+    """Yield the cumulative trail image after each source frame.
+
+    The movie follows the same order of operations as the still stack
+    (:func:`trails.stack_trails`): segmentation, optional alignment, comet
+    weighting, then blending.  Gap filling runs on the final frame only -- it is
+    a property of the finished trail, and running the directional search on all
+    200 intermediate frames would multiply the export time for a result nobody
+    can see.
+    """
     if not paths:
         return
     total = len(paths)
     accumulator: np.ndarray | None = None
-    first_linear: np.ndarray | None = None
+    plain: np.ndarray | None = None
+    first_frame: np.ndarray | None = None
     alpha: np.ndarray | None = None
     n_tail = max(1.0, float(stack.trail_tail) / 100.0 * total)
     mode = stack.trail_blend
     comet = bool(stack.trail_comet and mode == "lighten")
+    align = bool(getattr(stack, "trail_align", False))
+    align_mode = str(getattr(stack, "align_model", "rotation"))
+    ref_stars: np.ndarray | None = None
+
     for index, path in enumerate(paths):
         _check(cancel)
-        arr, _ = decode_image(path, half_size=True, max_dim=max_dim)
+        # No half-size decode: an exported sequence keeps the source
+        # resolution, and a video is resized from the full frame rather than
+        # from a demosaiced half frame.
+        arr, _ = decode_image(path, max_dim=max_dim)
         frame = to_float(arr)
         if frame.ndim == 2:
             frame = np.repeat(frame[..., None], 3, axis=2)
@@ -78,8 +101,29 @@ def iter_trail_buildup(
         if alpha is None or alpha.shape[:2] != (h, w):
             alpha = (mask.alpha(h, w) if mask is not None
                      else np.ones((h, w), np.float32))
-        if first_linear is None:
-            first_linear = frame.copy()
+            if not np.all(alpha > 0.999):
+                sigma = max(1.0, 0.002 * min(h, w))
+                alpha = np.clip(gaussian_blur(alpha, sigma), 0.0, 1.0)
+        if first_frame is None:
+            first_frame = frame.copy()
+
+        if align and w > 8 and h > 8:
+            try:
+                stars = detect_stars(frame, alpha, max_stars=400, max_dim=1200)
+                if ref_stars is None:
+                    ref_stars = stars
+                elif len(stars) >= 6 and len(ref_stars) >= 6:
+                    al = estimate_alignment(
+                        ref_stars, stars, (h, w), (h, w), mode=align_mode)
+                    if al.success and al.rms <= 6.0:
+                        warped, ok = warp_tile(frame, al, 0, 0, w, h)
+                        # Keep the original frame outside the warped area so
+                        # the foreground is not black in the movie.
+                        frame = np.where(ok[..., None], warped, frame)
+            except Exception:
+                # A frame the matcher cannot solve simply stays unwarped,
+                # exactly like the still stack's alignment fallback.
+                pass
 
         weight = 1.0
         if comet:
@@ -92,20 +136,49 @@ def iter_trail_buildup(
 
         if accumulator is None:
             accumulator = weighted.copy()
+            count = 1
         elif comet and stack.trail_fade == "end":
             decay = float(max(0.02, np.exp(-1.0 / n_tail)))
             accumulator = np.maximum(accumulator * decay, weighted)
+            count += 1
         elif comet:
             accumulator = np.maximum(accumulator, weighted)
+            count += 1
         else:
-            accumulator = _blend(accumulator, weighted, mode)
+            count += 1
+            accumulator = _blend(accumulator, weighted, mode, count)
 
-        if alpha is not None and first_linear is not None and \
-                not np.all(alpha > 0.999):
-            output = accumulator * alpha[..., None] + \
-                first_linear * (1.0 - alpha[..., None])
-        else:
-            output = accumulator
+        # Keep foreground in the comet look exactly as the still stack does:
+        # the plain (unweighted) maximum, not the first frame, or the movie
+        # would end up darker on the foreground than the stack.
+        use_plain = comet and not np.all(alpha > 0.999)
+        if use_plain:
+            if plain is None:
+                plain = frame.copy()
+            else:
+                np.maximum(plain, frame, out=plain)
+
+        output = accumulator
+        if use_plain and plain is not None:
+            a = alpha[..., None]
+            output = accumulator * a + plain * (1.0 - a)
+
+        if index == total - 1 and stack.gap_fill:
+            gap = int(stack.gap_length)
+            if stack.gap_auto:
+                try:
+                    gap = estimate_gap_length(
+                        [first_frame, frame], alpha, max_dim=900)
+                except Exception:
+                    gap = int(stack.gap_length)
+            output, _mask = fill_gaps(
+                output, alpha, gap,
+                float(stack.gap_sensitivity),
+                float(stack.gap_amount),
+                auto=False,
+                cancel=cancel,
+            )
+
         display = render_preview(
             output.astype(np.float32), develop, sky_alpha=alpha, max_dim=max_dim,
             **_develop_flags(develop))
@@ -127,7 +200,7 @@ def iter_input_frames(
     total = max(1, len(paths))
     for index, path in enumerate(paths):
         _check(cancel)
-        arr, _ = decode_image(path, half_size=True, max_dim=max_dim)
+        arr, _ = decode_image(path, max_dim=max_dim)
         linear = to_float(arr)
         if linear.ndim == 2:
             linear = np.repeat(linear[..., None], 3, axis=2)

@@ -1,8 +1,8 @@
 """Export finished images, frame sequences and time-lapse videos.
 
 The images handed to this module are already display-referred sRGB data in the
-0..1 range.  ``save_image`` optionally re-encodes that data for linear or
-Adobe RGB delivery, but never applies a tone curve of its own.
+0..1 range.  ``save_image`` optionally re-encodes that data for linear
+delivery, but never applies a tone curve of its own.
 
 Video writing pipes raw ``rgb24`` frames to the system ``ffmpeg`` binary so the
 application does not need any Python video dependency.
@@ -19,10 +19,12 @@ from itertools import chain
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from .config import COLOR_SPACES
+from .fileio import atomic_write, part_path, remove as _remove
 from .imageops import resize, tpdf_dither
+from .tifftags import extra_tags
 
 try:  # pragma: no cover - ImageCms is present in normal Pillow installs
     from PIL import ImageCms
@@ -43,9 +45,11 @@ _FORMAT_EXTENSIONS = {
     "tiff8": ".tif",
     "jpeg": ".jpg",
     "png": ".png",
+    "fits": ".fits",
 }
 
-_IMAGE_SUFFIXES = {".tif", ".tiff", ".jpg", ".jpeg", ".png", ".bmp"}
+_IMAGE_SUFFIXES = {".tif", ".tiff", ".jpg", ".jpeg", ".png", ".bmp",
+                   ".fit", ".fits", ".fts"}
 
 _CODECS = {
     "h264": ("libx264", ".mp4"),
@@ -75,6 +79,8 @@ def _format_suffixes(fmt: str) -> set[str]:
         return {".tif", ".tiff"}
     if fmt == "jpeg":
         return {".jpg", ".jpeg"}
+    if fmt == "fits":
+        return {".fit", ".fits", ".fts"}
     return {".png"}
 
 
@@ -107,7 +113,10 @@ def _to_display_float(image: Any) -> np.ndarray:
     if arr.dtype == np.uint16:
         return arr.astype(np.float32) * (1.0 / 65535.0)
     if np.issubdtype(arr.dtype, np.floating):
-        return np.clip(arr.astype(np.float32, copy=False), 0.0, 1.0)
+        arr = np.nan_to_num(
+            arr.astype(np.float32, copy=False), nan=0.0, posinf=1.0, neginf=0.0
+        )
+        return np.clip(arr, 0.0, 1.0)
     raise ExportError(f"Unsupported image dtype: {arr.dtype}")
 
 
@@ -124,10 +133,7 @@ def _encode_for_space(image: np.ndarray, space: str) -> np.ndarray:
         raise ExportError(f"Unknown colour space: {space!r}")
     if space == "srgb":
         return np.clip(image, 0.0, 1.0)
-    linear = _srgb_to_linear(image)
-    if space == "linear":
-        return linear
-    return np.power(linear, 1.0 / 2.19921875).astype(np.float32)
+    return _srgb_to_linear(image)
 
 
 def _to_u8(image: np.ndarray) -> np.ndarray:
@@ -182,8 +188,15 @@ def save_image(
     Pillow can create the profile.
     """
     fmt = _known_format(fmt)
+    if color_space == "adobe":  # legacy recipes: the option was mislabelled
+        color_space = "srgb"
     if color_space not in COLOR_SPACES:
         raise ExportError(f"Unknown colour space: {color_space!r}")
+    if color_space == "linear" and fmt not in ("tiff", "fits"):
+        raise ExportError(
+            "Linear output needs 16-bit TIFF or FITS: 8-bit formats cannot "
+            "hold a linear tone curve without posterising the sky."
+        )
 
     image = _to_display_float(display)
     percent = float(resize_percent)
@@ -194,66 +207,90 @@ def save_image(
         height = max(1, int(round(image.shape[0] * percent / 100.0)))
         image = resize(image, width, height, area=True)
 
+    if fmt == "fits":
+        # ``image`` is always display-referred sRGB, whatever colour space the
+        # caller asked for, and FITS is expected to be scene-linear.  Decode
+        # the transfer curve in both cases: writing the sRGB-encoded pixels as
+        # if they were linear make the file ~2.2 stops too bright.
+        from .fitsio import write_fits
+        linear_image = _encode_for_space(image, "linear")
+        return write_fits(
+            ensure_extension(path, "fits"), linear_image, float32=True)
+
     encoded = _encode_for_space(image, color_space)
-    # Tag sRGB output only; a linear/Adobe-encoded file must not carry an
-    # sRGB profile that would make colour-managed viewers undo the encoding.
+    # Tag sRGB output only; a linear file must not carry an sRGB profile that
+    # would make colour-managed viewers undo the encoding.
     icc = _srgb_icc_profile() if color_space == "srgb" else None
+    linear = color_space == "linear"
     path = ensure_extension(path, fmt)
-    _make_parent(path)
 
-    if fmt == "tiff":
-        # 16-bit output keeps full precision: never dither before quantising.
-        data = _to_u16(encoded)
-        if tifffile is not None:
-            extra = (
-                [(34675, "B", len(icc), icc, True)] if icc is not None else None
-            )
-            tifffile.imwrite(
-                path,
-                np.ascontiguousarray(data),
-                photometric="rgb",
-                resolution=(300, 300),
-                description=metadata,
-                extratags=extra,
-            )
-        else:  # pragma: no cover - fallback for a minimal install
+    with atomic_write(path) as tmp:
+        if fmt == "tiff":
+            # 16-bit output keeps full precision: never dither before quantising.
+            data = _to_u16(encoded)
+            if tifffile is not None:
+                tifffile.imwrite(
+                    tmp,
+                    np.ascontiguousarray(data),
+                    photometric="rgb",
+                    resolution=(300, 300),
+                    description=metadata or None,
+                    extratags=extra_tags(icc, linear),
+                )
+            else:  # pragma: no cover - fallback for a minimal install
+                kwargs = {"icc_profile": icc} if icc is not None else {}
+                Image.fromarray(data).save(
+                    tmp, compression="tiff_deflate", **kwargs
+                )
+            return path
+
+        dithered = tpdf_dither(encoded) if dither else np.clip(encoded, 0.0, 1.0)
+
+        if fmt == "tiff8":
+            data8 = np.ascontiguousarray(_to_u8(dithered))
+            if tifffile is not None:
+                tifffile.imwrite(
+                    tmp,
+                    data8,
+                    photometric="rgb",
+                    resolution=(300, 300),
+                    compression="deflate",
+                    description=metadata or None,
+                    extratags=extra_tags(icc, False),
+                )
+            else:  # pragma: no cover - minimal install
+                kwargs = {"icc_profile": icc} if icc is not None else {}
+                Image.fromarray(data8).save(
+                    tmp, compression="tiff_deflate", **kwargs
+                )
+            return path
+
+        rgb8 = np.ascontiguousarray(_to_u8(dithered))
+        image_out = Image.fromarray(rgb8)
+        if fmt == "jpeg":
+            exif = image_out.getexif()
+            if metadata:
+                exif[0x010E] = metadata  # ImageDescription
             kwargs = {"icc_profile": icc} if icc is not None else {}
-            Image.fromarray(data).save(
-                path, compression="tiff_deflate", **kwargs
+            image_out.save(
+                tmp,
+                format="JPEG",
+                quality=int(max(1, min(100, quality))),
+                subsampling=int(max(0, min(2, subsampling))),
+                progressive=True,
+                exif=exif,
+                dpi=(300, 300),
+                **kwargs,
             )
-        return path
+            return path
 
-    dithered = tpdf_dither(encoded) if dither else np.clip(encoded, 0.0, 1.0)
-
-    if fmt == "tiff8":
-        kwargs = {"icc_profile": icc} if icc is not None else {}
-        Image.fromarray(_to_u8(dithered)).save(
-            path, compression="tiff_deflate", **kwargs
-        )
-        return path
-
-    rgb8 = np.ascontiguousarray(_to_u8(dithered))
-    image_out = Image.fromarray(rgb8)
-    if fmt == "jpeg":
-        exif = image_out.getexif()
+        # PNG
+        info = PngImagePlugin.PngInfo()
         if metadata:
-            exif[0x010E] = metadata  # ImageDescription
+            info.add_text("Description", metadata)
         kwargs = {"icc_profile": icc} if icc is not None else {}
-        image_out.save(
-            path,
-            quality=int(max(1, min(100, quality))),
-            subsampling=int(max(0, min(2, subsampling))),
-            progressive=True,
-            exif=exif,
-            dpi=(300, 300),
-            **kwargs,
-        )
+        image_out.save(tmp, format="PNG", optimize=True, pnginfo=info, **kwargs)
         return path
-
-    # PNG
-    kwargs = {"icc_profile": icc} if icc is not None else {}
-    image_out.save(path, optimize=True, **kwargs)
-    return path
 
 
 # ----------------------------------------------------------------- sequence
@@ -261,6 +298,26 @@ def _sequence_fraction(index: int, total: int | None) -> float:
     if total:
         return min(1.0, index / float(total))
     return 1.0 - math.exp(-index / 25.0)
+
+
+def _sequence_frames(folder: str, prefix: str, suffixes: set[str]) -> dict[int, str]:
+    """Existing numbered frames of one export, keyed by index."""
+    found: dict[int, str] = {}
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return found
+    head = prefix + "_"
+    for name in names:
+        if not name.startswith(head):
+            continue
+        root, ext = os.path.splitext(name)
+        if ext.lower() not in suffixes:
+            continue
+        digits = root[len(head):]
+        if len(digits) == 5 and digits.isdigit():
+            found[int(digits)] = os.path.join(folder, name)
+    return found
 
 
 def save_sequence(
@@ -271,12 +328,39 @@ def save_sequence(
     quality: int = 95,
     color_space: str = "srgb",
     metadata: str = "",
+    resize_percent: int = 100,
     progress: ProgressFn | None = None,
     cancel: CancelFn | None = None,
+    *,
+    overwrite: bool = True,
 ) -> list[str]:
-    """Write numbered frames (``prefix_00001.ext``) into ``folder``."""
+    """Write numbered frames (``prefix_00001.ext``) into ``folder``.
+
+    Frames are written atomically one by one, so cancelling leaves complete
+    files, never a half-written frame.  When the export finishes, frames left
+    over from an earlier, longer export are removed so the folder always
+    matches the last render.
+    """
     fmt = _known_format(fmt)
+    if color_space == "adobe":  # legacy recipes
+        color_space = "srgb"
+    if color_space not in COLOR_SPACES:
+        raise ExportError(f"Unknown colour space: {color_space!r}")
+    if color_space == "linear" and fmt not in ("tiff", "fits"):
+        raise ExportError(
+            "Linear output needs 16-bit TIFF or FITS: 8-bit formats cannot "
+            "hold a linear tone curve without posterising the sky."
+        )
     os.makedirs(folder, exist_ok=True)
+    suffixes = _format_suffixes(fmt)
+    percent = int(max(1, min(400, int(resize_percent or 100))))
+
+    existing = _sequence_frames(folder, prefix, suffixes)
+    if existing and not overwrite:
+        raise ExportError(
+            f"{folder} already contains {len(existing)} {prefix} frames. "
+            "Choose another folder or confirm replacing them."
+        )
 
     try:
         total: int | None = len(frames)  # type: ignore[arg-type]
@@ -297,6 +381,7 @@ def save_sequence(
                 quality=quality,
                 color_space=color_space,
                 metadata=metadata,
+                resize_percent=percent,
             )
         )
         _progress(
@@ -304,6 +389,12 @@ def save_sequence(
             _sequence_fraction(index, total),
             f"Saving frame {index}" + (f" of {total}" if total else ""),
         )
+
+    # Remove frames from an earlier, longer export (never touches other files).
+    for index, stale in _sequence_frames(folder, prefix, suffixes).items():
+        if index > len(paths):
+            _remove(stale)
+
     _progress(progress, 1.0, f"Exported {len(paths)} frames.")
     return paths
 
@@ -338,6 +429,7 @@ def _frame_to_u8(frame: Any) -> np.ndarray:
     if arr.dtype == np.uint8:
         return np.ascontiguousarray(arr)
     if np.issubdtype(arr.dtype, np.floating):
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
         data = np.clip(arr, 0.0, 1.0) * 255.0 + 0.5
     elif arr.dtype == np.uint16:
         data = arr.astype(np.float32) * (255.0 / 65535.0) + 0.5
@@ -367,8 +459,9 @@ def _target_size(width: int, height: int, resolution: str, even: bool) -> tuple[
 
 
 def _crf_for_quality(quality: int) -> int:
+    """Map 1..100 onto CRF 51..12 (lower CRF = better)."""
     q = max(1, min(100, int(quality)))
-    return int(round(16.0 + (100.0 - q) * (14.0 / 99.0)))
+    return int(round(51.0 - (q - 1) * (39.0 / 99.0)))
 
 
 def _close_stdin(process: subprocess.Popen) -> None:
@@ -407,14 +500,6 @@ def _terminate(process: subprocess.Popen) -> str:
     return _read_stderr(process)
 
 
-def _remove(path: str) -> None:
-    try:
-        if os.path.isfile(path):
-            os.remove(path)
-    except OSError:
-        pass
-
-
 def encode_video(
     frames: Iterable[Any],
     path: str,
@@ -451,10 +536,13 @@ def encode_video(
         total = None
 
     encoder, _ = _CODECS[codec]
-    even = codec in ("h264", "hevc")
+    # Every delivery codec here needs even dimensions (ProRes 422 included).
+    even = True
     width, height = _target_size(first8.shape[1], first8.shape[0], resolution, even)
     path = _video_path(path, codec)
     _make_parent(path)
+    tmp = part_path(path)
+    _remove(tmp)
     _progress(progress, 0.0, "Starting video encoder…")
 
     command = [
@@ -484,7 +572,7 @@ def encode_video(
         command += ["-pix_fmt", "yuv420p", "-preset", "medium"]
         if codec == "hevc":
             command += ["-tag:v", "hvc1"]
-    command += ["-movflags", "+faststart", path]
+    command += ["-movflags", "+faststart", tmp]
 
     process = subprocess.Popen(
         command,
@@ -510,7 +598,7 @@ def encode_video(
             )
     except InterruptedError:
         _terminate(process)
-        _remove(path)
+        _remove(tmp)
         raise
     except BrokenPipeError:
         _close_stdin(process)
@@ -520,26 +608,27 @@ def encode_video(
             process.kill()
             process.wait()
         error = _read_stderr(process)
-        _remove(path)
+        _remove(tmp)
         raise ExportError(
             "ffmpeg stopped while encoding" + (f": {error}" if error else ".")
         ) from None
     except ExportError:
         _terminate(process)
-        _remove(path)
+        _remove(tmp)
         raise
     except Exception:
         _terminate(process)
-        _remove(path)
+        _remove(tmp)
         raise
 
     _close_stdin(process)
     error = _read_stderr(process)
     code = process.wait()
     if code != 0:
-        _remove(path)
+        _remove(tmp)
         detail = error or f"exit code {code}"
         raise ExportError(f"ffmpeg failed: {detail}")
 
+    os.replace(tmp, path)
     _progress(progress, 1.0, "Video export complete.")
     return path

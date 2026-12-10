@@ -92,13 +92,22 @@ def test_memmap_cache_cleanup(tmp_root: str):
     P.tempfile.mkdtemp = tracking_mkdtemp
     P._physical_memory = lambda: 1          # force the disk cache
     try:
-        # one unreadable frame in the middle of a larger set
+        # one unreadable frame in the middle of a larger set is skipped rather
+        # than aborting the whole stack
         paths, _, _ = make_dataset(tmp_root)
         bad = os.path.join(tmp_root, "broken.tif")
         with open(bad, "wb") as fh:
             fh.write(b"this is not a tiff")
         job = StackJob(star_paths=[paths[0], paths[1], bad],
                        base_index=0,
+                       output_path=os.path.join(tmp_root, "withskip.tif"),
+                       settings=StackSettings(), mask=SkyMask())
+        result = run_job(job)
+        assert result.stats["frames_used"] == 2, result.stats["frames_used"]
+        assert os.path.isfile(os.path.join(tmp_root, "withskip.tif"))
+
+        # ...but a set with no readable frame still fails cleanly
+        job = StackJob(star_paths=[bad], base_index=0,
                        output_path=os.path.join(tmp_root, "never.tif"),
                        settings=StackSettings(), mask=SkyMask())
         try:
@@ -106,8 +115,7 @@ def test_memmap_cache_cleanup(tmp_root: str):
         except PipelineError:
             pass
         else:
-            raise AssertionError("a corrupt frame did not raise PipelineError")
-        assert made, "memmap path was never exercised"
+            raise AssertionError("an all-corrupt set did not raise PipelineError")
         assert not any(os.path.exists(d) for d in made), (
             "frame cache left behind after a failed load", made)
 
@@ -137,11 +145,74 @@ def test_memmap_cache_cleanup(tmp_root: str):
     print("memmap cache cleanup: ok")
 
 
+def test_still_preview_matches_the_saved_curve():
+    """A finished still preview must not add a stretch the file never gets."""
+    from milkyway_stacker.imageops import apply_color_space
+    from milkyway_stacker.pipeline import _preview
+    yy, xx = np.mgrid[0:40, 0:60].astype(np.float32)
+    linear = np.repeat((0.02 + 0.2 * yy / 40 + 0.05 * xx / 60)[..., None],
+                       3, axis=2).astype(np.float32)
+    got = _preview(linear, True).astype(np.float32) / 255.0
+    want = apply_color_space(np.clip(linear, 0.0, 1.0), "srgb")
+    assert float(np.max(np.abs(got - want))) < 1.5 / 255.0
+    print("still preview matches the export curve: ok")
+
+
+def test_base_survives_a_skipped_frame(tmp_root: str):
+    """The chosen base must follow its file, not its old list position."""
+    paths, _darks, _flats = make_dataset(tmp_root)
+    with open(paths[1], "wb") as fh:
+        fh.write(b"not an image")
+    out = os.path.join(tmp_root, "base_stack.tif")
+    job = StackJob(
+        star_paths=paths, base_index=2, output_path=out,
+        settings=StackSettings(method="select"),
+    )
+    logs = []
+    res = run_job(job, log=logs.append)
+    assert any("Skipped star_01.tif" in line for line in logs), logs
+    assert res.stats["base"] == os.path.basename(paths[2]), (
+        res.stats["base"], os.path.basename(paths[2]))
+    print("base remap after a skipped frame: ok")
+
+
+def test_bias_frames(tmp_root: str):
+    """Bias frames must reach both the dark and the flat, and the lights."""
+    paths, darks, flats = make_dataset(tmp_root)
+    rng = np.random.default_rng(9)
+    h, w = 600, 800
+    bias = []
+    for i in range(5):
+        frame = np.clip(0.0015 + rng.normal(0, 0.0002, (h, w, 3)), 0, 1)
+        p = os.path.join(tmp_root, f"bias_{i:02d}.tif")
+        save(p, frame.astype(np.float32))
+        bias.append(p)
+    out = os.path.join(tmp_root, "bias_stack.tif")
+    job = StackJob(
+        star_paths=paths[:3], base_index=1,
+        dark_paths=darks, flat_paths=flats, bias_paths=bias,
+        output_path=out,
+        settings=StackSettings(method="select", auto_brightness=True),
+        keep_image=True,
+    )
+    logs = []
+    run_job(job, log=logs.append)
+    assert any("Master bias built" in line for line in logs), logs
+    assert os.path.isfile(out)
+    data = tifffile.imread(out)
+    assert data.dtype == np.uint16 and data.shape == (h, w, 3)
+    assert data.max() > 20000
+    print("bias calibration wiring: ok")
+
+
 def main():
     with tempfile.TemporaryDirectory() as root:
         paths, darks, flats = make_dataset(root)
         test_gray_alpha_tiff(root)
         test_memmap_cache_cleanup(root)
+        test_still_preview_matches_the_saved_curve()
+        test_base_survives_a_skipped_frame(root)
+        test_bias_frames(root)
         out = os.path.join(root, "stacked.tif")
         mask = SkyMask(kind="gradient", line=0.72, gradient=0.08)
         settings = StackSettings(
@@ -180,6 +251,13 @@ def main():
         assert data.shape == (600, 800, 3)
         assert data.max() > 20000, "output is unexpectedly dark"
         assert 0.0 <= min(prog) and max(prog) <= 1.0
+
+        # The timing report drives the log line and the benchmark summary; a
+        # missing key used to mean a silently absent phase in both.
+        for key in ("decode", "segment", "detect", "align", "stack",
+                    "enhance", "total"):
+            assert key in res.stats["timings"], (key, res.stats["timings"])
+            assert res.stats["timings"][key] >= 0.0
 
         # preview run (must not write anything)
         pjob = StackJob(

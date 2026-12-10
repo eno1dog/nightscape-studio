@@ -53,9 +53,9 @@ HELP: dict[str, HelpTopic] = {
     "stack.sigma": HelpTopic(
         "Sigma clip",
         "How strongly outlier pixels are rejected.",
-        "A value around 2.5 is a good starting point. Lower values reject more "
-        "aggressively (cleaner but softer); higher values keep more data but let "
-        "more satellite trails through.",
+        "A value around 3 to 4 is a good starting point. Lower values reject "
+        "more aggressively (cleaner but softer); higher values keep more data "
+        "but let more satellite trails through.",
     ),
     "trails.blend": HelpTopic(
         "Blend mode",
@@ -252,8 +252,9 @@ HELP: dict[str, HelpTopic] = {
     "output.color": HelpTopic(
         "Colour space",
         "How the linear stack is encoded on disk.",
-        "sRGB is correct for the web and most displays. Adobe RGB keeps a wider "
-        "gamut for print. Linear writes untouched linear values for technical use.",
+        "sRGB is correct for the web and most displays. Linear keeps untouched "
+        "scene values for another editor; write it as 16-bit TIFF or float FITS, "
+        "never as an 8-bit file.",
     ),
     "output.timelapse": HelpTopic(
         "Time-lapse",
@@ -333,9 +334,45 @@ HELP: dict[str, HelpTopic] = {
     ),
     "develop.auto_stretch": HelpTopic(
         "Auto stretch",
-        "A robust deep-sky stretch for faint linear data.",
-        "Lifts the faint nebulosity while protecting the stars. Best for linear "
-        "telescope stacks; use it sparingly on already bright nightscapes.",
+        "A screen-transfer stretch for faint linear data.",
+        "Finds the sky's black point and lifts the faint nebulosity with a "
+        "midtone curve, the same preview stretch PixInsight and Siril use. "
+        "Nothing is clipped at the top, so star cores keep their detail. Best "
+        "for linear telescope stacks; for a nightscape it can look flat.",
+    ),
+    "develop.stretch": HelpTopic(
+        "Linear stretch",
+        "Lift the faint parts of a linear stack.",
+        "An asinh stretch applied in linear light before the tone controls. "
+        "All channels share one curve, so the sky stays grey and star colours "
+        "keep their ratios. 0 leaves the data untouched; 50 is a good starting "
+        "point for a deep-sky stack. Ignored while Auto stretch is on.",
+    ),
+    "develop.star_balance": HelpTopic(
+        "Balance from the stars",
+        "White-balance the frame using its own stars.",
+        "Measures the colour of the brightest detected stars and adjusts the "
+        "channels so their median is neutral. Use it when the Milky Way fills "
+        "the frame and there is no clean background patch to pick. It runs "
+        "after Subtract sky gradient, so the measurement sees the corrected "
+        "background.",
+    ),
+    "develop.deconvolve": HelpTopic(
+        "Deconvolve",
+        "Undo some of the blur that the lens and atmosphere added.",
+        "Richardson-Lucy sharpening on the linear image before any stretch. "
+        "Start with 8-12 iterations; higher values recover finer detail but "
+        "begin to ring around bright stars. It is only meaningful on a linear "
+        "stack, and it does nothing to a JPEG that has already been stretched. "
+        "The preview is a scaled-down copy, so it shows much less of the effect "
+        "than the full-resolution export; judge the result once, at 100 %.",
+    ),
+    "develop.deconvolve_sigma": HelpTopic(
+        "Deconvolve radius",
+        "How wide the blur is that deconvolution should undo.",
+        "The radius in pixels of the Gaussian point-spread function. Around "
+        "1-2 px suits a well-focused lens; increase it if stars are visibly "
+        "soft. Too large a radius sharpens noise instead of stars.",
     ),
     "develop.background": HelpTopic(
         "Subtract sky gradient",
@@ -525,8 +562,8 @@ HELP: dict[str, HelpTopic] = {
     "export.color": HelpTopic(
         "Export colour space",
         "The colour encoding written into the file.",
-        "sRGB for screens and the web, Adobe RGB for print workflows, linear for "
-        "technical pipelines.",
+        "sRGB for screens and the web. Linear for technical pipelines and for "
+        "continuing in another editor; it needs 16-bit TIFF or float FITS.",
     ),
     "export.codec": HelpTopic(
         "Video codec",

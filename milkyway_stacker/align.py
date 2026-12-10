@@ -541,8 +541,16 @@ def _fit_radial(
     ar, ai, tx, ty, k1 = res.x
     rms0 = float(np.sqrt(np.mean(np.abs(
         a * (P[:, 0] + 1j * P[:, 1]) + t - (Q[:, 0] + 1j * Q[:, 1])) ** 2)))
-    d = residual(res.x)
-    rms1 = float(np.sqrt(np.mean(d * d)))
+    # Compare the two models in the same units.  ``residual`` returns real and
+    # imaginary parts as a 2N vector, so sqrt(mean(d*d)) was exactly rms0/sqrt(2)
+    # -- the old test therefore accepted distortion on every single frame.
+    dx = P[:, 0] - cx
+    dy = P[:, 1] - cy
+    factor = 1.0 + k1 * (dx * dx + dy * dy) / (rn * rn)
+    xd = cx + dx * factor
+    yd = cy + dy * factor
+    pred = (ar + 1j * ai) * (xd + 1j * yd) + (tx + 1j * ty)
+    rms1 = float(np.sqrt(np.mean(np.abs(pred - (Q[:, 0] + 1j * Q[:, 1])) ** 2)))
     if rms1 > rms0 * 0.98 or abs(k1) < 1e-5:
         return 0.0, a, t, rms0
     return float(k1), complex(ar, ai), complex(tx, ty), rms1
@@ -662,12 +670,15 @@ def _support(
     img_stars: np.ndarray,
     tol: float,
 ) -> int:
+    """One-to-one star support: each image star may support only one prediction.
+
+    The old nearest-neighbour count let several reference stars claim the same
+    image star, so a wrong transform on a crowded field looked well supported.
+    """
     if len(ref_stars) == 0 or len(img_stars) == 0:
         return 0
-    pred = al.map_points(ref_stars[:, :2])
-    tree = cKDTree(img_stars[:, :2])
-    d, _ = tree.query(pred, k=1, distance_upper_bound=tol)
-    return int(np.sum(np.isfinite(d)))
+    P, _Q = _guided_matches(ref_stars, img_stars, al, tol, ratio=1e9)
+    return int(len(P))
 
 
 def _residual_rms(al: Alignment, P: np.ndarray, Q: np.ndarray) -> float:
@@ -959,7 +970,11 @@ def estimate_alignment(
             return Alignment(success=False, note=f"implausible distortion ({det:.2f})")
     if not np.all(np.isfinite(H)):
         return Alignment(success=False, note="invalid transform")
-    required = max(8, int(0.15 * min(len(ref_stars), len(img_stars))))
+    # One-to-one support (each image star may back only one prediction) is much
+    # stricter than the old nearest-neighbour count, so 10 % of the shorter star
+    # list is already far above chance; the acceptance checks and the pipeline's
+    # resolution-aware residual limit do the rest.
+    required = max(8, int(0.10 * min(len(ref_stars), len(img_stars))))
     if support < required:
         return Alignment(
             success=False,
@@ -970,6 +985,15 @@ def estimate_alignment(
         out_inliers = int(support)
     if out_matches is None:
         out_matches = int(pairs)
+
+    # ``rms`` is the inlier residual.  A coverage residual over every star was
+    # tried and rejected: when the two frames have very different star depths
+    # (thin cloud, focus) most reference stars have no counterpart, so the
+    # metric grew with the *rotation* between frames and wrongly discarded
+    # everything more than ~2 degrees from the base.  Support plus the
+    # acceptance checks above are the reliable gates; the pipeline still
+    # applies a resolution-aware residual limit as a backstop.
+
     return Alignment(
         H=H, kind=kind, k1=k1,
         cx=cx, cy=cy, rn=rn, focal=focal, rotvec=rotvec,

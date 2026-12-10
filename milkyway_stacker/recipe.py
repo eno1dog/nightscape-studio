@@ -33,6 +33,7 @@ class Recipe:
     star_paths: list[str] = field(default_factory=list)
     dark_paths: list[str] = field(default_factory=list)
     flat_paths: list[str] = field(default_factory=list)
+    bias_paths: list[str] = field(default_factory=list)
     base_index: int = -1
     output_path: str = ""
     mask: SkyMask = field(default_factory=SkyMask)
@@ -51,6 +52,7 @@ class Recipe:
             "star_paths": list(self.star_paths),
             "dark_paths": list(self.dark_paths),
             "flat_paths": list(self.flat_paths),
+            "bias_paths": list(self.bias_paths),
             "base_index": int(self.base_index),
             "output_path": self.output_path,
             "mask": self.mask.to_dict(),
@@ -83,6 +85,7 @@ class Recipe:
             star_paths=[str(p) for p in data.get("star_paths", [])],
             dark_paths=[str(p) for p in data.get("dark_paths", [])],
             flat_paths=[str(p) for p in data.get("flat_paths", [])],
+            bias_paths=[str(p) for p in data.get("bias_paths", [])],
             base_index=base_index,
             output_path=str(data.get("output_path", "")),
             mask=mask,
@@ -117,7 +120,8 @@ class Recipe:
     # --------------------------------------------------------------- helpers
     def missing_files(self) -> list[str]:
         out: list[str] = []
-        for paths in (self.star_paths, self.dark_paths, self.flat_paths):
+        for paths in (self.star_paths, self.dark_paths, self.flat_paths,
+                      self.bias_paths):
             for path in paths:
                 if not os.path.isfile(path):
                     out.append(path)
@@ -129,6 +133,8 @@ class Recipe:
             bits.append(f"{len(self.dark_paths)} darks")
         if self.flat_paths:
             bits.append(f"{len(self.flat_paths)} flats")
+        if self.bias_paths:
+            bits.append(f"{len(self.bias_paths)} bias")
         if self.stack.mode == "trails":
             bits.append("star trails")
         else:

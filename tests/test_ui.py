@@ -120,6 +120,7 @@ def main():
         assert window.gallery.count() == 6
         assert window.dark_panel.count() == 4
         assert window.flat_panel.count() == 3
+        assert window.bias_panel.count() == 0
         # duplicates are ignored
         window.gallery.add_paths(paths[:2])
         assert window.gallery.count() == 6
@@ -274,6 +275,7 @@ def main():
             star_paths=window.gallery.paths(),
             dark_paths=window.dark_panel.paths(),
             flat_paths=window.flat_panel.paths(),
+            bias_paths=window.bias_panel.paths(),
             base_index=2,
             mask=window.mask,
             stack=window.stack_panel.collect(),
@@ -302,6 +304,20 @@ def main():
             Recipe.from_dict({"star_paths": [], "version": 2, "stack": "bad"})
         except RecipeError:
             pass
+        # A missing bias frame must be reported like a missing light/dark/flat.
+        lonely = Recipe(star_paths=[], bias_paths=["/nonexistent/bias.tif"])
+        assert lonely.missing_files() == ["/nonexistent/bias.tif"]
+        assert "bias" in lonely.describe()
+        # An asymmetric rejection setting survives load/save until the slider
+        # is actually moved.
+        asym = window.stack_panel.collect()
+        asym.reject_low, asym.reject_high = 4.0, 3.0
+        window.stack_panel.set_settings(asym)
+        kept = window.stack_panel.collect()
+        assert (kept.reject_low, kept.reject_high) == (4.0, 3.0), kept
+        window.stack_panel.sigma.set_value(2.5)
+        moved = window.stack_panel.collect()
+        assert (moved.reject_low, moved.reject_high) == (2.5, 2.5), moved
         print("recipe ok")
 
         # -------------------------------------------------------- export image
@@ -399,6 +415,36 @@ def main():
         assert window.develop_settings.preset == "Deep Sky"
         window.stack_settings.mode = "stars"
         print("preset follows mode ok")
+
+        # ------------------------------------------------- crop frame mapping
+        # The proxy can be 1500 px while the render is capped at 1400, so a
+        # crop dragged on the preview must be normalised against the rendered
+        # frame, not the proxy.  With rotation on, that difference shifts and
+        # shrinks the stored rectangle.
+        from milkyway_stacker.develop import _largest_inside_rect
+
+        window._dev_linear = np.zeros((960, 1500, 3), np.float32)
+        window.develop_panel.develop.rotation = 10.0
+        window.develop_panel.set_crop(None)
+        crop = window._crop_to_frame([0.25, 0.25, 0.75, 0.75])
+        rw, rh = 1400, int(round(960 * 1400.0 / 1500.0))
+        keep_w, keep_h = _largest_inside_rect(rw, rh, 10.0)
+        keep_w = int(max(1, min(rw, round(keep_w))))
+        keep_h = int(max(1, min(rh, round(keep_h))))
+        rx0 = (rw - keep_w) // 2
+        ry0 = (rh - keep_h) // 2
+        nx0, nx1 = rx0 / rw, (rx0 + keep_w) / rw
+        ny0, ny1 = ry0 / rh, (ry0 + keep_h) / rh
+        assert abs(crop[0] - (nx0 + 0.25 * (nx1 - nx0))) < 1e-6, crop
+        assert abs(crop[1] - (ny0 + 0.25 * (ny1 - ny0))) < 1e-6, crop
+        assert abs((crop[2] - crop[0]) - 0.5 * (nx1 - nx0)) < 1e-6, crop
+        assert abs((crop[3] - crop[1]) - 0.5 * (ny1 - ny0)) < 1e-6, crop
+        window._dev_linear = None
+        window._render_timer.stop()
+        window.develop_panel.develop.rotation = 0.0
+        window.develop_panel.set_crop(None)
+        window._render_timer.stop()
+        print("crop frame mapping ok")
 
         # ------------------------------------------------- help topic wiring
         from milkyway_stacker.ui.help import HELP, HelpButton

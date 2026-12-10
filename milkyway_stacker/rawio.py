@@ -7,7 +7,8 @@ from typing import Any
 
 import numpy as np
 
-from .config import RAW_EXTENSIONS, TIFF_EXTENSIONS
+from .config import FITS_EXTENSIONS, RAW_EXTENSIONS, TIFF_EXTENSIONS
+from .fitsio import FitsError, read_fits
 from .imageops import resize_to_max, to_u16
 
 try:
@@ -40,15 +41,58 @@ def is_tiff(path: str) -> bool:
     return os.path.splitext(path)[1].lower() in TIFF_EXTENSIONS
 
 
-def _read_tiff(path: str) -> np.ndarray:
+def _tiff_transfer(path: str, eight_bit: bool) -> str:
+    """Decide whether a TIFF holds encoded sRGB or scene-linear samples.
+
+    Policy: an identity transfer table (tag 301) or a float/16-bit file with
+    no colour tag is treated as linear; an embedded ICC profile, a non-identity
+    transfer table, or any 8-bit file is treated as sRGB.  This lets our tagged
+    linear masters and scientific TIFFs pass through untouched while a normal
+    photo TIFF is linearised exactly once.
+    """
+    try:
+        if tifffile is not None:
+            with tifffile.TiffFile(path) as handle:
+                page = handle.pages[0]
+                tags = page.tags
+                transfer = tags.get(301)
+                if transfer is not None:
+                    values = np.asarray(transfer.value).reshape(-1)
+                    if values.size % 3 == 0:
+                        levels = values.size // 3
+                        ramp = np.arange(levels, dtype=values.dtype)
+                        if levels in (256, 65536) and all(
+                            np.array_equal(values[i * levels:(i + 1) * levels], ramp)
+                            for i in range(3)
+                        ):
+                            return "linear"
+                    return "srgb"
+                if 34675 in tags:  # ICC profile
+                    return "srgb"
+    except Exception:
+        pass
+    return "srgb" if eight_bit else "linear"
+
+
+def _read_tiff(path: str) -> tuple[np.ndarray, bool]:
+    """Read a TIFF and say whether its samples are scene-linear."""
     arr = None
-    if tifffile is not None:
+    # Pillow first for colour models tifffile returns as raw samples.
+    try:
+        with Image.open(path) as im:
+            if im.mode in ("P", "CMYK", "YCbCr", "LAB", "1"):
+                arr = np.array(im.convert("RGB"))
+    except Exception:
+        arr = None
+    if arr is None and tifffile is not None:
         try:
             arr = tifffile.imread(path)
         except Exception:
             arr = None
     if arr is None:
-        arr = np.array(Image.open(path))
+        arr = np.array(Image.open(path).convert("RGB"))
+    was_float = np.issubdtype(np.asarray(arr).dtype, np.floating)
+    eight_bit = np.asarray(arr).dtype == np.uint8
     if arr.ndim == 2:
         arr = np.repeat(arr[..., None], 3, axis=2)
     elif arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[0] < arr.shape[-1]:
@@ -73,7 +117,37 @@ def _read_tiff(path: str) -> np.ndarray:
             arr = to_u16(arr.astype(np.float32) / max(float(np.max(arr)), 1))
     if arr.dtype.byteorder == ">":
         arr = arr.astype(arr.dtype.newbyteorder("<"))
-    return np.ascontiguousarray(arr)
+    linear = True
+    if not was_float:
+        linear = _tiff_transfer(path, eight_bit) == "linear"
+        if not linear:
+            arr = _srgb_to_linear16(arr)
+    return _apply_orientation(
+        np.ascontiguousarray(arr), _exif_orientation(path)), linear
+
+
+def _read_fits_frame(path: str) -> tuple[np.ndarray, dict]:
+    """Read a FITS image into linear uint16 plus its header.
+
+    FITS samples are scene-linear by definition.  Data already in 16-bit ADU
+    range is kept; float data in 0..1 is scaled up, and anything brighter is
+    normalised to its own peak so a 32-bit master still stacks.
+    """
+    try:
+        data, header = read_fits(path)
+    except FitsError as exc:
+        raise ImageLoadError(f"Could not read FITS file:\n{path}\n\n{exc}") from exc
+    x = np.nan_to_num(
+        np.asarray(data, dtype=np.float32),
+        nan=0.0, posinf=65535.0, neginf=0.0,
+    )
+    peak = float(np.max(x)) if x.size else 0.0
+    if peak <= 1.001:
+        x = x * 65535.0
+    elif peak > 65535.0:
+        x = x * (65535.0 / peak)
+    arr = np.clip(x + 0.5, 0, 65535).astype(np.uint16)
+    return np.ascontiguousarray(arr), header
 
 
 def _normalise_still(arr: np.ndarray) -> np.ndarray:
@@ -269,17 +343,24 @@ def decode_image(
     if not os.path.isfile(path):
         raise ImageLoadError(f"File not found:\n{path}")
     ext = os.path.splitext(path)[1].lower()
+    header: dict | None = None
     if ext in RAW_EXTENSIONS:
         arr = _read_raw(path, half_size=half_size)
         israw = True
+        linear = True
     elif ext in TIFF_EXTENSIONS:
-        arr = _read_tiff(path)
+        arr, linear = _read_tiff(path)
         israw = False
+    elif ext in FITS_EXTENSIONS:
+        arr, header = _read_fits_frame(path)
+        israw = False
+        linear = True
     else:
         # ``_read_still`` already removed the sRGB transfer curve: stacking and
         # develop math work in linear light.
         arr = _read_still(path)
         israw = False
+        linear = False
 
     scale = 1.0
     if max_dim is not None and max(arr.shape[:2]) > max_dim:
@@ -291,8 +372,11 @@ def decode_image(
         "width": int(arr.shape[1]),
         "height": int(arr.shape[0]),
         "is_raw": israw,
+        "linear": linear,
         "scale": scale,
     }
+    if header is not None:
+        info["fits_header"] = header
     return arr, info
 
 
@@ -320,6 +404,24 @@ def read_exif(path: str) -> dict[str, Any]:
                 except Exception:
                     pass
             out["datetime"] = str(data.get("DateTimeOriginal", ""))
+            # Some bodies record the sensor/ambient temperature in EXIF; a dark
+            # library is only useful if it can be matched on it.
+            for key in ("Temperature", "AmbientTemperature", "SensorTemperature"):
+                temp = data.get(key)
+                if temp is None:
+                    continue
+                try:
+                    if isinstance(temp, tuple):
+                        value = float(temp[0])
+                        den = float(temp[1]) if len(temp) > 1 else 0.0
+                        if den not in (0.0,):
+                            value /= den
+                        out["temperature"] = value
+                    else:
+                        out["temperature"] = float(temp)
+                    break
+                except Exception:
+                    continue
     except Exception:
         pass
     return out

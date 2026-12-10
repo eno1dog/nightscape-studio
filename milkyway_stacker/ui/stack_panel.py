@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -50,6 +52,7 @@ def _legacy_model(distortion: str) -> str:
 
 class StackPanel(QScrollArea):
     changed = Signal()
+    output_changed = Signal()
     edit_mask_requested = Signal()
     clear_streaks_requested = Signal()
 
@@ -57,6 +60,8 @@ class StackPanel(QScrollArea):
         super().__init__(parent)
         self.settings = settings or StackSettings()
         self._loading = False
+        self._loaded_reject = (float(self.settings.reject_low),
+                               float(self.settings.reject_high))
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
@@ -86,8 +91,8 @@ class StackPanel(QScrollArea):
         self.method = ComboField("Method", "stack.method", METHODS, METHOD_TIPS)
         section.add(self.method)
         self.sigma = SliderField(
-            "Sigma clip", "stack.sigma", 1.0, 5.0, self.settings.sigma,
-            step=0.1, decimals=1, default=2.5)
+            "Sigma clip", "stack.sigma", 1.0, 5.0, self.settings.reject_low,
+            step=0.1, decimals=1, default=4.0)
         section.add(self.sigma)
 
         self.trail_blend = ComboField(
@@ -223,6 +228,11 @@ class StackPanel(QScrollArea):
         section.add(self.format)
         self.color = ComboField("Colour", "output.color", COLOR_SPACES)
         section.add(self.color)
+        # The Export dialog is the single place a finished still is written, so
+        # these two only act as its defaults.  Without the signal they were
+        # silently inert for everything except time-lapse frames.
+        self.format.changed.connect(lambda *_: self.output_changed.emit())
+        self.color.changed.connect(lambda *_: self.output_changed.emit())
         self.timelapse = ToggleField(
             "Time-lapse sequence", "output.timelapse", self.settings.timelapse)
         section.add(self.timelapse)
@@ -348,7 +358,9 @@ class StackPanel(QScrollArea):
         self.settings = settings
         self.mode.set_key(settings.mode)
         self.method.set_key(settings.method)
-        self.sigma.set_value(settings.sigma)
+        self.sigma.set_value(settings.reject_low)
+        self._loaded_reject = (float(settings.reject_low),
+                               float(settings.reject_high))
         self.trail_blend.set_key(settings.trail_blend)
         self.trail_comet.setChecked(settings.trail_comet)
         self.trail_tail.set_value(settings.trail_tail)
@@ -384,9 +396,16 @@ class StackPanel(QScrollArea):
     def collect(self) -> StackSettings:
         mode = self.mode.key() or "stars"
         method = self.method.key() or "select"
-        if mode == "trails":
+        trails = mode == "trails"
+        if trails:
             method = "select"
-        return StackSettings(
+        # Controls that are hidden in trails mode must not keep influencing the
+        # result (they used to: a checked "Merge pixels" from stars mode still
+        # shrank the trails output, and a hidden Time-lapse made Stack fail).
+        # Rebuild from the current settings object so every field that has no
+        # widget (rejection, screening, preview limits) survives a recipe.
+        return dataclasses.replace(
+            self.settings,
             mode=mode,
             method=method,
             trail_blend=self.trail_blend.key() or "lighten",
@@ -401,25 +420,35 @@ class StackPanel(QScrollArea):
             gap_amount=self.gap_amount.value(),
             auto_segment=self.auto_segment.isChecked(),
             show_mask=self.show_mask.isChecked(),
-            auto_brightness=self.auto_brightness.isChecked(),
-            hdr=self.hdr.isChecked(),
+            auto_brightness=False if trails else self.auto_brightness.isChecked(),
+            hdr=False if trails else self.hdr.isChecked(),
             reduce_dynamic_noise=self.noise.isChecked(),
             unify_exposure=self.unify.isChecked(),
             homogenize_flats=self.homogenize.isChecked(),
             distortion={"lens": "lens", "complex": "complex"}.get(
                 self.distortion.key() or "", "off"),
             align_model=self.distortion.key() or "rotation",
-            light_pollution=self.lp.key() or "off",
+            light_pollution="off" if trails else (self.lp.key() or "off"),
             light_pollution_strength=self.lp_strength.value() / 100.0,
-            iaa=self.iaa.isChecked(),
-            enhance_stars=self.enhance_stars.isChecked(),
+            iaa=False if trails else self.iaa.isChecked(),
+            enhance_stars=False if trails else self.enhance_stars.isChecked(),
             enhance_strength=self.enhance_amount.value() / 100.0,
-            merge_pixels=self.merge_pixels.isChecked(),
+            merge_pixels=False if trails else self.merge_pixels.isChecked(),
             color_space=self.color.key() or "srgb",
             output_format=self.format.key() or "tiff",
-            timelapse=self.timelapse.isChecked(),
+            timelapse=False if trails else self.timelapse.isChecked(),
             timelapse_frames=int(self.tl_frames.value()),
-            sigma=float(self.sigma.value()),
+            # The single "Sigma clip" slider drives both rejection tails.  It
+            # used to write a ``sigma`` field that the stacker never read, so
+            # moving it changed nothing.  Keep an independently loaded high
+            # tail until the slider is actually moved, so a recipe with asymmetric
+            # rejection survives a load/save round-trip.
+            reject_low=float(self.sigma.value()),
+            reject_high=(
+                float(self._loaded_reject[1])
+                if abs(float(self.sigma.value()) - self._loaded_reject[0]) < 1e-9
+                else float(self.sigma.value())
+            ),
         )
 
     def set_mask_label(self, mask: SkyMask):

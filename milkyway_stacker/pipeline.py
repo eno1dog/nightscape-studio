@@ -15,15 +15,23 @@ import numpy as np
 from .align import Alignment, estimate_alignment, identity_alignment
 from .calibration import (
     CalibrationError,
+    MasterMeta,
     apply_calibration,
+    build_master_bias,
     build_master_dark,
     build_master_flat,
+    cosmetic_correct,
+    dark_scale as dark_scale_for,
+    hot_pixel_map,
+    master_meta,
+    read_meta,
 )
 from .config import StackSettings
 from .enhance import apply_enhancements
 from .imageops import (
     hot_pixel_clean,
     luma,
+    preview_encode,
     preview_from_linear,
     resize,
     to_float,
@@ -56,6 +64,7 @@ class StackJob:
     base_index: int = -1
     dark_paths: list[str] = field(default_factory=list)
     flat_paths: list[str] = field(default_factory=list)
+    bias_paths: list[str] = field(default_factory=list)
     output_path: str = ""
     settings: StackSettings = field(default_factory=StackSettings)
     mask: SkyMask = field(default_factory=SkyMask)
@@ -81,14 +90,20 @@ class LoadedSet:
     tempdir: str | None = None
     memmap: bool = False
     still_input: bool = False
+    mixed_input: bool = False
+    source_kind: str = "raw"
+    paths: list[str] = field(default_factory=list)
+    failed_paths: list[str] = field(default_factory=list)
 
     def cleanup(self):
         if self.memmap:
             for a in self.arrays:
-                try:
-                    del a
-                except Exception:
-                    pass
+                mm = getattr(a, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
         self.arrays.clear()
         if self.tempdir:
             shutil.rmtree(self.tempdir, ignore_errors=True)
@@ -98,13 +113,13 @@ class LoadedSet:
 def _decode_workers(preview: bool) -> int:
     """Threads used for decoding.
 
-    Every in-flight full-resolution frame costs roughly 0.9 GB while it is
-    decoded, normalised to RGB and sRGB-decoded, so the full-resolution path
-    stays at four; previews are small enough to use more.
+    A preview still decodes every frame at full sensor size and only then
+    resizes it, so one in-flight frame costs roughly 0.9 GB in either path.
+    Six preview workers pushed a 65-frame review to 5.2 GB before the stack
+    itself had started; four keeps it near 4.4 GB and still overlaps file I/O
+    with the decode.
     """
     cpus = os.cpu_count() or 4
-    if preview:
-        return max(2, min(6, cpus))
     return max(2, min(4, cpus))
 
 
@@ -156,20 +171,26 @@ def _scale_array(arr: np.ndarray, gain: float):
 
 
 def _decode_frames(paths: list[str], workers: int, cancel: CancelFn, **kwargs):
-    """Yield decoded frames in order, decoding ahead on a thread pool.
+    """Yield ``(path, array, info_or_error)`` in order, decoding ahead.
 
-    ``cv2.imdecode`` and most numpy array work release the GIL, so a handful
-    of threads overlaps file I/O with the JPEG decode and the sRGB lookup.
-    Only ``workers`` frames are in flight at once, which keeps the peak
-    footprint to a few hundred MB per thread instead of the whole sequence.
+    A frame that cannot be decoded is yielded as ``(path, None, exception)``
+    instead of killing the generator, so one corrupt file no longer aborts the
+    whole stack.
     """
     from concurrent.futures import ThreadPoolExecutor
+
+    def _one(path: str):
+        try:
+            arr, info = decode_image(path, **kwargs)
+            return path, arr, info
+        except Exception as exc:  # reported and skipped by the caller
+            return path, None, exc
 
     workers = max(1, min(int(workers), len(paths) or 1))
     if workers == 1:
         for path in paths:
             _check(cancel)
-            yield decode_image(path, **kwargs)
+            yield _one(path)
         return
 
     it = iter(paths)
@@ -179,13 +200,13 @@ def _decode_frames(paths: list[str], workers: int, cancel: CancelFn, **kwargs):
             path = next(it, None)
             if path is None:
                 break
-            pending.append(pool.submit(decode_image, path, **kwargs))
+            pending.append(pool.submit(_one, path))
         while pending:
             future = pending.pop(0)
             yield future.result()
             path = next(it, None)
             if path is not None:
-                pending.append(pool.submit(decode_image, path, **kwargs))
+                pending.append(pool.submit(_one, path))
 
 
 def _load_arrays(
@@ -200,17 +221,32 @@ def _load_arrays(
     max_dim = job.preview_max_dim if preview else None
     half = True if preview else False
 
-    dark = flat = None
+    dark = flat = bias = None
+    dark_meta = MasterMeta()
+    if job.bias_paths:
+        progress(0.005, "Building master bias…")
+        bias = build_master_bias(job.bias_paths, cancel=cancel,
+                                 max_dim=max_dim, half_size=half)
+        log(f"Master bias built from {len(job.bias_paths)} frames.")
     if job.dark_paths:
         progress(0.01, "Building master dark…")
         dark = build_master_dark(job.dark_paths, progress=lambda f, m: progress(0.01 + 0.045 * f, m),
                                  cancel=cancel, max_dim=max_dim, half_size=half)
-        log(f"Master dark built from {len(job.dark_paths)} frames.")
+        dark_meta = master_meta(job.dark_paths)
+        log(f"Master dark built from {len(job.dark_paths)} frames "
+            f"({dark_meta.describe()}).")
+        if not job.bias_paths:
+            log(
+                "No bias frames: the dark is subtracted unscaled, because a "
+                "scale factor would also multiply the dark's bias pedestal."
+            )
     if job.flat_paths:
         progress(0.06, "Building master flat…")
-        flat = build_master_flat(job.flat_paths, homogenize=settings.homogenize_flats,
-                                 progress=lambda f, m: progress(0.06 + 0.045 * f, m),
-                                 cancel=cancel, max_dim=max_dim, half_size=half)
+        flat = build_master_flat(
+            job.flat_paths, homogenize=settings.homogenize_flats,
+            progress=lambda f, m: progress(0.06 + 0.045 * f, m),
+            cancel=cancel, max_dim=max_dim, half_size=half,
+            subtract=bias)
         log(f"Master flat built from {len(job.flat_paths)} frames.")
 
     n = len(job.star_paths)
@@ -220,10 +256,16 @@ def _load_arrays(
     tempdir = None
     arrays: list[np.ndarray] = []
     medians: list[float] = []
+    loaded_paths: list[str] = []
+    failed_paths: list[str] = []
     alpha = None
+    scale_cache: dict[tuple[float | None, float | None], float] = {}
+    defects = None
 
     total_bytes_est = 0
-    still_input = True
+    saw_raw = False
+    saw_still = False
+    saw_linear = False
     decode_started = time.perf_counter()
     try:
         frames = _decode_frames(
@@ -233,20 +275,27 @@ def _load_arrays(
             half_size=half,
             max_dim=max_dim,
         )
-        for i, path in enumerate(job.star_paths):
+        for index, path in enumerate(job.star_paths):
             _check(cancel)
             try:
-                arr, info = next(frames)
+                _path, arr, info = next(frames)
             except StopIteration:
                 break
-            except ImageLoadError:
-                raise
-            except CancelledError:
-                raise
-            except Exception as exc:
-                raise PipelineError(f"Could not load {os.path.basename(path)}:\n{exc}") from exc
+            if arr is None:
+                failed_paths.append(path)
+                log(
+                    f"Skipped {os.path.basename(path)}: "
+                    f"{info or 'could not be decoded'}"
+                )
+                continue
             if info.get("is_raw"):
-                still_input = False
+                saw_raw = True
+            elif info.get("linear", False):
+                # Linear TIFF and FITS masters need the RAW-style tone map;
+                # only already-developed stills must skip it.
+                saw_linear = True
+            else:
+                saw_still = True
 
             if first:
                 h, w = arr.shape[:2]
@@ -273,15 +322,46 @@ def _load_arrays(
 
             dark_m = _match_master(dark, (h, w), preview)
             flat_m = _match_master(flat, (h, w), preview)
-            if dark_m is not None or flat_m is not None:
-                arr = apply_calibration(arr, dark_m, flat_m)
+            bias_m = _match_master(bias, (h, w), preview)
+            if dark_m is not None or flat_m is not None or bias_m is not None:
+                scale = 1.0
+                if dark_m is not None and bias_m is not None:
+                    # A dark can only be scaled once its bias pedestal has been
+                    # removed; with no bias master the safe scale is 1.0.
+                    # Cache per (exposure, temperature) so a mixed-exposure
+                    # sequence gets the right scale for every frame.
+                    light_meta = read_meta(path)
+                    key = (light_meta.exposure, light_meta.temperature)
+                    if key in scale_cache:
+                        scale = scale_cache[key]
+                    else:
+                        scale = dark_scale_for(light_meta, dark_meta)
+                        scale_cache[key] = scale
+                        if abs(scale - 1.0) > 1e-3:
+                            log(
+                                f"Scaling the dark by {scale:.3f} "
+                                f"({light_meta.describe()} light vs "
+                                f"{dark_meta.describe()} dark)."
+                            )
+                arr = apply_calibration(
+                    arr, dark_m, flat_m,
+                    dark_scale=scale if dark_m is not None else 1.0,
+                    bias=bias_m)
+                if dark_m is not None and defects is None:
+                    defects = hot_pixel_map(dark_m)
+                    if defects.size and defects.any():
+                        log(f"Found {int(np.count_nonzero(defects))} hot pixels "
+                            "in the master dark; repairing them.")
+                if defects is not None and defects.size:
+                    arr = cosmetic_correct(arr, defects)
             if settings.reduce_dynamic_noise:
                 arr = hot_pixel_clean(arr)
 
             medians.append(_median_sky(arr, alpha))
+            loaded_paths.append(path)
             if memmap:
                 mm = np.memmap(
-                    os.path.join(tempdir, f"frame_{i:04d}.dat"),
+                    os.path.join(tempdir, f"frame_{len(arrays):04d}.dat"),
                     dtype=np.uint16, mode="w+", shape=(h, w, 3),
                 )
                 mm[:] = arr
@@ -289,14 +369,21 @@ def _load_arrays(
                 arrays.append(mm)
             else:
                 arrays.append(arr)
-            progress(0.10 + 0.22 * (i + 1) / n,
-                     f"Loading frame {i + 1}/{n} · {os.path.basename(path)}")
+            progress(0.10 + 0.22 * (index + 1) / n,
+                     f"Loading frame {index + 1}/{n} · {os.path.basename(path)}")
 
         if not arrays:
-            raise PipelineError("No star images were loaded.")
+            detail = ""
+            if failed_paths:
+                detail = (
+                    f"\n\n{len(failed_paths)} file(s) could not be read: "
+                    + ", ".join(os.path.basename(p) for p in failed_paths[:5])
+                )
+            raise PipelineError("No star images were loaded." + detail)
 
         if settings.unify_exposure and len(arrays) > 1:
-            base_idx = job.base_index if 0 <= job.base_index < len(arrays) else len(arrays) // 2
+            base_idx = _base_index_for(job, loaded_paths)
+            base_idx = min(base_idx, len(medians) - 1)
             base_med = medians[base_idx] if medians[base_idx] > 1e-7 else 1.0
             adjusted = 0
             for i, arr in enumerate(arrays):
@@ -312,8 +399,22 @@ def _load_arrays(
         if timings is not None:
             timings["decode"] = time.perf_counter() - decode_started
 
+        still_input = bool(saw_still and not saw_raw and not saw_linear)
+        if still_input:
+            source_kind = "still"
+        elif saw_raw and not saw_linear and not saw_still:
+            source_kind = "raw"
+        elif saw_linear and not saw_raw and not saw_still:
+            source_kind = "linear"
+        else:
+            source_kind = "mixed"
         return LoadedSet(
-            arrays=arrays, tempdir=tempdir, memmap=memmap, still_input=still_input
+            arrays=arrays, tempdir=tempdir, memmap=memmap,
+            still_input=still_input,
+            mixed_input=bool(sum((saw_raw, saw_still, saw_linear)) > 1),
+            source_kind=source_kind,
+            paths=loaded_paths,
+            failed_paths=failed_paths,
         ), alpha
     except BaseException:
         # Never strand the multi-gigabyte frame cache: a cancelled or
@@ -321,6 +422,22 @@ def _load_arrays(
         if tempdir:
             shutil.rmtree(tempdir, ignore_errors=True)
         raise
+
+
+def _base_index_for(job: "StackJob", paths: list[str]) -> int:
+    """Map ``job.base_index`` onto a loaded-frame index.
+
+    ``base_index`` counts the files the user added, but failed frames are
+    dropped before aligning.  Resolving the original path keeps the chosen
+    reference frame even when an earlier file could not be read.
+    """
+    requested = int(getattr(job, "base_index", -1))
+    star_paths = list(job.star_paths)
+    if 0 <= requested < len(star_paths):
+        wanted = star_paths[requested]
+        if wanted in paths:
+            return paths.index(wanted)
+    return len(paths) // 2
 
 
 def _detection_alpha(alpha: np.ndarray | None) -> np.ndarray | None:
@@ -365,9 +482,12 @@ def _detect_all(
     if workers == 1:
         for i in range(n):
             _check(cancel)
-            detections[i] = detect_stars(
-                arrays[i], alpha, max_stars=max_stars, max_dim=max_dim
-            )
+            try:
+                detections[i] = detect_stars(
+                    arrays[i], alpha, max_stars=max_stars, max_dim=max_dim
+                )
+            except Exception:
+                detections[i] = np.zeros((0, 3), np.float32)
             progress(0.36 + 0.10 * (i + 1) / n, f"Finding stars {i + 1}/{n}")
         return detections
 
@@ -382,7 +502,12 @@ def _detect_all(
         done = 0
         for future in as_completed(futures):
             i = futures[future]
-            detections[i] = future.result()
+            try:
+                detections[i] = future.result()
+            except Exception:
+                # One unreadable or degenerate frame must not discard the
+                # whole sequence; it stays empty and is skipped as unaligned.
+                detections[i] = np.zeros((0, 3), np.float32)
             done += 1
             if cancel is not None and cancel():
                 for f in futures:
@@ -453,8 +578,11 @@ def _align_parallel(
     except CancelledError:
         raise
     except Exception as exc:  # pragma: no cover - platform dependent
-        progress(0.46, f"Aligning serially ({exc.__class__.__name__})")
-        return {}
+        progress(
+            0.46,
+            f"Aligning the remaining frames serially ({exc.__class__.__name__})",
+        )
+        return out
     return out
 
 
@@ -549,6 +677,7 @@ def _align_arrays(
         )
         done += len(aligned)
 
+    rms_limit = float("inf") if preview else 6.0
     for i in pending:
         _check(cancel)
         al = aligned.get(i)
@@ -556,18 +685,19 @@ def _align_arrays(
             al = _align_one(
                 (base_stars, detections[i], (h, w), arrays[i].shape[:2], mode)
             )
-        if al.success and al.inliers >= 6 and (preview or al.rms <= 6.0):
+            done += 1
+            progress(0.46 + 0.10 * done / max(1, n),
+                     f"Aligning frame {done}/{n}")
+        if al.success and al.inliers >= 6 and al.rms <= rms_limit:
             transforms[i] = al
             ok.append(i)
             log(f"Frame {i + 1}: {al.summary()}")
         else:
             failed.append(i)
             reason = al.note or "too few matched stars"
-            if al.success and al.rms > 6.0:
+            if al.success and al.rms > rms_limit:
                 reason = f"alignment residual {al.rms:.1f} px is too high"
             log(f"Frame {i + 1}: could not align ({reason}) — skipped.")
-        done += 1
-        progress(0.46 + 0.10 * done / max(1, n), f"Aligning frame {done}/{n}")
 
     ok = sorted(set(ok))
     if not ok:
@@ -593,21 +723,33 @@ def _map_progress(progress: ProgressFn, base: float, span: float) -> ProgressFn:
 
 
 def _preview(image: np.ndarray, still_input: bool) -> np.ndarray:
-    """Render a display preview, using the measured still-frame stretch."""
-    try:
-        return preview_from_linear(
-            image, max_dim=1400, stretch=True, still=still_input
-        )
-    except TypeError:  # older imageops without the still flag
-        return preview_from_linear(
-            image, max_dim=1400, stretch=not still_input
-        )
+    """Render the display preview that matches what export will write.
+
+    Already-developed stills were stored linear (the sRGB curve was removed on
+    decode), so the whole display transform is the sRGB encode.  A measured
+    stretch here would make the preview brighter than the saved file.
+    """
+    if still_input:
+        return preview_encode(image, max_dim=1400)
+    return preview_from_linear(image, max_dim=1400, stretch=True)
 
 
 def _derive_timelapse_path(path: str, index: int, settings: StackSettings) -> str:
     root, _ = os.path.splitext(path)
     ext = format_extension(settings.output_format)
     return f"{root}_{index:04d}{ext}"
+
+
+def _save_result(out: np.ndarray, path: str, settings, still: bool) -> str:
+    """Write one result, turning filesystem errors into a readable message."""
+    try:
+        return save_result(out, path, settings, still=still)
+    except PipelineError:
+        raise
+    except Exception as exc:
+        raise PipelineError(
+            f"Could not write {os.path.basename(path) or path}:\n{exc}"
+        ) from exc
 
 
 def _align_only_dir(path: str) -> str:
@@ -629,13 +771,14 @@ def run_job(
     log = log or (lambda m: None)
     cancel = cancel or (lambda: False)
     settings = job.settings
-    settings.validate()
+    problems = settings.validate()
+    if problems:
+        raise PipelineError("These settings cannot be used:\n\n" + "\n".join(problems))
 
     if not job.star_paths:
         raise PipelineError("Add at least one star image.")
 
     n_total = len(job.star_paths)
-    base = job.base_index if 0 <= job.base_index < n_total else n_total // 2
     started = time.time()
 
     loaded: LoadedSet | None = None
@@ -646,12 +789,24 @@ def run_job(
                                      timings=timings)
         arrays = loaded.arrays
         h, w = arrays[0].shape[:2]
+        # A skipped frame would shift the reference index; resolve the chosen
+        # file by path instead of trusting its position in the loaded list.
+        base = _base_index_for(job, loaded.paths or job.star_paths)
 
         # Already-developed stills (JPEG/PNG) carry their own tone curve; the
         # RAW-only tone mapping would double-process them and wash them out.
+        # A mixed set is treated the same way, with a warning, because there is
+        # no per-pixel record of which half was already developed.
         still_input = loaded.still_input
+        if loaded.mixed_input:
+            log(
+                "Mixed linear (RAW/FITS) and already-developed frames: tone "
+                "mapping is skipped so the stills are not processed twice."
+            )
         tone_settings = settings
-        if still_input and (settings.hdr or settings.auto_brightness):
+        if (still_input or loaded.mixed_input) and (
+            settings.hdr or settings.auto_brightness
+        ):
             tone_settings = dataclasses.replace(
                 settings, hdr=False, auto_brightness=False)
             log("Tone mapping skipped for already-developed still frames.")
@@ -694,8 +849,10 @@ def run_job(
             timings=timings,
         )
 
-        names = [os.path.basename(p) for p in job.star_paths]
-        failed_names = [names[i] for i in failed_idx if i < len(names)]
+        names = [os.path.basename(p) for p in (loaded.paths or job.star_paths)]
+        failed_names = [
+            os.path.basename(p) for p in getattr(loaded, "failed_paths", [])
+        ] + [names[i] for i in failed_idx if i < len(names)]
 
         stack_settings = settings
         if job.preview and settings.method == "align_only":
@@ -754,6 +911,7 @@ def run_job(
                 groups = n_used - frames + 1
                 out_paths = []
                 last_out = None
+                enhance_seconds = 0.0
                 for g in range(groups):
                     _check(cancel)
                     subset = ok_idx[g:g + frames]
@@ -765,9 +923,11 @@ def run_job(
                             progress, 0.56 + 0.26 * g / groups, 0.26 / groups),
                         cancel=cancel, log=None,
                     )
+                    enhance_started = time.perf_counter()
                     out = apply_enhancements(out, valid, alpha, tone_settings, log=None)
+                    enhance_seconds += time.perf_counter() - enhance_started
                     path = _derive_timelapse_path(job.output_path, g + 1, settings)
-                    save_result(out, path, settings, still=still_input)
+                    _save_result(out, path, settings, still_input)
                     out_paths.append(path)
                     last_out = out
                     log(f"Time-lapse frame {g + 1}/{groups} → {os.path.basename(path)}")
@@ -775,6 +935,8 @@ def run_job(
                 valid = np.ones(image.shape[:2], bool)
                 stack_stats = {"method": "timelapse", "frames": frames,
                                "groups": groups}
+                timings["stack"] = time.perf_counter() - stack_started - enhance_seconds
+                timings["enhance"] = enhance_seconds
                 progress(0.84, "Time-lapse complete.")
             else:
                 out, valid, stack_stats = stack_images(
@@ -808,6 +970,7 @@ def run_job(
                         gap_length,
                         float(settings.gap_sensitivity),
                         float(settings.gap_amount),
+                        auto=False,
                         progress=_map_progress(progress, 0.82, 0.02),
                         cancel=cancel,
                     )
@@ -823,8 +986,8 @@ def run_job(
                 out_paths = []
                 if not job.preview:
                     if job.output_path:
-                        path = save_result(
-                            out, job.output_path, settings, still=still_input)
+                        path = _save_result(
+                            out, job.output_path, settings, still_input)
                         out_paths = [path]
                         log(f"Saved {path}")
                     elif not job.keep_image:
@@ -846,7 +1009,7 @@ def run_job(
             "output_paths": out_paths,
             "elapsed": time.time() - started,
             "preview": job.preview,
-            "source": "still" if still_input else "raw",
+            "source": loaded.source_kind,
             "align_model": getattr(settings, "align_model", ""),
             "quality": summarize_quality(quality) if quality else {},
         }
@@ -878,6 +1041,8 @@ def run_job(
         raise PipelineError(str(exc)) from exc
     except ImageLoadError as exc:
         raise PipelineError(str(exc)) from exc
+    except KeyboardInterrupt as exc:
+        raise CancelledError("Cancelled.") from exc
     finally:
         if loaded is not None:
             loaded.cleanup()

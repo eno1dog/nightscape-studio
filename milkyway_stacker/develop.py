@@ -15,14 +15,14 @@ Pipeline order
 8. clarity
 9. denoise
 10. sharpen
-11. vignette, grain (global)
+11. vignette, grain (per part)
 12. rotation, crop
 
 When segmentation is active and a sky mask is supplied, the whole-image
 adjustments form a base and the sky / foreground adjustments are applied on
 top of that base independently.  Both versions are blended with a feathered
 sky mask.  A neutral part adjustment therefore reproduces the base exactly.
-Vignette, grain, rotation and crop are always global.
+Rotation and crop are always global.
 """
 
 from __future__ import annotations
@@ -37,7 +37,9 @@ except Exception:  # pragma: no cover
     cv2 = None
 
 from .config import Adjustments, DevelopSettings
+from .deconv import richardson_lucy
 from .imageops import (
+    asinh_stretch,
     gaussian_blur,
     guided_filter,
     luma,
@@ -56,6 +58,8 @@ __all__ = [
     "histogram",
     "neutralize_sky",
     "neutralize_sky_image",
+    "star_colour_gains",
+    "star_white_balance",
     "pick_neutral",
     "preset_settings",
     "remove_green",
@@ -99,7 +103,7 @@ def srgb_decode(x: np.ndarray) -> np.ndarray:
 
 
 # -------------------------------------------------------------------- curves
-def curve_lut(points: Iterable[Iterable[float]], size: int = 4096) -> np.ndarray:
+def curve_lut(points: Iterable[Iterable[float]], size: int = 65536) -> np.ndarray:
     """Build a monotonic tone-curve lookup table.
 
     ``points`` are normalised ``[x, y]`` pairs.  Points are sorted by x,
@@ -241,7 +245,13 @@ def _feather_mask(alpha: np.ndarray, edge: float) -> np.ndarray:
 
 
 def _auto_stretch(img: np.ndarray, valid: np.ndarray | None) -> np.ndarray:
-    """A deep-sky STF-like robust stretch computed from luminance statistics."""
+    """Screen Transfer Function preview stretch for deep-sky data.
+
+    A shadow clip at ``median - 2.8 MAD`` and the MTF midtone that puts the
+    background on 0.25.  Unlike the old percentile-plus-gamma version nothing
+    is clipped at the top, so bright star cores keep their whole range and the
+    result is still linear data (the sRGB encode happens once, later).
+    """
     light = luma(img)
     if valid is not None:
         values = light[valid]
@@ -256,24 +266,18 @@ def _auto_stretch(img: np.ndarray, valid: np.ndarray | None) -> np.ndarray:
     if sample.size < 16:
         sample = values
     med = float(np.median(sample))
-    mad = float(np.median(np.abs(sample - med)))
-    sigma = 1.4826 * mad
-    lo = max(0.0, med - 2.8 * sigma)
-    hi = float(np.percentile(sample, 99.9))
-    if hi <= lo + 1e-5:
-        hi = min(1.0, lo + 1e-3)
-    if hi <= lo + 1e-6:
-        return img
-
-    out = np.clip((img - lo) / (hi - lo), 0.0, 1.0)
-    mnorm = (med - lo) / (hi - lo)
-    if 0.01 < mnorm < 0.5:
-        exponent = float(np.log(0.25) / np.log(mnorm))
-        exponent = float(np.clip(exponent, 0.3, 3.0))
-    else:
-        exponent = 1.0
-    if exponent != 1.0:
-        out = np.power(out, exponent)
+    mad = float(np.median(np.abs(sample - med))) * 1.4826
+    if not np.isfinite(mad) or mad <= 0.0:
+        mad = float(np.std(sample))
+    if not np.isfinite(mad) or mad <= 0.0:
+        mad = 1e-5
+    lo = float(np.clip(med - 2.8 * mad, 0.0, 0.99))
+    x0 = float(np.clip((med - lo) / max(1.0 - lo, 1e-9), 1e-4, 1.0))
+    # The chain returns scene-linear data and is sRGB-encoded once at the end,
+    # so a display target of 0.25 needs the *linear* value that encodes to it.
+    target = float(srgb_decode(np.float32(0.25)))
+    m = target_midtone(x0, target)
+    out = mtf_stretch(img, lo, 1.0, m)
     return out.astype(np.float32)
 
 
@@ -309,8 +313,9 @@ def subtract_background(
 
     Block 20th percentiles are measured on a downsampled copy (bright-star
     blocks and non-sky blocks are rejected), a 2-D polynomial of ``degree`` is
-    fitted per channel, and the coarse surface is upsampled and subtracted.
-    A 1e-3 pedestal is added back so the data does not sit on zero.
+    fitted per channel, and the coarse surface is upsampled and subtracted, so
+    the sky becomes even and the exposure/black-point controls set its final
+    level.  A small pedestal keeps the background noise from clipping at zero.
 
     ``chroma`` additionally flattens the *colour* of the fitted surface: a
     light-pollution dome tints one side of the sky and airglow the other, and
@@ -421,7 +426,28 @@ def subtract_background(
         np.float32
     )
     background = resize(coarse, width, height, area=False)
-    out = rgb - gain * background + 1e-3
+    residual = rgb - gain * background
+
+    # A small pedestal keeps the noise around the still-positive sky from
+    # clipping to exactly zero.  It must come from the *lower* edge of the
+    # residual, not from its spread: in a dense star-trail or star field the
+    # spread is the signal, so a "3 sigma" term lifted the whole frame by a
+    # third of full scale and flattened every highlight.
+    step_y = max(1, height // 256)
+    step_x = max(1, width // 256)
+    probe = residual[::step_y, ::step_x]
+    probe_light = luma(probe).reshape(-1)
+    if alpha is not None:
+        probe_alpha = alpha[::step_y, ::step_x].reshape(-1)
+        if np.any(probe_alpha > 0.5):
+            probe_light = probe_light[probe_alpha > 0.5]
+    probe_light = probe_light[np.isfinite(probe_light)]
+    if probe_light.size >= 16:
+        low = float(np.percentile(probe_light, 0.1))
+        pedestal = float(np.clip(-low, 1e-4, 0.02))
+    else:
+        pedestal = 1e-4
+    out = residual + pedestal
 
     chroma = float(np.clip(chroma, 0.0, 1.0))
     if chroma > 1e-3:
@@ -454,6 +480,71 @@ def _sky_pixels(
     if not np.any(selected):
         return None
     return img[selected]
+
+
+def star_colour_gains(
+    linear: np.ndarray,
+    sky_alpha: np.ndarray | None = None,
+    max_stars: int = 250,
+    radius: int = 5,
+) -> np.ndarray:
+    """Per-channel gains that make the median detected star neutral.
+
+    The aperture flux of each bright star is measured after removing the local
+    sky, and the median ``R/G`` and ``B/G`` ratios are inverted.  Measuring the
+    stars instead of an empty patch matters when the frame is full of Milky
+    Way and no clean background patch exists.  Returns ``[gR, gG, gB]`` with
+    ``gG = 1``; a frame that is already balanced returns ones.
+    """
+    from .stars import detect_stars
+
+    rgb = _as_rgb(linear)
+    stars = detect_stars(rgb, mask=sky_alpha)
+    if stars is None or len(stars) < 8:
+        return np.ones(3, np.float32)
+    order = np.argsort(stars[:, 2])[::-1]
+    stars = stars[order[: int(max_stars)]]
+    height, width = rgb.shape[:2]
+    r = max(2, int(radius))
+    ratios = []
+    for x, y, flux in stars:
+        cx, cy = int(round(float(x))), int(round(float(y)))
+        if cx < r or cy < r or cx >= width - r or cy >= height - r:
+            continue
+        patch = rgb[cy - r:cy + r + 1, cx - r:cx + r + 1]
+        if patch.size == 0:
+            continue
+        background = np.median(patch.reshape(-1, 3), axis=0)
+        signal = patch.reshape(-1, 3) - background
+        total = signal.sum(axis=0)
+        if not np.all(np.isfinite(total)) or total[1] <= 0.0:
+            continue
+        if total[0] <= 0.0 or total[2] <= 0.0:
+            continue
+        ratios.append((total[0] / total[1], total[2] / total[1]))
+    if len(ratios) < 6:
+        return np.ones(3, np.float32)
+    ratios = np.asarray(ratios, np.float64)
+    rg = float(np.median(ratios[:, 0]))
+    bg = float(np.median(ratios[:, 1]))
+    if not np.isfinite(rg) or rg <= 1e-6 or not np.isfinite(bg) or bg <= 1e-6:
+        return np.ones(3, np.float32)
+    gains = np.array([1.0 / rg, 1.0, 1.0 / bg], np.float32)
+    return np.clip(gains, 0.4, 2.5).astype(np.float32)
+
+
+def star_white_balance(
+    linear: np.ndarray,
+    sky_alpha: np.ndarray | None = None,
+    max_stars: int = 250,
+    radius: int = 5,
+) -> np.ndarray:
+    """White-balance a linear image from its own stars (see gains helper)."""
+    rgb = _as_rgb(linear)
+    gains = star_colour_gains(rgb, sky_alpha, max_stars, radius)
+    if np.allclose(gains, 1.0):
+        return rgb
+    return (rgb * gains.reshape(1, 1, 3)).astype(np.float32)
 
 
 def neutralize_sky_image(
@@ -528,8 +619,24 @@ def neutralize_sky_image(
     gains = np.clip(gains, lo, hi)
     gains[1] = 1.0
 
-    out = rgb * gains[None, None, :].astype(np.float32)
-    return np.clip(out, 0.0, 1.0).astype(np.float32)
+    if alpha is not None:
+        # Gains must only touch the sky: multiplying the whole frame would
+        # recolour the foreground lit by a different source.  Apply them one
+        # channel at a time into a single output buffer instead of building a
+        # full (h, w, 3) gain map plus two more copies.
+        blend = alpha.astype(np.float32)
+    else:
+        blend = None
+    out = rgb.astype(np.float32, copy=True)
+    for channel in range(3):
+        gain = float(gains[channel])
+        if blend is not None:
+            gain_map = 1.0 + (gain - 1.0) * blend
+            np.multiply(out[..., channel], gain_map, out=out[..., channel])
+        elif gain != 1.0:
+            out[..., channel] *= gain
+    np.clip(out, 0.0, 1.0, out=out)
+    return out
 
 
 def remove_green(
@@ -540,25 +647,24 @@ def remove_green(
     """Average-neutral SCNR on sky-masked pixels (``G' = G - a*max(0, G-(R+B)/2))``."""
     rgb = _as_rgb(img)
     height, width = rgb.shape[:2]
-    alpha = _align_mask(sky_alpha, (height, width), smooth=True)
-    if alpha is None:
-        mask = np.ones((height, width), dtype=bool)
-    else:
-        mask = alpha > 0.5
-    if not np.any(mask):
-        return rgb.astype(np.float32, copy=True)
-
     strength = float(np.clip(amount, 0.0, 1.0))
     if strength <= 0.0:
         return rgb.astype(np.float32, copy=True)
+    alpha = _align_mask(sky_alpha, (height, width), smooth=True)
+    if alpha is None:
+        scale = np.full((height, width), strength, dtype=np.float32)
+    else:
+        # Feather the correction with the sky mask instead of a hard cut, so
+        # the horizon boundary does not show a green fringe.
+        scale = (strength * alpha).astype(np.float32)
 
     red = rgb[..., 0]
     green = rgb[..., 1]
     blue = rgb[..., 2]
     excess = np.maximum(0.0, green - 0.5 * (red + blue))
-    corrected = green - strength * excess
+    corrected = green - scale * excess
     out = rgb.copy()
-    out[..., 1] = np.where(mask, corrected, green).astype(np.float32)
+    out[..., 1] = corrected.astype(np.float32)
     return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 
@@ -756,46 +862,50 @@ def _denoise(x: np.ndarray, amount: float) -> np.ndarray:
     almost untouched, but a star's own chroma is written back where a pixel is
     much brighter than its surroundings: without that the blur spreads star
     colour across its radius and a dense field reads as purple halos.
+
+    Everything happens in float32 display RGB.  The old implementation round
+    tripped through an 8-bit LAB image, which quantised both the chroma blur
+    and the guided luminance filter to 256 levels and left banding in the sky.
     """
     strength = float(np.clip(amount, 0.0, 100.0))
-    if strength < 1e-3 or cv2 is None:
+    if strength < 1e-3:
         return x
-    u8 = np.clip(x * 255.0 + 0.5, 0, 255).astype(np.uint8)
-    lab = cv2.cvtColor(u8, cv2.COLOR_RGB2LAB).astype(np.float32)
-    light = lab[..., 0]
-    # Anything much brighter than the sky is a star, not noise: its luminance
-    # and its colour are both written back untouched.  Blurring a star's chroma
-    # over a wide radius is what turns a dense field into purple halos.
-    #
-    # The threshold is measured from this image, not fixed: the old 80/150
-    # cutoff treated everything below 8-bit L=80 (sRGB 0.31) as pure noise, so
-    # the guided filter replaced the peak of every faint star -- most of a
-    # Milky Way field -- with its local mean.  Faint-star peaks are only a few
-    # sigma above the sky, so the mask has to be relative to the sky level.
+
+    light = luma(x)
+    # The threshold is measured from this image, not fixed: faint-star peaks
+    # are only a few sigma above the sky, so the mask has to be relative.
     quiet = light[::4, ::4]
     sky = float(np.median(quiet))
     noise = float(np.median(np.abs(quiet - sky))) * 1.4826
-    noise = max(noise, 0.75)
+    noise = max(noise, 3.0 / 255.0)
     star = np.clip(
         (light - (sky + 3.0 * noise)) * (1.0 / (9.0 * noise)), 0.0, 1.0
-    )
+    ).astype(np.float32)
 
     sigma = 2.0 + strength * 0.22
-    for c in (1, 2):
-        plane = cv2.GaussianBlur(lab[..., c], (0, 0), sigma)
-        lab[..., c] = plane * (1.0 - star) + lab[..., c] * star
+    out = x.astype(np.float32, copy=True)
+    inv_star = 1.0 - star
+    for c in range(3):
+        chroma = x[..., c] - light
+        blended = gaussian_blur(chroma, sigma)
+        # Write the blend back into the two scratch planes instead of forming
+        # three more full-size temporaries for every channel.
+        np.multiply(blended, inv_star, out=blended)
+        np.multiply(chroma, star, out=chroma)
+        blended += chroma
+        blended += light
+        out[..., c] = blended
 
     if strength > 4.0:
         # Luminance: an edge-preserving guided filter with a small radius
         # removes the mottled noise floor without softening the Milky Way's
         # dust lanes, which live at a much larger scale.
         radius = 3 + int(round(strength * 0.10))
-        smooth = guided_filter(light * (1.0 / 255.0), light * (1.0 / 255.0),
-                               radius, 6e-3) * 255.0
-        lab[..., 0] = smooth * (1.0 - star) + light * star
+        smooth = guided_filter(light, light, radius, 6e-3)
+        detail = (smooth * (1.0 - star) + light * star) - light
+        out = out + detail[..., None]
 
-    return cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8),
-                        cv2.COLOR_LAB2RGB).astype(np.float32) * (1.0 / 255.0)
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 
 def _apply_display(x: np.ndarray, adj: Adjustments) -> np.ndarray:
@@ -811,6 +921,8 @@ def _apply_display(x: np.ndarray, adj: Adjustments) -> np.ndarray:
     x = _clarity(x, adj.clarity)
     x = _denoise(x, adj.denoise)
     x = _sharpen(x, adj.sharpen)
+    x = _vignette(x, adj.vignette)
+    x = _grain(x, adj.grain)
     return np.clip(x, 0.0, 1.0).astype(np.float32)
 
 
@@ -857,12 +969,42 @@ def _grain(x: np.ndarray, amount: float) -> np.ndarray:
 
 
 # --------------------------------------------------------------------- crop
+def _largest_inside_rect(width: int, height: int, angle: float) -> tuple[float, float]:
+    """Largest axis-aligned rectangle inside a rotated ``width x height`` frame."""
+    if width <= 0 or height <= 0:
+        return 0.0, 0.0
+    radians = abs(float(angle)) % 180.0 * np.pi / 180.0
+    if radians > np.pi / 2.0:
+        radians = np.pi - radians
+    sin_a = float(abs(np.sin(radians)))
+    cos_a = float(abs(np.cos(radians)))
+    if sin_a < 1e-9 or cos_a < 1e-9:
+        return float(width), float(height)
+    longer, shorter = (width, height) if width >= height else (height, width)
+    if shorter <= 2.0 * sin_a * cos_a * longer or abs(sin_a - cos_a) < 1e-9:
+        half = 0.5 * shorter
+        if width >= height:
+            return half / sin_a, half / cos_a
+        return half / cos_a, half / sin_a
+    cos_2a = cos_a * cos_a - sin_a * sin_a
+    return (
+        (width * cos_a - height * sin_a) / cos_2a,
+        (height * cos_a - width * sin_a) / cos_2a,
+    )
+
+
 def apply_crop(
     img: np.ndarray,
     crop: list[float] | tuple[float, ...] | None,
     rotation: float,
 ) -> np.ndarray:
-    """Rotate around the centre (reflect border) then crop normalised bounds."""
+    """Rotate around the centre then crop normalised bounds.
+
+    Rotation fills the corners by *insetting* to the largest rectangle that
+    still shows only real pixels.  The old border-reflect fill mirrored stars
+    into the corners, which reads as a second sky.  When an explicit crop is
+    given it is applied in the rotated frame, so the user's framing is kept.
+    """
     out = np.asarray(img)
     if out.ndim not in (2, 3) or out.size == 0:
         return out
@@ -877,8 +1019,16 @@ def apply_crop(
             matrix,
             (w, h),
             flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_REFLECT_101,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
         )
+        if crop is None:
+            keep_w, keep_h = _largest_inside_rect(w, h, angle)
+            keep_w = int(max(1, min(w, round(keep_w))))
+            keep_h = int(max(1, min(h, round(keep_h))))
+            x0 = (w - keep_w) // 2
+            y0 = (h - keep_h) // 2
+            out = out[y0:y0 + keep_h, x0:x0 + keep_w]
 
     if crop is None:
         return np.ascontiguousarray(out)
@@ -919,6 +1069,8 @@ def render_develop(
     neutralize: bool = False,
     scnr: bool = False,
     repair_cores: bool = False,
+    deconvolve: bool | None = None,
+    star_balance: bool | None = None,
 ) -> np.ndarray:
     """Render a linear image through the non-destructive develop pipeline.
 
@@ -938,6 +1090,10 @@ def render_develop(
     background, neutralize, scnr, repair_cores:
         Optional linear pre-processing steps, run in that order before the
         white-balance/exposure stage and the sRGB encode.  All default off.
+    deconvolve, star_balance:
+        Override the matching ``DevelopSettings`` switch.  ``None`` uses the
+        setting; the preview path passes ``False`` because it has already run
+        those steps on its cached linear base (and must not run them twice).
     """
     img = _as_rgb(linear)
     if max_dim is not None:
@@ -954,19 +1110,38 @@ def render_develop(
         if not np.any(valid_bool):
             valid_bool = None
 
-    if settings.auto_stretch:
-        img = _auto_stretch(img, valid_bool)
-
-    # Optional linear pre-processing: background, sky neutralisation, SCNR and
-    # star-core repair.  They must run before exposure/WB and the sRGB encode.
+    # Linear pre-processing: background model, star white balance, sky
+    # neutralisation, SCNR and star-core repair.  These must see the linear
+    # data -- a stretch changes the noise and the shape of the gradient, so
+    # fitting the background on stretched data is not the same operation.
     if background:
         img = subtract_background(img, alpha)
+    # Deconvolution is linear-only: run it after the sky pedestal is gone and
+    # before any stretch, so RL sharpens stars instead of noise.
+    do_deconv = (int(getattr(settings, "deconvolve", 0) or 0) > 0
+                 if deconvolve is None else bool(deconvolve))
+    if do_deconv:
+        img = richardson_lucy(
+            img,
+            sigma=float(getattr(settings, "deconvolve_sigma", 1.2)),
+            iterations=int(settings.deconvolve),
+        )
+    do_stars = (bool(getattr(settings, "star_balance", False))
+                if star_balance is None else bool(star_balance))
+    if do_stars:
+        img = star_white_balance(img, alpha)
     if neutralize:
         img = neutralize_sky_image(img, alpha)
     if scnr:
         img = remove_green(img, alpha)
     if repair_cores:
         img = repair_star_cores(img)
+
+    # Deep-sky stretch, applied last so it operates on a calibrated image.
+    if settings.auto_stretch:
+        img = _auto_stretch(img, valid_bool)
+    elif float(getattr(settings, "stretch", 0.0)) > 0.0:
+        img = asinh_stretch(img, float(settings.stretch))
 
     # Linear stage: white balance + exposure.
     img = _linear_stage(img, settings.whole)
@@ -987,9 +1162,8 @@ def render_develop(
     else:
         display = base
 
-    # Global finishing: vignette and grain, then rotation/crop.
-    display = _vignette(display, settings.whole.vignette)
-    display = _grain(display, settings.whole.grain)
+    # Global finishing: rotation/crop.  Vignette and grain live inside each
+    # part's adjustments (see ``_apply_display``) so the per-part controls work.
     display = apply_crop(display, settings.crop, settings.rotation)
 
     display = np.nan_to_num(
@@ -1012,12 +1186,15 @@ def render_preview(
     neutralize: bool = False,
     scnr: bool = False,
     repair_cores: bool = False,
+    deconvolve: bool | None = None,
+    star_balance: bool | None = None,
 ) -> np.ndarray:
     """Render an 8-bit sRGB preview."""
     display = render_develop(
         linear, settings, sky_alpha=sky_alpha, valid=valid, max_dim=max_dim,
         background=background, neutralize=neutralize, scnr=scnr,
-        repair_cores=repair_cores,
+        repair_cores=repair_cores, deconvolve=deconvolve,
+        star_balance=star_balance,
     )
     return (np.clip(display, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
 
@@ -1205,7 +1382,7 @@ PRESETS: dict[str, DevelopSettings] = {
         "Deep Sky",
         Adjustments(
             contrast=18.0,
-            shadows=15.0,
+            shadows=8.0,
             saturation=10.0,
             vibrance=10.0,
             denoise=18.0,

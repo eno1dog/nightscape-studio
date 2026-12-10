@@ -71,6 +71,10 @@ def main() -> int:
     ap.add_argument("--name", default="develop_full")
     ap.add_argument("--max-dim", type=int, default=0,
                     help="0 keeps full resolution")
+    ap.add_argument("--deconvolve", type=int, default=0,
+                    help="Richardson-Lucy iterations (0 = off)")
+    ap.add_argument("--deconvolve-sigma", type=float, default=1.2,
+                    help="PSF radius in master pixels")
     ap.add_argument("--no-flags", action="store_true")
     args = ap.parse_args()
 
@@ -86,6 +90,14 @@ def main() -> int:
     elif args.src:
         alpha = sky_mask_from_source(args.src)
     dev: DevelopSettings = preset_settings(args.preset)
+    if args.deconvolve > 0:
+        dev.deconvolve = int(args.deconvolve)
+        dev.deconvolve_sigma = float(args.deconvolve_sigma)
+        if args.max_dim:
+            # A PSF radius is in master pixels; a downscaled render needs a
+            # proportionally smaller one.
+            dev.deconvolve_sigma *= min(
+                1.0, float(args.max_dim) / max(1, max(img.shape[:2])))
     kwargs = {}
     if not args.no_flags:
         kwargs = dict(

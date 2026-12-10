@@ -133,6 +133,7 @@ class SessionState:
     star_paths: list[str] = field(default_factory=list)
     dark_paths: list[str] = field(default_factory=list)
     flat_paths: list[str] = field(default_factory=list)
+    bias_paths: list[str] = field(default_factory=list)
     base_index: int = -1
     output_path: str = ""
     mask: SkyMask = field(default_factory=SkyMask)
@@ -144,6 +145,7 @@ class SessionState:
             "star_paths": self.star_paths,
             "dark_paths": self.dark_paths,
             "flat_paths": self.flat_paths,
+            "bias_paths": self.bias_paths,
             "base_index": self.base_index,
             "output_path": self.output_path,
             "mask": self.mask.to_dict(),
@@ -156,6 +158,7 @@ class SessionState:
             star_paths=list(data.get("star_paths", [])),
             dark_paths=list(data.get("dark_paths", [])),
             flat_paths=list(data.get("flat_paths", [])),
+            bias_paths=list(data.get("bias_paths", [])),
             base_index=int(data.get("base_index", -1)),
             output_path=str(data.get("output_path", "")),
             mask=SkyMask.from_dict(data.get("mask")),

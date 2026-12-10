@@ -143,8 +143,28 @@ class ExportDialog(QDialog):
 
         self.kind.changed.connect(self._kind_changed)
         self.codec.changed.connect(self._kind_changed)
+        self.format.changed.connect(self._format_changed)
+        self.color.changed.connect(self._color_changed)
         self._load_settings(self._settings)
         self._kind_changed(self._settings.kind)
+        self._sync_output()
+
+    def _sync_output(self, *_):
+        if (self.kind.key() or "image") == "video":
+            return
+        if self.color.key() == "linear" and self.format.key() not in ("tiff", "fits"):
+            self.format.set_key("tiff")
+
+    def _format_changed(self, *_):
+        """Linear output is only legal as 16-bit TIFF or float FITS."""
+        if self.format.key() not in ("tiff", "fits") \
+                and self.color.key() == "linear":
+            self.color.set_key("srgb")
+
+    def _color_changed(self, *_):
+        if self.color.key() == "linear" \
+                and self.format.key() not in ("tiff", "fits"):
+            self.format.set_key("tiff")
 
     # ----------------------------------------------------------------- state
     def _load_settings(self, settings: ExportSettings):
@@ -202,7 +222,8 @@ class ExportDialog(QDialog):
         elif sequence:
             folder = self._path
             if os.path.splitext(folder)[1].lower() in (
-                    ".tif", ".tiff", ".jpg", ".jpeg", ".png", ".mp4", ".mov"):
+                    ".tif", ".tiff", ".jpg", ".jpeg", ".png", ".mp4", ".mov",
+                    ".fit", ".fits", ".fts"):
                 folder = os.path.splitext(folder)[0] + "_sequence"
             self._path = folder
             self.path_edit.setText(folder)
@@ -212,7 +233,8 @@ class ExportDialog(QDialog):
                 else "Numbered stills are written into this folder.")
         else:
             ext = {"tiff": ".tif", "tiff8": ".tif", "jpeg": ".jpg",
-                   "png": ".png"}.get(self.format.key() or "tiff", ".tif")
+                   "png": ".png", "fits": ".fits"}.get(
+                       self.format.key() or "tiff", ".tif")
             self._path = self._replace_extension(self.path() or self._path, ext)
             self.path_edit.setText(self._path)
             self.note.setText("One finished image is written to this file.")
@@ -227,6 +249,7 @@ class ExportDialog(QDialog):
     def _replace_extension(self, path: str, extension: str) -> str:
         root, ext = os.path.splitext(path)
         if ext.lower() in (".tif", ".tiff", ".jpg", ".jpeg", ".png",
+                           ".fit", ".fits", ".fts",
                            ".mp4", ".mov", ".m4v"):
             return root + extension
         return path + extension if path else path
@@ -253,6 +276,8 @@ class ExportDialog(QDialog):
                 ext, filt = ".tif", "TIFF image (*.tif *.tiff)"
             elif fmt == "jpeg":
                 ext, filt = ".jpg", "JPEG image (*.jpg *.jpeg)"
+            elif fmt == "fits":
+                ext, filt = ".fits", "FITS image (*.fit *.fits *.fts)"
             else:
                 ext, filt = ".png", "PNG image (*.png)"
         start = self.path() or os.path.expanduser("~")
@@ -277,6 +302,7 @@ class ExportDialog(QDialog):
             path = self._replace_extension(path, ext)
         else:
             path = os.path.splitext(path)[0] if os.path.splitext(path)[1].lower() in (
-                ".tif", ".tiff", ".jpg", ".jpeg", ".png") else path
+                ".tif", ".tiff", ".jpg", ".jpeg", ".png", ".fit", ".fits",
+                ".fts") else path
         self.path_edit.setText(path)
         self.accept()

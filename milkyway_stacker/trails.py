@@ -394,6 +394,25 @@ def _inverse_map(Minv: np.ndarray, qx: np.ndarray, qy: np.ndarray
     return ox, oy
 
 
+def _sample_bilinear(arr: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Sample ``arr`` at float coordinates with clamped bilinear weights."""
+    h, w = arr.shape[:2]
+    x = np.clip(np.asarray(x, np.float64), 0.0, w - 1.0)
+    y = np.clip(np.asarray(y, np.float64), 0.0, h - 1.0)
+    x0 = np.floor(x).astype(np.int32)
+    y0 = np.floor(y).astype(np.int32)
+    x1 = np.minimum(x0 + 1, w - 1)
+    y1 = np.minimum(y0 + 1, h - 1)
+    fx = (x - x0).astype(np.float32)
+    fy = (y - y0).astype(np.float32)
+    if arr.ndim == 3:
+        fx = fx[:, None]
+        fy = fy[:, None]
+    top = arr[y0, x0] + (arr[y0, x1] - arr[y0, x0]) * fx
+    bottom = arr[y1, x0] + (arr[y1, x1] - arr[y1, x0]) * fx
+    return (top + (bottom - top) * fy).astype(np.float32)
+
+
 def _auto_gap_length(mask: np.ndarray, fallback: int,
                      cancel: CancelFn | None = None) -> int:
     """Typical short gap along the dominant direction (5..101 px)."""
@@ -458,10 +477,8 @@ def _accumulate_direction(acc: np.ndarray, accw: np.ndarray, sub: np.ndarray,
         if not keep.any():
             continue
         iy, ix, wgt = iy[keep], ix[keep], wgt[keep]
-        lc = sub[np.clip(np.round(ly[keep]).astype(np.int32), 0, h - 1),
-                 np.clip(np.round(lx[keep]).astype(np.int32), 0, w - 1)]
-        rc = sub[np.clip(np.round(ry[keep]).astype(np.int32), 0, h - 1),
-                 np.clip(np.round(rx[keep]).astype(np.int32), 0, w - 1)]
+        lc = _sample_bilinear(sub, lx[keep], ly[keep])
+        rc = _sample_bilinear(sub, rx[keep], ry[keep])
         d1 = dlv[keep].astype(np.float32)[:, None]
         d2 = drv[keep].astype(np.float32)[:, None]
         # Both ends must belong to the same trail: a star does not change
@@ -471,7 +488,11 @@ def _accumulate_direction(acc: np.ndarray, accw: np.ndarray, sub: np.ndarray,
         # than both ends, otherwise there was no gap to fill.
         level = 0.5 * (lc + rc)
         agree = np.all(np.abs(lc - rc) <= 0.30 * level + 0.01, axis=1)
-        hole = sub[iy, ix]
+        # Bilinear at the exact mapped position: rounding to the nearest pixel
+        # landed half a pixel off a one-pixel trail and sampled the gap's
+        # background instead, which made the dark test fail and left gaps
+        # unfilled depending on the trail's angle.
+        hole = _sample_bilinear(sub, px[keep], py[keep])
         # A real dash is a hole in a trail: it is *much* darker than both ends.
         # A gap that is only slightly darker is the lit sky between two
         # neighbouring arcs, and bridging there draws a veil of thin filaments
@@ -723,8 +744,9 @@ def _streak_mask(frame: np.ndarray, median: np.ndarray, roi: np.ndarray,
                                    cv2.CHAIN_APPROX_SIMPLE)
     keep_u8 = np.zeros(roi.shape, np.uint8)
     for contour in contours:
-        if float(cv2.contourArea(contour)) < 8.0:
-            continue
+        # Do not gate on cv2.contourArea: a one-pixel-wide contour has exactly
+        # zero area, so the area test silently discarded every faint satellite
+        # track.  Length/thickness/aspect below already reject noise blobs.
         width, height = cv2.minAreaRect(contour)[1]
         length = max(width, height)
         thickness = min(width, height)
@@ -856,7 +878,9 @@ def remove_streaks(
             residual = luma(frame - median)
             med = float(np.median(residual))
             mad = float(np.median(np.abs(residual - med)))
-            threshold = max(0.012, 4.0 * mad)
+            # mad is a mean-absolute-deviation-like scale, not sigma; convert
+            # before applying the 4-sigma threshold (was effectively 2.7 sigma).
+            threshold = max(0.012, 4.0 * 1.4826 * mad)
             candidate = (residual > threshold) & stroke_c
 
             if candidate.any():

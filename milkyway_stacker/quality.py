@@ -47,7 +47,7 @@ def _frame_flux(stars: np.ndarray, count: int = 50) -> float:
 def screen_detections(
     detections: list[np.ndarray],
     base: int,
-    min_stars: int = 20,
+    min_stars: int = 6,
     min_count_ratio: float = 0.5,
     warn_count_ratio: float = 0.75,
     min_flux_ratio: float = 0.65,
@@ -59,6 +59,10 @@ def screen_detections(
     when their brightest-star flux has collapsed, which is the signature of thin
     cloud or heavy haze.  Everything else is kept, with a warning when it is
     marginal.
+
+    ``min_stars`` is the absolute floor.  It used to be 20, which rejected a
+    sparse deep-sky field wholesale even though the aligner only needs six
+    stars; the sequence-relative ratio still catches a clouded nightscape.
     """
     n = len(detections)
     if n == 0:
@@ -68,10 +72,10 @@ def screen_detections(
 
     positive = counts[counts > 0]
     med_count = float(np.median(positive)) if positive.size else 0.0
-    ref_flux = float(fluxes[base]) if 0 <= base < n else 0.0
-    if ref_flux <= 0:
-        nonzero = fluxes[fluxes > 0]
-        ref_flux = float(np.median(nonzero)) if nonzero.size else 0.0
+    # Compare against the sequence, not one frame: a single hazy reference used
+    # to hide (or invent) cloud for every other frame.
+    nonzero = fluxes[fluxes > 0]
+    ref_flux = float(np.median(nonzero)) if nonzero.size else 0.0
 
     usable: list[int] = []
     scores: list[FrameQuality] = []

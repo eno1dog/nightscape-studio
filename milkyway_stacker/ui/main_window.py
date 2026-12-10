@@ -6,7 +6,7 @@ import os
 import time
 
 import numpy as np
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import QSettings, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QSplitter,
     QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -31,10 +32,12 @@ from ..config import (
     APP_NAME,
     APP_VERSION,
     FILTER_IMAGES,
+    IMAGE_EXTENSIONS,
     DevelopSettings,
     ExportSettings,
     StackSettings,
 )
+from ..deconv import richardson_lucy
 from ..develop import (
     histogram,
     neutralize_sky,
@@ -44,6 +47,7 @@ from ..develop import (
     remove_green,
     render_develop,
     render_preview,
+    star_white_balance,
     repair_star_cores,
     subtract_background,
 )
@@ -173,8 +177,10 @@ class MainWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle(APP_NAME)
+        self.setWindowModified(False)
         self.resize(1420, 900)
         self.setMinimumSize(1080, 700)
+        self.setAcceptDrops(True)
 
         self.stack_settings = StackSettings()
         self.develop_settings = preset_settings("Milky Way")
@@ -197,6 +203,9 @@ class MainWindow(QMainWindow):
         self._dev_base: np.ndarray | None = None
         self._dev_base_key = None
         self._dev_user_edited = False
+
+        self._recipe_path: str | None = None
+        self._recipe_dirty = False
 
         self._streak_mask: np.ndarray | None = None
         self._base_preview: np.ndarray | None = None
@@ -234,6 +243,37 @@ class MainWindow(QMainWindow):
         self._show_workspace("stack")
         self._refresh_hints()
         self._update_buttons()
+        self._restore_window_state()
+
+    def _settings_store(self) -> QSettings:
+        return QSettings("Nightscape Studio", "Nightscape Studio")
+
+    def _restore_window_state(self):
+        store = self._settings_store()
+        geometry = store.value("window/geometry")
+        if geometry is not None:
+            try:
+                self.restoreGeometry(geometry)
+            except Exception:
+                pass
+        sizes = store.value("window/splitter")
+        if sizes:
+            try:
+                self.splitter.setSizes([int(v) for v in sizes])
+            except Exception:
+                pass
+        state = store.value("window/splitterState")
+        if state is not None:
+            try:
+                self.splitter.restoreState(state)
+            except Exception:
+                pass
+
+    def _save_window_state(self):
+        store = self._settings_store()
+        store.setValue("window/geometry", self.saveGeometry())
+        store.setValue("window/splitter", self.splitter.sizes())
+        store.setValue("window/splitterState", self.splitter.saveState())
 
     # ------------------------------------------------------------------- UI
     def _build_ui(self):
@@ -335,13 +375,45 @@ class MainWindow(QMainWindow):
         self.gallery = FrameGallery()
         layout.addWidget(self.gallery, 1)
 
-        self.dark_panel = FileListPanel("Dark frames", "(optional)")
-        self.dark_panel.setMaximumHeight(146)
-        layout.addWidget(self.dark_panel)
-        self.flat_panel = FileListPanel("Flat frames", "(optional)")
-        self.flat_panel.setMaximumHeight(146)
-        layout.addWidget(self.flat_panel)
+        # Calibration frames are optional, so they live in tabs: three stacked
+        # lists would squeeze the gallery on a laptop screen.  Each tab keeps
+        # the same panel (and its drag-and-drop list) as before.
+        self.bias_panel = FileListPanel("Bias frames", show_title=False)
+        self.bias_panel.setToolTip(
+            "Shortest possible exposures with the lens cap on. Used to remove "
+            "the sensor pedestal from darks and flats before they are built.")
+        self.dark_panel = FileListPanel("Dark frames", show_title=False)
+        self.dark_panel.setToolTip(
+            "Lens-cap frames at the same exposure and temperature as the "
+            "lights; subtracted to remove dark current and hot pixels.")
+        self.flat_panel = FileListPanel("Flat frames", show_title=False)
+        self.flat_panel.setToolTip(
+            "Evenly lit frames that record vignetting and dust; divided into "
+            "the lights so the corners and dust shadows are corrected.")
+        self.calibration_tabs = QTabWidget()
+        self.calibration_tabs.setObjectName("calibrationTabs")
+        self.calibration_tabs.setDocumentMode(True)
+        self._calibration_tab_targets = {
+            self.bias_panel: 0, self.dark_panel: 1, self.flat_panel: 2}
+        for panel, label in ((self.bias_panel, "Bias"),
+                             (self.dark_panel, "Darks"),
+                             (self.flat_panel, "Flats")):
+            self.calibration_tabs.addTab(panel, label)
+            panel.changed.connect(
+                lambda p=panel: self._update_calibration_tab(p))
+        self.calibration_tabs.setMaximumHeight(196)
+        layout.addWidget(self.calibration_tabs)
         return column
+
+    def _update_calibration_tab(self, panel):
+        """Show the frame count in the calibration tab label."""
+        index = self._calibration_tab_targets.get(panel)
+        if index is None:
+            return
+        label = ("Bias", "Darks", "Flats")[index]
+        count = panel.count()
+        self.calibration_tabs.setTabText(
+            index, f"{label} ({count})" if count else label)
 
     def _build_center_column(self) -> QWidget:
         column = QWidget()
@@ -708,12 +780,13 @@ class MainWindow(QMainWindow):
         self.gallery.changed.connect(self._on_gallery_changed)
         self.gallery.selection_changed.connect(self._on_gallery_selection)
         self.gallery.base_changed.connect(self._on_base_changed)
-        self.dark_panel.changed.connect(self._schedule_hints)
-        self.flat_panel.changed.connect(self._schedule_hints)
-        self.dark_panel.changed.connect(self._update_buttons)
-        self.flat_panel.changed.connect(self._update_buttons)
+        for panel in (self.bias_panel, self.dark_panel, self.flat_panel):
+            panel.changed.connect(self._schedule_hints)
+            panel.changed.connect(lambda *_: self._mark_dirty())
+            panel.changed.connect(self._update_buttons)
 
         self.stack_panel.changed.connect(self._on_stack_changed)
+        self.stack_panel.output_changed.connect(self._on_output_changed)
         self.stack_panel.edit_mask_requested.connect(self._edit_sky_mask)
         self.stack_panel.clear_streaks_requested.connect(self._clear_streaks)
 
@@ -853,6 +926,7 @@ class MainWindow(QMainWindow):
 
     def _on_gallery_changed(self):
         self._invalidate_result()
+        self._mark_dirty()
         self._schedule_hints()
         self._update_buttons()
         self._base_timer.start()
@@ -862,11 +936,13 @@ class MainWindow(QMainWindow):
 
     def _on_base_changed(self, _index: int):
         self._invalidate_result()
+        self._mark_dirty()
         self._base_timer.start()
 
     def _invalidate_result(self):
         self._result = None
         self._dev_linear = None
+        self._dev_scale = 1.0
         self._dev_alpha = None
         self._dev_valid = None
         self._dev_source_id = None
@@ -888,6 +964,7 @@ class MainWindow(QMainWindow):
 
     def _on_stack_changed(self):
         self.stack_settings = self.stack_panel.collect()
+        self._mark_dirty()
         self._schedule_hints()
         self._update_buttons()
         trails = self.stack_settings.mode == "trails"
@@ -904,6 +981,20 @@ class MainWindow(QMainWindow):
             self.overlay_button.setChecked(self.stack_settings.show_mask)
             self.overlay_button.blockSignals(False)
         self._update_overlay()
+
+    def _on_output_changed(self):
+        """Make the Stack panel's Format/Colour the Export dialog defaults."""
+        fmt = self.stack_panel.format.key() or "tiff"
+        space = self.stack_panel.color.key() or "srgb"
+        if space == "linear" and fmt not in ("tiff", "fits"):
+            # Linear output is only legal as 16-bit TIFF or float FITS.
+            # Prefer keeping the format the user just picked and fall back to
+            # sRGB.
+            space = "srgb"
+            self.stack_panel.color.set_key("srgb")
+        self.export_settings.format = fmt
+        self.export_settings.color_space = space
+        self._mark_dirty()
 
     def _update_buttons(self):
         n = self.gallery.count()
@@ -1008,6 +1099,7 @@ class MainWindow(QMainWindow):
     def _on_sample_ready(self, payload):
         lights, darks = payload
         self.gallery.set_paths(lights)
+        self.bias_panel.set_paths([])
         self.dark_panel.set_paths(darks)
         self.flat_panel.set_paths([])
         self.stack_settings.mode = "stars"
@@ -1038,6 +1130,7 @@ class MainWindow(QMainWindow):
         new_mask = edit_mask(image, self.mask, self)
         if new_mask is not None:
             self.mask = new_mask
+            self._mark_dirty()
             self.stack_panel.set_mask_label(new_mask)
             self._refresh_hints()
             self._update_overlay()
@@ -1167,6 +1260,7 @@ class MainWindow(QMainWindow):
             base_index=base,
             dark_paths=self.dark_panel.paths(),
             flat_paths=self.flat_panel.paths(),
+            bias_paths=self.bias_panel.paths(),
             output_path=output_path,
             settings=self.stack_settings,
             mask=self.mask,
@@ -1250,7 +1344,7 @@ class MainWindow(QMainWindow):
 
     def _set_running(self, running: bool):
         self._busy = running
-        for widget in (self.gallery, self.dark_panel, self.flat_panel,
+        for widget in (self.gallery, self.calibration_tabs,
                        self.stack_panel):
             widget.setEnabled(not running)
         self.develop_panel.setEnabled(not running and self._result is not None)
@@ -1328,6 +1422,11 @@ class MainWindow(QMainWindow):
                 valid = resize(valid.astype(np.float32), w, h) > 0.5
         sky_ok = alpha is not None and not bool(np.all(alpha > 0.999))
         self._dev_linear = np.ascontiguousarray(proxy.astype(np.float32))
+        # Ratio of proxy pixels to master pixels.  Operations specified in
+        # sensor pixels (deconvolution) must be scaled by this on the proxy, or
+        # the preview lies about how strong they are.
+        source_dim = max(1, max(image.shape[:2]))
+        self._dev_scale = min(1.0, float(max(proxy.shape[:2])) / source_dim)
         self._dev_alpha = alpha if sky_ok else None
         self._dev_valid = valid
         self._dev_source_id = id(self._result)
@@ -1341,11 +1440,13 @@ class MainWindow(QMainWindow):
 
     def _on_develop_changed(self):
         self._dev_user_edited = True
+        self._mark_dirty()
         self.develop_settings = self.develop_panel.collect()
         self._render_timer.start()
 
     def _on_preset_applied(self, _name: str):
         self._dev_user_edited = True
+        self._mark_dirty()
         self.develop_settings = self.develop_panel.collect()
         self._render_timer.start(10)
 
@@ -1379,6 +1480,9 @@ class MainWindow(QMainWindow):
         key = (
             settings.background, settings.neutralize, settings.scnr,
             settings.repair_cores, id(alpha),
+            int(getattr(settings, "deconvolve", 0) or 0),
+            float(getattr(settings, "deconvolve_sigma", 1.2)),
+            bool(getattr(settings, "star_balance", False)),
         )
         if self._dev_base_key == key and self._dev_base is not None:
             return self._dev_base
@@ -1386,6 +1490,19 @@ class MainWindow(QMainWindow):
         try:
             if settings.background:
                 img = subtract_background(img, alpha)
+            if int(getattr(settings, "deconvolve", 0) or 0) > 0:
+                # The PSF radius is in master pixels; the preview is a smaller
+                # proxy, so scale it down or a 1.2 px kernel would be four
+                # times wider than a whole preview star.  At proxy scale the
+                # result is nearly identical to the input, which is honest:
+                # deconvolution restores detail that only exists at full size.
+                img = richardson_lucy(
+                    img,
+                    sigma=float(getattr(settings, "deconvolve_sigma", 1.2))
+                    * float(getattr(self, "_dev_scale", 1.0)),
+                    iterations=int(settings.deconvolve))
+            if getattr(settings, "star_balance", False):
+                img = star_white_balance(img, alpha)
             if settings.neutralize:
                 img = neutralize_sky_image(img, alpha)
             if settings.scnr:
@@ -1408,7 +1525,8 @@ class MainWindow(QMainWindow):
         try:
             display = render_preview(
                 self._develop_base(settings, alpha), settings,
-                sky_alpha=alpha, valid=self._dev_valid, max_dim=1400)
+                sky_alpha=alpha, valid=self._dev_valid, max_dim=1400,
+                deconvolve=False, star_balance=False)
         except Exception as exc:
             self.log(f"Develop preview failed: {exc}")
             return
@@ -1524,13 +1642,119 @@ class MainWindow(QMainWindow):
         self.canvas.setFocus()
         self.status_label.setText("Click a neutral sky patch")
 
+    def _display_frame_rect(self, settings) -> tuple[float, float, float, float]:
+        """Return the visible rectangle in the resized, rotated frame.
+
+        ``render_develop`` resizes first, rotates about the centre, then either
+        applies the explicit crop or insets to the largest upright rectangle.
+        Anything that maps between the canvas and the linear source has to undo
+        exactly those steps; using the raw image width/height was off by the
+        crop and rotation.
+        """
+        h, w = self._dev_linear.shape[:2]
+        longest = max(h, w)
+        if longest > 1400:
+            scale = 1400.0 / float(longest)
+            rw = max(1, int(round(w * scale)))
+            rh = max(1, int(round(h * scale)))
+        else:
+            rw, rh = w, h
+        crop = settings.crop
+        if crop is not None and len(crop) >= 4:
+            x0, y0, x1, y1 = (float(v) for v in crop[:4])
+            x0, x1 = sorted((np.clip(x0, 0.0, 1.0), np.clip(x1, 0.0, 1.0)))
+            y0, y1 = sorted((np.clip(y0, 0.0, 1.0), np.clip(y1, 0.0, 1.0)))
+            px0 = max(0, min(rw - 1, int(round(x0 * rw))))
+            py0 = max(0, min(rh - 1, int(round(y0 * rh))))
+            px1 = max(px0 + 1, min(rw, int(round(x1 * rw))))
+            py1 = max(py0 + 1, min(rh, int(round(y1 * rh))))
+            return float(px0), float(py0), float(px1 - px0), float(py1 - py0)
+        if abs(float(settings.rotation) % 360.0) > 1e-6:
+            from ..develop import _largest_inside_rect
+            keep_w, keep_h = _largest_inside_rect(rw, rh, settings.rotation)
+            keep_w = int(max(1, min(rw, round(keep_w))))
+            keep_h = int(max(1, min(rh, round(keep_h))))
+            return (
+                float((rw - keep_w) // 2), float((rh - keep_h) // 2),
+                float(keep_w), float(keep_h),
+            )
+        return 0.0, 0.0, float(rw), float(rh)
+
+    def _display_to_source(self, fx: float, fy: float) -> tuple[int, int]:
+        """Map a normalized displayed pixel back onto ``_dev_linear``."""
+        settings = self.develop_panel.collect()
+        h, w = self._dev_linear.shape[:2]
+        x0, y0, dw, dh = self._display_frame_rect(settings)
+        px = x0 + float(fx) * max(0.0, dw - 1.0)
+        py = y0 + float(fy) * max(0.0, dh - 1.0)
+        angle = float(settings.rotation)
+        if abs(angle % 360.0) > 1e-6:
+            import cv2
+            longest = max(h, w)
+            if longest > 1400:
+                scale = 1400.0 / float(longest)
+                rw = max(1, int(round(w * scale)))
+                rh = max(1, int(round(h * scale)))
+            else:
+                rw, rh = w, h
+            matrix = cv2.getRotationMatrix2D(
+                (rw * 0.5 - 0.5, rh * 0.5 - 0.5), angle, 1.0)
+            inv = cv2.invertAffineTransform(matrix)
+            px, py = (
+                inv[0, 0] * px + inv[0, 1] * py + inv[0, 2],
+                inv[1, 0] * px + inv[1, 1] * py + inv[1, 2],
+            )
+            # ``px``/``py`` are in the 1400-px frame; scale back to the proxy.
+            if longest > 1400:
+                px *= w / float(rw)
+                py *= h / float(rh)
+        x = int(round(np.clip(px, 0, w - 1)))
+        y = int(round(np.clip(py, 0, h - 1)))
+        return x, y
+
+    def _crop_to_frame(self, crop):
+        """Express a crop drawn on screen in the rotated frame's coordinates."""
+        if crop is None:
+            return None
+        settings = self.develop_panel.collect()
+        x0, y0, x1, y1 = (float(v) for v in crop[:4])
+        old = settings.crop
+        if old is not None and len(old) >= 4:
+            a0, b0, a1, b1 = (float(v) for v in old[:4])
+            return [
+                a0 + x0 * (a1 - a0), b0 + y0 * (b1 - b0),
+                a0 + x1 * (a1 - a0), b0 + y1 * (b1 - b0),
+            ]
+        if abs(float(settings.rotation) % 360.0) <= 1e-6:
+            return [x0, y0, x1, y1]
+        if self._dev_linear is None:
+            return [x0, y0, x1, y1]
+        h, w = self._dev_linear.shape[:2]
+        # The crop is applied to the resized, rotated frame, so normalise
+        # against that frame (rw x rh), not against the proxy.  The proxy is up
+        # to 1500 px while the render is capped at 1400, and dividing by the
+        # proxy made every crop about 7 % too small and biased to the corner.
+        longest = max(h, w)
+        if longest > 1400:
+            scale = 1400.0 / float(longest)
+            rw = max(1, int(round(w * scale)))
+            rh = max(1, int(round(h * scale)))
+        else:
+            rw, rh = w, h
+        rx0, ry0, dw, dh = self._display_frame_rect(settings)
+        nx0, ny0 = rx0 / rw, ry0 / rh
+        nx1, ny1 = (rx0 + dw) / rw, (ry0 + dh) / rh
+        return [
+            nx0 + x0 * (nx1 - nx0), ny0 + y0 * (ny1 - ny0),
+            nx0 + x1 * (nx1 - nx0), ny0 + y1 * (ny1 - ny0),
+        ]
+
     def _on_point_picked(self, fx: float, fy: float):
         self.pick_button.setChecked(False)
         if self._dev_linear is None:
             return
+        x, y = self._display_to_source(fx, fy)
         h, w = self._dev_linear.shape[:2]
-        x = int(round(float(fx) * (w - 1)))
-        y = int(round(float(fy) * (h - 1)))
         radius = max(4, min(h, w) // 90)
         try:
             gains = pick_neutral(self._dev_linear, x, y, radius=radius)
@@ -1558,13 +1782,18 @@ class MainWindow(QMainWindow):
     def _on_crop_changed(self, crop):
         self.crop_button.setChecked(False)
         self.canvas.set_crop_mode(False)
+        crop = self._crop_to_frame(crop)
         self.develop_panel.set_crop(crop)
+        self._dev_user_edited = True
+        self._mark_dirty()
         self.develop_settings = self.develop_panel.collect()
         self._render_timer.start(10)
 
     def _reset_crop(self):
         self.canvas.clear_crop()
         self.develop_panel.set_crop(None)
+        self._dev_user_edited = True
+        self._mark_dirty()
         self.develop_settings = self.develop_panel.collect()
         self._render_timer.start(10)
 
@@ -1588,6 +1817,7 @@ class MainWindow(QMainWindow):
             self._streak_mask = None
         else:
             self._streak_mask = np.asarray(mask)
+        self._mark_dirty()
         self.stack_panel.set_streak_state(self._streak_mask is not None)
         if self._streak_mask is not None:
             self.log("Streak mask painted — stack again to remove it.")
@@ -1597,6 +1827,7 @@ class MainWindow(QMainWindow):
     def _clear_streaks(self):
         self.canvas.clear_strokes()
         self._streak_mask = None
+        self._mark_dirty()
         self.stack_panel.set_streak_state(False)
 
     # ---------------------------------------------------------------- canvas
@@ -1631,16 +1862,51 @@ class MainWindow(QMainWindow):
             self.canvas.set_show_before(True)
 
     # ---------------------------------------------------------------- recipes
-    def _save_recipe(self):
-        start = default_recipe_path(self.gallery.paths())
+    def _mark_dirty(self):
+        if self._recipe_dirty:
+            return
+        self._recipe_dirty = True
+        self._update_title()
+
+    def _update_title(self):
+        label = APP_NAME
+        if self._recipe_path:
+            label = f"{APP_NAME} — {os.path.basename(self._recipe_path)}"
+        self.setWindowTitle(label + (" *" if self._recipe_dirty else ""))
+
+    def _maybe_save_recipe(self) -> bool:
+        """Offer to keep unsaved recipe edits.  False means "cancel".
+
+        Only recipes that came from a file are prompted for, like any document
+        window; an unsaved scratch session is not a document the user named.
+        """
+        if not self._recipe_dirty or self._recipe_path is None:
+            return True
+        reply = QMessageBox.question(
+            self, APP_NAME,
+            "Save the changes to this recipe before closing it?",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if reply == QMessageBox.StandardButton.Cancel:
+            return False
+        if reply == QMessageBox.StandardButton.Save:
+            return self._save_recipe()
+        return True
+
+    def _save_recipe(self) -> bool:
+        start = self._recipe_path or default_recipe_path(self.gallery.paths())
         path, _ = QFileDialog.getSaveFileName(
             self, "Save Nightscape recipe", start, RECIPE_FILTER)
         if not path:
-            return
+            return False
         recipe = Recipe(
             star_paths=self.gallery.paths(),
             dark_paths=self.dark_panel.paths(),
             flat_paths=self.flat_panel.paths(),
+            bias_paths=self.bias_panel.paths(),
             base_index=self.gallery.base_index(),
             output_path="",
             mask=self.mask,
@@ -1652,12 +1918,18 @@ class MainWindow(QMainWindow):
             path = recipe.save(path)
         except OSError as exc:
             QMessageBox.critical(self, "Could not save the recipe", str(exc))
-            return
+            return False
+        self._recipe_path = path
+        self._recipe_dirty = False
+        self._update_title()
         self._status(f"Recipe saved to {path}", 5000)
         self.log(f"Recipe saved: {path}")
+        return True
 
     def _open_recipe(self):
         if self._busy:
+            return
+        if not self._maybe_save_recipe():
             return
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Nightscape recipe", "", RECIPE_FILTER)
@@ -1666,12 +1938,20 @@ class MainWindow(QMainWindow):
         self.open_recipe(path)
 
     def open_recipe(self, path: str):
+        if self._busy:
+            return
         try:
             recipe = Recipe.load(path)
         except RecipeError as exc:
             QMessageBox.critical(self, "Could not open the recipe", str(exc))
             return
+        self._recipe_path = path
+        self._recipe_dirty = False
+        # The recipe's develop settings are an explicit choice, so a later
+        # stack must not replace them with the mode's automatic preset.
+        self._dev_user_edited = True
         self.gallery.set_paths(recipe.star_paths, base_index=recipe.base_index)
+        self.bias_panel.set_paths(recipe.bias_paths)
         self.dark_panel.set_paths(recipe.dark_paths)
         self.flat_panel.set_paths(recipe.flat_paths)
         self.mask = recipe.mask
@@ -1684,6 +1964,8 @@ class MainWindow(QMainWindow):
         self.overlay_button.setChecked(bool(recipe.stack.show_mask))
         self._refresh_hints()
         self._update_overlay()
+        self._recipe_dirty = False
+        self._update_title()
         self._status(
             f"Recipe opened: {os.path.basename(path)}", 5000)
         self.log(f"Recipe opened: {path}")
@@ -1725,6 +2007,10 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         self.export_settings = dialog.settings()
+        # Keep the inspector's Format/Colour in step with the export dialog so
+        # the two never disagree about what "Output" means.
+        self.stack_panel.format.set_key(self.export_settings.format)
+        self.stack_panel.color.set_key(self.export_settings.color_space)
         path = dialog.path()
         kind = self.export_settings.kind
         if kind == "image" and (self._result is None
@@ -1785,7 +2071,15 @@ class MainWindow(QMainWindow):
 
             mask = self._export_mask()
             stack = self.stack_panel.collect()
-            max_dim = 2560 if kind == "sequence" else 1920
+            # Sequence frames keep the source resolution; the Resize control
+            # does the scaling.  A video is decoded at the delivery size so a
+            # 4K movie is not silently upscaled from a 1920-px render.
+            if kind == "video":
+                max_dim = {
+                    "1080p": 1920, "720p": 1280,
+                }.get(settings.resolution, None)
+            else:
+                max_dim = None
             frames = iter_sequence(
                 self.gallery.paths(), stack, mask, develop,
                 max_dim=max_dim,
@@ -1800,6 +2094,7 @@ class MainWindow(QMainWindow):
                     quality=settings.quality,
                     color_space=settings.color_space,
                     metadata=app_name,
+                    resize_percent=settings.resize,
                     progress=worker.report,
                     cancel=worker.is_cancelled,
                 )
@@ -1889,11 +2184,47 @@ class MainWindow(QMainWindow):
         self._status("Cancelled")
         self.log("Cancelled.")
 
-    # ------------------------------------------------------------------ misc
+    # ------------------------------------------------------------------- misc
+    def _dropped_paths(self, event) -> list[str]:
+        if not event.mimeData().hasUrls():
+            return []
+        paths = []
+        for url in event.mimeData().urls():
+            if not url.isLocalFile():
+                continue
+            path = url.toLocalFile()
+            if os.path.isdir(path):
+                paths.append(path)
+            elif os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS:
+                paths.append(path)
+        return paths
+
+    def dragEnterEvent(self, event):  # noqa: N802 - Qt API
+        if not self._busy and self._dropped_paths(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):  # noqa: N802 - Qt API
+        if not self._busy and self._dropped_paths(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):  # noqa: N802 - Qt API
+        paths = self._dropped_paths(event)
+        if not paths or self._busy:
+            event.ignore()
+            return
+        # Dropping anywhere on the window works, not only on the frame list.
+        self.gallery.add_paths(paths)
+        event.acceptProposedAction()
+
     def _clear_all(self):
         if self._busy:
             return
         self.gallery.clear()
+        self.bias_panel.set_paths([])
         self.dark_panel.set_paths([])
         self.flat_panel.set_paths([])
         self.mask = SkyMask()
@@ -1908,12 +2239,13 @@ class MainWindow(QMainWindow):
             self, f"{APP_NAME} — quick start",
             "<b>1. Add your photos</b><br>"
             "Drop light frames onto the gallery or use <i>＋ Frames</i>. "
-            "RAW files from most cameras work.<br><br>"
+            "RAW files from most cameras work, and FITS or linear TIFF stacks "
+            "are accepted too.<br><br>"
             "<b>2. Choose a mode</b><br>"
             "Deep sky aligns and stacks stars; Star trails keeps the frames "
             "as shot and blends them into long trails.<br><br>"
             "<b>3. Optional calibration</b><br>"
-            "Add dark and flat frames for cleaner results.<br><br>"
+            "Add bias, dark and flat frames for cleaner results.<br><br>"
             "<b>4. Stack</b><br>"
             "Press <i>Stack</i>. The Develop workspace opens with the result.<br><br>"
             "<b>5. Develop and export</b><br>"
@@ -1966,6 +2298,10 @@ class MainWindow(QMainWindow):
                         "again in a moment.")
                     event.ignore()
                     return
+        if not self._maybe_save_recipe():
+            event.ignore()
+            return
+        self._save_window_state()
         event.accept()
 
 

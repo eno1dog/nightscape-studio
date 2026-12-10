@@ -113,7 +113,12 @@ def test_crop_and_rotation() -> None:
     assert float(cropped[..., 0].mean()) < 5.0
 
     rotated = apply_crop(image, None, 30.0)
-    assert rotated.shape == image.shape
+    # Rotation insets to the largest real-pixel rectangle instead of
+    # mirroring the border, so the frame gets smaller.
+    assert rotated.shape[:2] != image.shape[:2], rotated.shape
+    assert rotated.shape[0] <= image.shape[0]
+    assert rotated.shape[1] <= image.shape[1]
+    assert rotated.shape[2] == 3
 
     linear = _random_linear(64, 80)
     settings = DevelopSettings()

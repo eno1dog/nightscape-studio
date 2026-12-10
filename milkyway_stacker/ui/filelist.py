@@ -85,31 +85,33 @@ class _FileList(QListWidget):
 class FileListPanel(QFrame):
     changed = Signal()
 
-    def __init__(self, title: str, subtitle: str = "", parent=None):
+    def __init__(self, title: str, subtitle: str = "", parent=None,
+                 show_title: bool = True):
         super().__init__(parent)
         self.setObjectName("sideSection")
         self._title = title
         self._paths: list[str] = []
+        self._show_title = bool(show_title)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(11, 9, 11, 10)
         layout.setSpacing(7)
 
-        head = QHBoxLayout()
-        head.setSpacing(8)
-        title_label = QLabel(title.upper())
-        title_label.setObjectName("sectionTitle")
         self.count_label = QLabel("0")
-        self.count_label.setObjectName("hint")
-        head.addWidget(title_label)
-        if subtitle:
-            sub = QLabel(subtitle)
-            sub.setObjectName("hint")
-            head.addWidget(sub)
-        head.addStretch(1)
         self.count_label.setObjectName("badge")
-        head.addWidget(self.count_label)
-        layout.addLayout(head)
+        if self._show_title:
+            head = QHBoxLayout()
+            head.setSpacing(8)
+            title_label = QLabel(title.upper())
+            title_label.setObjectName("sectionTitle")
+            head.addWidget(title_label)
+            if subtitle:
+                sub = QLabel(subtitle)
+                sub.setObjectName("hint")
+                head.addWidget(sub)
+            head.addStretch(1)
+            head.addWidget(self.count_label)
+            layout.addLayout(head)
 
         self.list = _FileList()
         self.list.setObjectName("fileList")

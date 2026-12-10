@@ -60,7 +60,9 @@ def reduce_light_pollution(
     if kind == "deep":
         sub = strength * bg * a
     else:
-        ratio = img / (img + bg + 1e-6)
+        # Never subtract more than the measured background: the old ``2*ratio``
+        # term reached 2x bg on bright objects, dimming every star.
+        ratio = np.clip(img / (img + bg + 1e-6), 0.0, 0.5)
         sub = strength * bg * (2.0 * ratio) * a
     out = np.clip(img - sub, 0.0, None).astype(np.float32)
 
@@ -102,8 +104,8 @@ def auto_brightness(
 
     ``target`` is in **linear** light, but it is chosen so that the sRGB
     encoding on the way out lands at ~0.20, i.e. a natural dark-sky brightness.
-    The old 0.16 linear target displayed as ~0.50 (a washed-out grey) and the
-    gain it needed clipped about 1.6 % of the frame to pure white, which is
+    The old 0.16 linear target displayed as ~0.437 (a washed-out grey) and the
+    gain it needed clipped about 0.1 % of the frame to pure white, which is
     irreversible.
     """
     mask = (alpha > 0.5) & valid
@@ -142,13 +144,15 @@ def hdr_tonemap(
     if hi - lo < 1e-6:
         return img
     x = np.clip((img - lo) / (hi - lo), 0.0, 1.0)
-    # gentle highlight shoulder keeps bright stars from flattening
+    # gentle highlight shoulder keeps bright stars from flattening, and maps
+    # the 99.9th percentile to exactly 1.0 so highlights are not capped at grey
     knee = 0.68
     above = x > knee
     if np.any(above):
         xs = x[above]
+        span = 1.0 - np.exp(-1.0)
         x[above] = knee + (1.0 - knee) * (
-            1.0 - np.exp(-(xs - knee) / (1.0 - knee))
+            (1.0 - np.exp(-(xs - knee) / (1.0 - knee))) / span
         )
     # lift the shadows slightly for a more usable linear-to-display result
     x = np.power(x, 0.93)

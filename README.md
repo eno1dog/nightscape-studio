@@ -82,7 +82,8 @@ Launch from a terminal:
 
 The left column is the **gallery** — a thumbnail filmstrip with drag-and-drop
 reordering, a chosen **base frame**, add/remove/sort, and drag & drop from
-Finder. Dark and flat frame lists sit below it.
+Finder. Below it, **Bias / Darks / Flats** tabs hold the optional calibration
+frames and show their counts; each list accepts files dropped straight onto it.
 
 The center canvas shows the base frame or the finished stack. The toolbar gives
 you fit/1:1 zoom, a **compare** mode, the sky/foreground overlay, the streak
@@ -119,7 +120,13 @@ resolution applied only at export. Controls are grouped into:
 - **Light** — exposure, contrast, highlights, shadows, whites, blacks.
 - **Colour** — temperature, tint, saturation, vibrance, neutralize-sky and
   pick-neutral eyedropper.
-- **Detail** — clarity, denoise, sharpen.
+- **Pre-processing** (linear, before the stretch) — subtract sky gradient,
+  balance from the stars, neutral sky colour, remove green cast, repair star
+  cores, Richardson-Lucy **deconvolution** with a PSF radius, and the **linear
+  stretch** slider (asinh, 0-100) or the Deep Sky **Auto stretch** STF.
+  Deconvolution is applied at full resolution on export; the proxy preview
+  necessarily shows only a small part of it.
+- **Detail** — clarity, denoise, sharpen (display-space, after the stretch).
 - **Effects** — vignette, grain.
 - **Levels** — black point, white point, midtone gamma.
 - **Curve** — an editable RGB tone curve.
@@ -170,7 +177,8 @@ Star trails is a first-class mode, not a side effect of stacking:
 The **Export…** dialog offers three destinations:
 
 - **Image** — one finished frame as 16-bit TIFF, 8-bit TIFF, JPEG or PNG, with
-  quality, resize percentage and sRGB / Adobe RGB / linear output.
+  quality, resize percentage and sRGB or linear output. Linear can also be
+  written as a scene-linear float FITS master.
 - **Sequence** — a numbered still sequence written to a folder. For star trails
   the sequence is the trail build-up; for deep-sky it is the source frames, with
   the current develop edits baked in.
@@ -244,15 +252,16 @@ darks/flats, unmarked horizon, missing ffmpeg) with a one-click action.
   frames and never writes output. It is the fastest way to check alignment,
   exposure and the sky mask.
 - Develop renders a proxy and debounces slider changes. The calibration stages
-  (background, sky neutralisation, SCNR, star-core repair) are cached between
-  slider moves, so a Light or Colour drag costs about 0.35 s at 1400 px instead
-  of 0.7 s; the full-resolution render happens once at export.
+  (background, deconvolution, star balance, sky neutralisation, SCNR,
+  star-core repair) are cached between slider moves, so a Light or Colour drag
+  costs about 0.35 s at 1400 px instead of 0.7 s; the full-resolution render
+  happens once at export.
 - Measured on an M-series laptop (16 GB): 65 full-resolution 9504 × 6336 frames
-  through Deep sky + Freeze ground take about 8 minutes at 8.8 GB peak RSS, and
-  192 frames about 21 minutes. Star trails skips alignment, so the same 65
-  frames blend in under 4 minutes. A 6-frame 6000 × 4000 RAW stack typically
-  finishes well under a minute; complex distortion and gap filling are the
-  slower options.
+  through Deep sky + Freeze ground take about 3.4 minutes at 9.0 GB peak RSS,
+  and 190 of 192 frames about 9 minutes at 8.7 GB. Star trails skips alignment,
+  so the same 65 frames blend in about 3 minutes and 192 frames in under 7. A
+  6-frame 6000 × 4000 RAW stack typically finishes well under a minute; complex
+  distortion and gap filling are the slower options.
 
 ---
 
@@ -261,16 +270,20 @@ darks/flats, unmarked horizon, missing ffmpeg) with a one-click action.
 ```
 milkyway_stacker/
   align.py         star alignment: similarity, homography, radial lens model
-  calibration.py   master dark / flat construction and application
+  calibration.py   master bias / dark / flat, hot pixels, calibration application
   config.py        settings models and UI labels
+  deconv.py        Richardson-Lucy deconvolution and PSF / FWHM helpers
   develop.py       non-destructive developer, presets, histogram, white balance
   enhance.py       auto brightness, HDR, light-pollution removal, star boost
   export.py        image / sequence / video writers and ffmpeg bridge
+  fileio.py        atomic file writes
+  fitsio.py        FITS image and header read / write
   imageops.py      colour conversion, preview stretch, resizing
   mask.py          sky masks and session serialisation
-  output.py        direct 16-bit TIFF / JPEG writing
+  output.py        stacked-result writers (TIFF / JPEG / PNG / FITS)
+  tifftags.py      TIFF transfer-curve tags for linear masters
   pipeline.py      end-to-end job orchestration
-  rawio.py         RAW / TIFF / PNG / JPEG decoding
+  rawio.py         RAW / TIFF / FITS / PNG / JPEG decoding
   recipe.py        .nsp recipes and legacy .mws.json sessions
   samples.py       built-in demo nightscape generator
   segmentation.py  automatic sky / foreground separation
@@ -289,6 +302,8 @@ tests/
   test_quality.py  star sharpness / streak scoring checks
   test_stack_stream.py  streaming stack and memmap cache
   test_align_rotation.py  fixed-tripod rotation model
+  test_dso.py      calibration, FITS, deconvolution and star-balance tests
+  test_output.py   output encoding and atomic-write tests
   test_ui.py       offscreen GUI tests
 tools/
   bench_core.py    A/B runner: stack, score and develop one frame set
@@ -313,6 +328,8 @@ tools/
 .venv/bin/python tests/test_quality.py
 .venv/bin/python tests/test_stack_stream.py
 .venv/bin/python tests/test_align_rotation.py
+.venv/bin/python tests/test_dso.py
+.venv/bin/python tests/test_output.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_ui.py
 .venv/bin/python -m pyflakes milkyway_stacker tests tools
 ```
@@ -371,6 +388,32 @@ over **Complex** unless you need it.
 **I want a cleaner screen** — turn off the Help toggle to hide every ⓘ button.
 
 ---
+
+## Roadmap: deep-sky track
+
+Nightscape Studio stacks deep-sky frames with the same engine: star alignment,
+sigma clipping, calibrated masters and a linear develop chain. The track below
+is ordered by dependency. Items marked **done** are implemented and covered by
+`tests/test_dso.py`; the rest are deliberately not half-built.
+
+| # | Item | Status | What it adds |
+|---|------|--------|--------------|
+| DSO-0 | **Calibration engine** | done | Master bias, dark and flat built with a two-pass kappa-sigma clip (a cosmic ray in one frame cannot leak into the master), exposure/temperature matching, a hot-pixel map derived from the dark, cosmetic correction, and a scaled dark that survives a temperature change between sessions. |
+| DSO-1 | **Linear processing** | done | Star-measured white balance (works when the Milky Way fills the frame), a 2-D polynomial background fit with chroma flattening, an STF preview stretch that clips nothing at the top, and an asinh linear stretch. |
+| DSO-1b | **Deconvolution** | done | Richardson-Lucy with a Gaussian PSF, applied only to linear data, with iteration and PSF-radius controls. FWHM reduction is asserted on a synthetic star and flux is preserved. |
+| DSO-2 | **Registration quality** | next | Plate-solved (WCS) alignment so mosaics and meridian flips land in one frame, plus per-frame distortion from a lens model rather than one global fit. The star matcher already handles the current fields; WCS should be a fallback, not a replacement. |
+| DSO-3 | **Multi-session integration** | planned | Per-session normalisation (sky level and transparency), frame weighting by measured FWHM and sky noise, and optional drizzle for undersampled rigs. |
+| DSO-4 | **Narrowband** | planned | Channel combination (HOO, SHO), continuum subtraction, and per-channel alignment for filter wheels that shift focus. |
+| DSO-5 | **Rejection tuned for DSO** | partial | Sigma clipping already rejects satellites and cosmic rays. Still missing: local normalisation before clipping, FWHM-weighted rejection, and a per-frame weight map instead of one scalar. |
+| DSO-6 | **Sensor defects in linear data** | partial | Hot pixels are mapped from the master dark and repaired. Still missing: column/row defect interpolation, adaptive debanding and amp-glow modelling. |
+| DSO-7 | **Export and interchange** | done | FITS read/write (8/16/32-bit, BZERO, WCS keywords preserved), 32-bit float FITS output, linear 16-bit TIFF with a linear transfer tag, and a linear JPG/PNG refusal so a tone curve cannot be faked by the format. |
+
+The gating question for the remaining items is data, not code: validating
+calibration and integration needs 20–40 real lights with matched darks and
+flats. The current calibration tests use synthetic ground truth (known bias,
+dark current, defect positions, a known star PSF), which proves the math but
+not a real sensor. WCS registration and drizzle should be built against a real
+plate-solved set before they are trusted.
 
 ## Scope
 

@@ -82,6 +82,15 @@ def test_formats_write_what_they_say():
             if fmt == "png":
                 with open(path, "rb") as fh:
                     assert fh.read(4) == b"\x89PNG", "PNG signature missing"
+
+        settings = StackSettings(output_format="fits", color_space="linear")
+        fits_path = save_result(img, os.path.join(tmp, "out.fits"), settings)
+        assert fits_path.endswith(".fits"), fits_path
+        from milkyway_stacker.fitsio import read_fits
+        back, header = read_fits(fits_path)
+        assert back.shape == img.shape, (back.shape, img.shape)
+        assert abs(float(back[:, :, 0].mean()) - float(img[:, :, 0].mean())) < 1e-4
+        assert header.get("NAXIS1") == img.shape[1]
         print("formats: ok")
 
 
@@ -110,16 +119,39 @@ def test_quality_dither_and_icc():
 
 
 def test_non_srgb_is_untagged():
-    """A linear or Adobe-encoded file must not carry an sRGB profile."""
+    """A linear file must not carry an sRGB profile, and 8-bit linear is refused."""
     img = _gradient()
     with tempfile.TemporaryDirectory() as tmp:
-        for space in ("linear", "adobe"):
-            settings = StackSettings(output_format="jpeg", color_space=space)
-            path = save_result(img, os.path.join(tmp, f"{space}.jpg"), settings)
-            with Image.open(path) as im:
-                assert not im.info.get("icc_profile"), (
-                    space, "sRGB profile on a non-sRGB file")
+        settings = StackSettings(output_format="tiff", color_space="linear")
+        path = save_result(img, os.path.join(tmp, "linear.tif"), settings)
+        with Image.open(path) as im:
+            assert not im.info.get("icc_profile"), (
+                "sRGB profile on a linear TIFF")
+        settings = StackSettings(output_format="jpeg", color_space="linear")
+        try:
+            save_result(img, os.path.join(tmp, "linear.jpg"), settings)
+        except Exception as exc:
+            assert "TIFF" in str(exc) or "FITS" in str(exc), exc
+        else:  # pragma: no cover
+            raise AssertionError("linear JPEG was accepted")
     print("non-sRGB untagged: ok")
+
+
+def test_save_image_fits_is_linear():
+    """``save_image`` receives display sRGB and must decode it for FITS."""
+    from milkyway_stacker.export import save_image
+    from milkyway_stacker.fitsio import read_fits
+    from milkyway_stacker.imageops import srgb_decode
+    display = np.full((12, 16, 3), 0.5, np.float32)
+    want = float(srgb_decode(display)[0, 0, 0])
+    with tempfile.TemporaryDirectory() as tmp:
+        for space in ("srgb", "linear"):
+            path = save_image(display, os.path.join(tmp, f"x_{space}.fits"),
+                              fmt="fits", color_space=space)
+            back, _header = read_fits(path)
+            got = float(back[0, 0, 0])
+            assert abs(got - want) < 1e-5, (space, got, want)
+    print("save_image FITS is scene-linear: ok")
 
 
 def main() -> None:
@@ -128,6 +160,7 @@ def main() -> None:
     test_formats_write_what_they_say()
     test_quality_dither_and_icc()
     test_non_srgb_is_untagged()
+    test_save_image_fits_is_linear()
     print("ALL OUTPUT TESTS PASSED")
 
 

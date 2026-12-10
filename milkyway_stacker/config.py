@@ -17,16 +17,21 @@ RAW_EXTENSIONS = {
     ".srw", ".rwz",
 }
 TIFF_EXTENSIONS = {".tif", ".tiff"}
+FITS_EXTENSIONS = {".fit", ".fits", ".fts"}
 STILL_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp"}
-IMAGE_EXTENSIONS = RAW_EXTENSIONS | TIFF_EXTENSIONS | STILL_EXTENSIONS
+IMAGE_EXTENSIONS = (
+    RAW_EXTENSIONS | TIFF_EXTENSIONS | FITS_EXTENSIONS | STILL_EXTENSIONS
+)
 
 FILTER_IMAGES = (
     "All supported images (*.nef *.nrw *.cr2 *.cr3 *.crw *.arw *.srf *.sr2 "
     "*.raf *.orf *.rw2 *.pef *.dng *.raw *.rwl *.3fr *.fff *.iiq *.mos *.mrw "
-    "*.x3f *.erf *.kdc *.dcr *.srw *.tif *.tiff *.jpg *.jpeg *.png *.bmp);;"
+    "*.x3f *.erf *.kdc *.dcr *.srw *.tif *.tiff *.fit *.fits *.fts "
+    "*.jpg *.jpeg *.png *.bmp);;"
     "RAW images (*.nef *.nrw *.cr2 *.cr3 *.crw *.arw *.srf *.sr2 *.raf *.orf "
     "*.rw2 *.pef *.dng *.raw *.rwl *.3fr *.fff *.iiq *.mos *.mrw *.x3f *.erf "
     "*.kdc *.dcr *.srw);;"
+    "FITS (*.fit *.fits *.fts);;"
     "16-bit TIFF (*.tif *.tiff);;JPEG/PNG (*.jpg *.jpeg *.png *.bmp);;All files (*)"
 )
 
@@ -134,8 +139,15 @@ ALIGN_MODEL_TIPS = {
 
 COLOR_SPACES = {
     "srgb": "sRGB",
-    "adobe": "Adobe RGB",
-    "linear": "Linear (no tone curve)",
+    "linear": "Linear 16-bit (no tone curve)",
+}
+
+COLOR_SPACE_TIPS = {
+    "srgb": "Standard sRGB with an embedded profile. Right for sharing and "
+            "printing: every viewer shows the same picture.",
+    "linear": "Scene-linear 16-bit TIFF or 32-bit float FITS with no tone "
+              "curve, for taking the stack into another editor. Only 16-bit "
+              "TIFF or FITS can hold it.",
 }
 
 OUTPUT_FORMATS = {
@@ -143,6 +155,7 @@ OUTPUT_FORMATS = {
     "tiff8": "8-bit TIFF",
     "jpeg": "JPEG",
     "png": "PNG",
+    "fits": "FITS (32-bit float)",
 }
 
 OUTPUT_FORMAT_TIPS = {
@@ -153,6 +166,9 @@ OUTPUT_FORMAT_TIPS = {
     "jpeg": "JPEG is small and universal. Quality 95 with no chroma "
             "subsampling keeps stars clean.",
     "png": "PNG is lossless 8-bit and smaller than TIFF. Good for sharing.",
+    "fits": "Scene-linear 32-bit float FITS for deep-sky tools (PixInsight, "
+            "Siril). The developed image is decoded back to linear before it "
+            "is written, so it can be stretched again downstream.",
 }
 
 PART_NAMES = {
@@ -202,13 +218,10 @@ class StackSettings:
     align_model: str = "rotation"       # rotation | similarity | lens | complex
     max_detect_dim: int = 2000
     quality_screen: bool = True
-    hot_pixels: bool = True
     # ---- rejection / integration
     reject_low: float = 4.0
     reject_high: float = 3.0
     reject_dilate: int = 2
-    normalize: str = "additive"         # off | additive | affine
-    stream_groups: int = 7
     light_pollution: str = "off"        # off | deep | uneven
     light_pollution_strength: float = 0.5
     iaa: bool = False
@@ -219,15 +232,13 @@ class StackSettings:
     merge_pixels: bool = False
 
     # ---- output
-    color_space: str = "srgb"           # srgb | adobe | linear
+    color_space: str = "srgb"           # srgb | linear
     output_format: str = "tiff"         # tiff | tiff8 | jpeg | png
     jpeg_quality: int = 95
 
-    # ---- performance
-    low_memory: bool = False
+    # ---- performance / workflow
     timelapse: bool = False
     timelapse_frames: int = 10
-    sigma: float = 2.5
     preview_max_images: int = 8
 
     def validate(self) -> list[str]:
@@ -246,10 +257,26 @@ class StackSettings:
             problems.append("Time-lapse is only available for deep-sky stacking.")
         if self.timelapse and self.method == "align_only":
             problems.append("Time-lapse is not available in Align only mode.")
+        if self.mode == "stars" and self.method == "align_only" and self.timelapse:
+            problems.append("Align only cannot also render a time-lapse.")
         if self.output_format not in OUTPUT_FORMATS:
             problems.append("Unknown output format.")
+        if self.color_space not in COLOR_SPACES:
+            problems.append("Unknown colour space.")
         if getattr(self, "align_model", "") not in ALIGN_MODELS:
             problems.append("Unknown alignment model.")
+        if not (3 <= int(self.gap_length) <= 201):
+            problems.append("Gap length must be between 3 and 201 pixels.")
+        if not (2 <= int(self.timelapse_frames) <= 500):
+            problems.append("Time-lapse frames must be between 2 and 500.")
+        if not (1.0 <= float(self.reject_low) <= 8.0):
+            problems.append("Low rejection must be between 1 and 8 sigma.")
+        if not (1.0 <= float(self.reject_high) <= 8.0):
+            problems.append("High rejection must be between 1 and 8 sigma.")
+        if not (0 <= int(self.reject_dilate) <= 6):
+            problems.append("Rejection dilation must be between 0 and 6 pixels.")
+        if not (1 <= int(self.jpeg_quality) <= 100):
+            problems.append("JPEG quality must be between 1 and 100.")
         return problems
 
     def to_dict(self) -> dict[str, Any]:
@@ -257,8 +284,30 @@ class StackSettings:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "StackSettings":
+        data = data or {}
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
-        return cls(**{k: v for k, v in data.items() if k in known})
+        values = {k: v for k, v in data.items() if k in known}
+        # Recipes saved before ``align_model`` existed carry ``distortion``.
+        if not values.get("align_model"):
+            legacy = str(data.get("distortion") or "off")
+            values["align_model"] = {
+                "lens": "lens", "complex": "complex",
+            }.get(legacy, "rotation")
+        if values.get("color_space") == "adobe":
+            values["color_space"] = "srgb"
+        if values.get("color_space") not in COLOR_SPACES:
+            values["color_space"] = "srgb"
+        if values.get("output_format") not in OUTPUT_FORMATS:
+            values["output_format"] = "tiff"
+        if values.get("trail_blend") not in TRAIL_BLENDS:
+            values["trail_blend"] = "lighten"
+        if values.get("trail_fade") not in TRAIL_FADES:
+            values["trail_fade"] = "end"
+        if values.get("method") not in METHODS:
+            values["method"] = "freeze"
+        if values.get("mode") not in MODES:
+            values["mode"] = "stars"
+        return cls(**values)
 
     def describe(self) -> str:
         if self.mode == "trails":
@@ -347,13 +396,16 @@ class DevelopSettings:
     edge: float = 25.0                  # 0..100 feather
     segmentation: bool = True
     auto_stretch: bool = False
+    stretch: float = 0.0                # 0..100 asinh stretch (linear light)
     background: bool = True             # subtract the sky gradient
     neutralize: bool = True             # sky-only white balance
     scnr: bool = True                   # remove green cast
     repair_cores: bool = True           # fix clipped star cores
+    star_balance: bool = False          # white-balance from the stars
+    deconvolve: int = 0                 # Richardson-Lucy iterations (linear)
+    deconvolve_sigma: float = 1.2       # PSF radius in pixels
     rotation: float = 0.0               # degrees, -45..45
     crop: list[float] | None = None     # normalized [x0, y0, x1, y1]
-    horizon: list[float] | None = None  # optional manual boundary [line, gradient]
     preset: str = "Neutral"
 
     def adjustments(self, part: str | None = None) -> Adjustments:
@@ -378,10 +430,13 @@ class DevelopSettings:
             and self.sky.is_neutral()
             and self.foreground.is_neutral()
             and not self.auto_stretch
+            and float(self.stretch) <= 0.0
             and not self.background
             and not self.neutralize
             and not self.scnr
             and not self.repair_cores
+            and not self.star_balance
+            and int(self.deconvolve) <= 0
             and self.rotation == 0.0
             and self.crop is None
         )
@@ -395,13 +450,16 @@ class DevelopSettings:
             "edge": self.edge,
             "segmentation": self.segmentation,
             "auto_stretch": self.auto_stretch,
+            "stretch": self.stretch,
             "background": self.background,
             "neutralize": self.neutralize,
             "scnr": self.scnr,
             "repair_cores": self.repair_cores,
+            "star_balance": self.star_balance,
+            "deconvolve": self.deconvolve,
+            "deconvolve_sigma": self.deconvolve_sigma,
             "rotation": self.rotation,
             "crop": self.crop,
-            "horizon": self.horizon,
             "preset": self.preset,
         }
 
@@ -409,7 +467,6 @@ class DevelopSettings:
     def from_dict(cls, data: dict[str, Any] | None) -> "DevelopSettings":
         data = data or {}
         crop = data.get("crop")
-        horizon = data.get("horizon")
         return cls(
             whole=Adjustments.from_dict(data.get("whole")),
             sky=Adjustments.from_dict(data.get("sky")),
@@ -418,13 +475,16 @@ class DevelopSettings:
             edge=float(data.get("edge", 25.0)),
             segmentation=bool(data.get("segmentation", True)),
             auto_stretch=bool(data.get("auto_stretch", False)),
+            stretch=float(data.get("stretch", 0.0)),
             background=bool(data.get("background", True)),
             neutralize=bool(data.get("neutralize", True)),
             scnr=bool(data.get("scnr", True)),
             repair_cores=bool(data.get("repair_cores", True)),
+            star_balance=bool(data.get("star_balance", False)),
+            deconvolve=int(data.get("deconvolve", 0) or 0),
+            deconvolve_sigma=float(data.get("deconvolve_sigma", 1.2)),
             rotation=float(data.get("rotation", 0.0)),
             crop=list(map(float, crop)) if crop else None,
-            horizon=list(map(float, horizon)) if horizon else None,
             preset=data.get("preset", "Neutral"),
         )
 
@@ -448,7 +508,14 @@ class ExportSettings:
     def from_dict(cls, data: dict[str, Any] | None) -> "ExportSettings":
         data = data or {}
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
-        return cls(**{k: v for k, v in data.items() if k in known})
+        values = {k: v for k, v in data.items() if k in known}
+        if values.get("color_space") == "adobe":
+            values["color_space"] = "srgb"
+        if values.get("color_space") not in COLOR_SPACES:
+            values["color_space"] = "srgb"
+        if values.get("format") not in OUTPUT_FORMATS:
+            values["format"] = "tiff"
+        return cls(**values)
 
 
 def dumps_settings(settings: StackSettings) -> str:
