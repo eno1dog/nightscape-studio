@@ -930,6 +930,14 @@ class MainWindow(QMainWindow):
         if self._result is not None and self._result.sky_alpha is not None:
             # Cheap subsample: the hint strip refreshes on every edit.
             sky_fraction = float(np.mean(self._result.sky_alpha[::8, ::8]))
+        total = int(stats.get("frames_total", 0) or 0)
+        used = int(stats.get("frames_used", 0) or 0)
+        # Screening rejects frames before stacking, but alignment can drop one
+        # more (too few matched stars); both leave the stack short, so report
+        # whichever count is larger.
+        skipped = int(stats.get("skipped", 0) or 0)
+        if total > 0 and 0 < used < total:
+            skipped = max(skipped, total - used)
         hints = collect_hints(
             self.stack_settings,
             self.gallery.count(),
@@ -940,8 +948,8 @@ class MainWindow(QMainWindow):
             self._workspace,
             has_result=(
                 self._result is not None and self._result.image is not None),
-            skipped=int(stats.get("skipped", 0) or 0),
-            total=int(stats.get("frames_total", 0) or 0),
+            skipped=skipped,
+            total=total,
             sky_fraction=sky_fraction,
         )
         self.hint_bar.set_hints(hints)
