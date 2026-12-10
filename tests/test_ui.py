@@ -901,13 +901,19 @@ def main():
         original_store = window._settings_store
         window._settings_store = lambda: store
         saved_base = window.gallery.base_index()
+        # The sky mask travels with the session (the mask editor says so).
+        window.mask = SkyMask(kind="gradient", line=0.41, gradient=0.12)
         window._save_session()
         window.gallery.clear()
+        window.mask = SkyMask()
         assert window.gallery.count() == 0
         window._reopen_last_session()
         spin(app, 0.2)
         assert window.gallery.count() == 6
         assert window.gallery.base_index() == saved_base
+        assert window.mask.kind == "gradient"
+        assert abs(window.mask.line - 0.41) < 1e-6
+        assert abs(window.mask.gradient - 0.12) < 1e-6
         assert window.bias_panel.count() == 0
         window._settings_store = original_store
         window._update_buttons()

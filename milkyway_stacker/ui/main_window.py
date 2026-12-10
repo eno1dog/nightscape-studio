@@ -1441,6 +1441,13 @@ class MainWindow(QMainWindow):
         else:
             store.remove("session/lights")
             store.remove("session/base")
+        # The mask editor promises the sky region is saved with the session.
+        if lights and not self.mask.is_all():
+            store.setValue(
+                "session/mask",
+                json.dumps(self.mask.to_dict(), separators=(",", ":")))
+        else:
+            store.remove("session/mask")
         store.setValue("session/darks", self.dark_panel.paths())
         store.setValue("session/flats", self.flat_panel.paths())
         store.setValue("session/bias", self.bias_panel.paths())
@@ -1463,6 +1470,12 @@ class MainWindow(QMainWindow):
             base = -1
         if 0 <= base < self.gallery.count():
             self.gallery.set_base_index(base)
+        raw_mask = self._settings_store().value("session/mask", "")
+        if raw_mask:
+            try:
+                self.mask = SkyMask.from_dict(json.loads(str(raw_mask)))
+            except (ValueError, TypeError):
+                self.mask = SkyMask()
         self._on_gallery_changed()
         self._status(f"Reopened {self.gallery.count()} frames")
         self.log(f"Reopened last session: {self.gallery.count()} frames.")
