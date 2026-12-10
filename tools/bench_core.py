@@ -113,6 +113,8 @@ def main() -> int:
     ap.add_argument("--trail-blend", default="lighten")
     ap.add_argument("--comet", action="store_true")
     ap.add_argument("--gap-fill", action="store_true")
+    ap.add_argument("--detect-dim", type=int, default=0,
+                    help="override settings.max_detect_dim (0 = default)")
     ap.add_argument("--no-develop", action="store_true")
     ap.add_argument("--develop-max-dim", type=int, default=1800,
                     help="downscale the developed proof (0 = full resolution)")
@@ -135,6 +137,8 @@ def main() -> int:
         settings.trail_blend = args.trail_blend
         settings.trail_comet = args.comet
         settings.gap_fill = args.gap_fill
+    if args.detect_dim:
+        settings.max_detect_dim = args.detect_dim
     if args.align_model:
         if hasattr(settings, "align_model"):
             settings.align_model = args.align_model

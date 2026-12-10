@@ -169,7 +169,12 @@ def stack_trails(
             else:
                 tile = to_float(arr[y0:y0 + hh, :, :])
                 ok = np.ones((hh, w), bool)
-            tile = np.clip(tile, 0.0, 1.0).astype(np.float32, copy=False)
+            if tile.dtype == np.float32 and tile.base is None:
+                # Freshly owned float32 (the usual uint16 -> float path):
+                # clamp in place instead of allocating a second 60 MP tile.
+                np.clip(tile, 0.0, 1.0, out=tile)
+            else:
+                tile = np.clip(tile, 0.0, 1.0).astype(np.float32, copy=False)
             ok = np.asarray(ok, bool)
 
             if blend == "subtract":
@@ -178,20 +183,23 @@ def stack_trails(
                 else:
                     first[ok] -= tile[ok]
             else:
+                # ``np.maximum(..., out=..., where=ok)`` leaves invalid pixels
+                # untouched, which is what the old ``np.where(ok, tile, 0/1/inf)``
+                # round trip achieved -- without materialising a second tile.
                 if blend == "average" or blend == "add":
-                    tile_sum += np.where(ok[..., None], tile, 0.0)
+                    np.add(tile_sum, tile, out=tile_sum, where=ok[..., None])
                 if blend == "multiply":
-                    tile_prod *= np.where(ok[..., None], tile, 1.0)
+                    np.multiply(tile_prod, tile, out=tile_prod, where=ok[..., None])
                 if blend == "darken":
-                    tile_min = np.minimum(tile_min, np.where(ok[..., None], tile, np.inf))
+                    np.minimum(tile_min, tile, out=tile_min, where=ok[..., None])
                 if blend == "lighten":
                     if comet:
                         weighted = tile * weights[i]
                     else:
                         weighted = tile
-                    tile_max = np.maximum(tile_max, np.where(ok[..., None], weighted, 0.0))
+                    np.maximum(tile_max, weighted, out=tile_max, where=ok[..., None])
                     if plain is not None:
-                        plain = np.maximum(plain, np.where(ok[..., None], tile, 0.0))
+                        np.maximum(plain, tile, out=plain, where=ok[..., None])
             tile_cnt += ok
             done += 1
             _report(progress, 0.05 + 0.80 * done / total,

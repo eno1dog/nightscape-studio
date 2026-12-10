@@ -5,6 +5,7 @@ Run with:  .venv/bin/python tests/test_stack_stream.py
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import sys
@@ -116,6 +117,60 @@ def test_select():
     assert float(out[ty, tx].max()) < 0.15, "trail is still visible"
 
 
+def test_median_network():
+    """The sorting network must be a true median for every group count."""
+    from milkyway_stacker.stack import _median_network, _median_planes
+
+    for m in range(1, 13):
+        net = _median_network(m)
+        for bits in itertools.product((0, 1), repeat=m):
+            a = list(bits)
+            for i, j in net:
+                if a[i] > a[j]:
+                    a[i], a[j] = a[j], a[i]
+            assert a == sorted(bits), (m, bits, a)
+
+    rng = np.random.default_rng(5)
+    for m in (1, 2, 3, 4, 5, 6, 7, 9, 11, 12):
+        planes = [rng.random((7, 9), dtype=np.float32) for _ in range(m)]
+        got = _median_planes([p.copy() for p in planes])
+        want = np.median(np.stack(planes), axis=0).astype(np.float32)
+        assert np.allclose(got, want, atol=1e-6), (m, float(np.abs(got - want).max()))
+
+
+def test_sigma_missing_groups():
+    """Empty groups must contribute a zero deviation.
+
+    A group that never covered a pixel has no deviation to report, so sigma
+    there falls to the global sky floor instead of blowing up.  When the
+    deviation array was median-partitioned in place, the empty mask no longer
+    matched the reordered group axis and sigma at the frame border came out
+    inflated, which let those pixels keep frames the estimate did not support.
+    """
+    from milkyway_stacker.stack import _group_median
+
+    n = 7
+    rng = np.random.default_rng(9)
+    base = rng.random((40, 60, 3), dtype=np.float32) * 0.05
+    frames, transforms = [], []
+    for i in range(n):
+        scene = base + rng.normal(0, 0.004, base.shape).astype(np.float32)
+        t = -2.0 * i          # every frame but the first misses the origin
+        Hm = np.array([[1.0, 0.0, t], [0.0, 1.0, t], [0.0, 0.0, 1.0]])
+        frames.append(to_u16(np.clip(scene, 0.0, 1.0)))
+        transforms.append(Alignment(H=Hm, kind="similarity"))
+
+    alpha = np.ones((40, 60), np.float32)
+    centre, sigma = _group_median(
+        frames, transforms, n, compute_sigma=True, sky_alpha=alpha,
+        progress=None, cancel=None, p0=0, p1=1, label="x")
+    assert sigma is not None
+    glob = float(np.median(sigma[::4, ::4]))
+    corner = sigma[0, 0]
+    print("single-group corner sigma", np.round(corner, 6), "global", round(glob, 6))
+    assert float(corner.max()) <= glob * 1.001 + 1e-6, (corner, glob)
+
+
 def test_freeze_smoke():
     frames, transforms = make_frames()
     yy = np.arange(H, dtype=np.float32)[:, None]
@@ -130,6 +185,8 @@ def test_freeze_smoke():
 
 def main():
     test_select()
+    test_median_network()
+    test_sigma_missing_groups()
     test_freeze_smoke()
     print("\nALL STREAMING STACK TESTS PASSED")
 

@@ -95,6 +95,19 @@ class LoadedSet:
             self.tempdir = None
 
 
+def _decode_workers(preview: bool) -> int:
+    """Threads used for decoding.
+
+    Every in-flight full-resolution frame costs roughly 0.9 GB while it is
+    decoded, normalised to RGB and sRGB-decoded, so the full-resolution path
+    stays at four; previews are small enough to use more.
+    """
+    cpus = os.cpu_count() or 4
+    if preview:
+        return max(2, min(6, cpus))
+    return max(2, min(4, cpus))
+
+
 def _check(cancel: CancelFn | None):
     if cancel is not None and cancel():
         raise CancelledError("Cancelled.")
@@ -142,12 +155,46 @@ def _scale_array(arr: np.ndarray, gain: float):
         arr[y0:y0 + step] = np.clip(block + 0.5, 0, 65535).astype(np.uint16)
 
 
+def _decode_frames(paths: list[str], workers: int, cancel: CancelFn, **kwargs):
+    """Yield decoded frames in order, decoding ahead on a thread pool.
+
+    ``cv2.imdecode`` and most numpy array work release the GIL, so a handful
+    of threads overlaps file I/O with the JPEG decode and the sRGB lookup.
+    Only ``workers`` frames are in flight at once, which keeps the peak
+    footprint to a few hundred MB per thread instead of the whole sequence.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = max(1, min(int(workers), len(paths) or 1))
+    if workers == 1:
+        for path in paths:
+            _check(cancel)
+            yield decode_image(path, **kwargs)
+        return
+
+    it = iter(paths)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending: list = []
+        for _ in range(workers):
+            path = next(it, None)
+            if path is None:
+                break
+            pending.append(pool.submit(decode_image, path, **kwargs))
+        while pending:
+            future = pending.pop(0)
+            yield future.result()
+            path = next(it, None)
+            if path is not None:
+                pending.append(pool.submit(decode_image, path, **kwargs))
+
+
 def _load_arrays(
     job: StackJob,
     settings: StackSettings,
     progress: ProgressFn,
     log: LogFn,
     cancel: CancelFn,
+    timings: dict | None = None,
 ):
     preview = job.preview
     max_dim = job.preview_max_dim if preview else None
@@ -177,11 +224,23 @@ def _load_arrays(
 
     total_bytes_est = 0
     still_input = True
+    decode_started = time.perf_counter()
+    frames = _decode_frames(
+        job.star_paths,
+        _decode_workers(preview),
+        cancel,
+        half_size=half,
+        max_dim=max_dim,
+    )
     for i, path in enumerate(job.star_paths):
         _check(cancel)
         try:
-            arr, info = decode_image(path, half_size=half, max_dim=max_dim)
+            arr, info = next(frames)
+        except StopIteration:
+            break
         except ImageLoadError:
+            raise
+        except CancelledError:
             raise
         except Exception as exc:
             raise PipelineError(f"Could not load {os.path.basename(path)}:\n{exc}") from exc
@@ -249,6 +308,9 @@ def _load_arrays(
         if adjusted:
             log(f"Unified exposure on {adjusted} frames (background matched to base).")
 
+    if timings is not None:
+        timings["decode"] = time.perf_counter() - decode_started
+
     return LoadedSet(
         arrays=arrays, tempdir=tempdir, memmap=memmap, still_input=still_input
     ), alpha
@@ -275,6 +337,54 @@ def _align_mode(settings: StackSettings) -> str:
     return model
 
 
+def _detect_all(
+    arrays: list[np.ndarray],
+    alpha: np.ndarray | None,
+    max_stars: int,
+    max_dim: int,
+    progress: ProgressFn,
+    cancel: CancelFn,
+) -> list[np.ndarray]:
+    """Detect stars in every frame, a few frames at a time.
+
+    Detection is mostly array work on small (2 MP) images, so threads overlap
+    the cached-frame reads with the peak search and centroid fit.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    n = len(arrays)
+    detections: list[np.ndarray] = [np.zeros((0, 3), np.float32) for _ in range(n)]
+    workers = max(1, min(6, os.cpu_count() or 4, n))
+    if workers == 1:
+        for i in range(n):
+            _check(cancel)
+            detections[i] = detect_stars(
+                arrays[i], alpha, max_stars=max_stars, max_dim=max_dim
+            )
+            progress(0.36 + 0.10 * (i + 1) / n, f"Finding stars {i + 1}/{n}")
+        return detections
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(
+                detect_stars, arrays[i], alpha,
+                max_stars=max_stars, max_dim=max_dim,
+            ): i
+            for i in range(n)
+        }
+        done = 0
+        for future in as_completed(futures):
+            i = futures[future]
+            detections[i] = future.result()
+            done += 1
+            if cancel is not None and cancel():
+                for f in futures:
+                    f.cancel()
+                raise CancelledError("Cancelled.")
+            progress(0.36 + 0.10 * done / n, f"Finding stars {done}/{n}")
+    return detections
+
+
 def _align_arrays(
     arrays: list[np.ndarray],
     alpha: np.ndarray,
@@ -284,9 +394,10 @@ def _align_arrays(
     progress: ProgressFn,
     log: LogFn,
     cancel: CancelFn,
+    timings: dict | None = None,
 ):
     n = len(arrays)
-    max_dim = 1200 if preview else int(getattr(settings, "max_detect_dim", 3000))
+    max_dim = 1200 if preview else int(getattr(settings, "max_detect_dim", 2000))
     max_stars = 400 if preview else 600
     transforms: list[Alignment | None] = [None] * n
 
@@ -298,13 +409,13 @@ def _align_arrays(
     spots_alpha = _detection_alpha(alpha)
 
     progress(0.36, "Finding stars…")
-    detections: list[np.ndarray] = [np.zeros((0, 3), np.float32) for _ in range(n)]
-    for i in range(n):
-        _check(cancel)
-        detections[i] = detect_stars(
-            arrays[i], spots_alpha, max_stars=max_stars, max_dim=max_dim
-        )
-        progress(0.36 + 0.10 * (i + 1) / n, f"Finding stars {i + 1}/{n}")
+    detect_started = time.perf_counter()
+    detections = _detect_all(
+        arrays, spots_alpha, max_stars, max_dim, progress, cancel
+    )
+    if timings is not None:
+        timings["detect"] = time.perf_counter() - detect_started
+    align_started = time.perf_counter()
 
     quality: list = []
     usable = list(range(n))
@@ -391,6 +502,8 @@ def _align_arrays(
             f"{len(failed)} of {n} frames were skipped (quality or alignment). "
             "A larger sky mask usually helps."
         )
+    if timings is not None:
+        timings["align"] = time.perf_counter() - align_started
     return transforms, ok, failed, base_stars, quality, base
 
 
@@ -447,9 +560,11 @@ def run_job(
     started = time.time()
 
     loaded: LoadedSet | None = None
+    timings: dict[str, float] = {}
     try:
         progress(0.0, "Preparing…")
-        loaded, alpha = _load_arrays(job, settings, progress, log, cancel)
+        loaded, alpha = _load_arrays(job, settings, progress, log, cancel,
+                                     timings=timings)
         arrays = loaded.arrays
         h, w = arrays[0].shape[:2]
 
@@ -463,6 +578,7 @@ def run_job(
             log("Tone mapping skipped for already-developed still frames.")
 
         # -------------------------------------------------------- segmentation
+        segment_started = time.perf_counter()
         need_ground = settings.method == "freeze" and settings.mode == "stars"
         if settings.auto_segment and job.mask.is_all() and (
             settings.mode == "trails" or need_ground
@@ -477,6 +593,8 @@ def run_job(
                 log("Sky and foreground could not be separated automatically.")
             else:
                 log("Sky and foreground separated automatically.")
+
+        timings["segment"] = time.perf_counter() - segment_started
 
         # -------------------------------------------------- painted streak mask
         if job.streak_mask is not None:
@@ -493,7 +611,8 @@ def run_job(
 
         progress(0.36, "Preparing alignment…")
         transforms, ok_idx, failed_idx, _base_stars, quality, base = _align_arrays(
-            arrays, alpha, base, settings, job.preview, progress, log, cancel
+            arrays, alpha, base, settings, job.preview, progress, log, cancel,
+            timings=timings,
         )
 
         names = [os.path.basename(p) for p in job.star_paths]
@@ -541,6 +660,7 @@ def run_job(
             stack_settings = dataclasses.replace(stack_settings, method="accumulate")
 
         progress(0.56, "Stacking…")
+        stack_started = time.perf_counter()
         try:
             if settings.timelapse and not job.preview and settings.mode == "stars" \
                     and settings.method != "align_only":
@@ -615,8 +735,11 @@ def run_job(
                     stack_stats["gap_length"] = int(stats_gap)
                     stack_stats["gap_pixels"] = int(np.count_nonzero(trail_mask))
                     log(f"Filled trail gaps {gap_length}px wide.")
+                timings["stack"] = time.perf_counter() - stack_started
                 progress(0.84, "Enhancing…")
+                enhance_started = time.perf_counter()
                 out = apply_enhancements(out, valid, alpha, tone_settings, log=log)
+                timings["enhance"] = time.perf_counter() - enhance_started
                 image = out
                 out_paths = []
                 if not job.preview:
@@ -648,6 +771,19 @@ def run_job(
             "align_model": getattr(settings, "align_model", ""),
             "quality": summarize_quality(quality) if quality else {},
         }
+        total = time.time() - started
+        stats["timings"] = dict(timings, total=total)
+        if log is not None:
+            parts = [
+                f"{name} {timings[key]:.0f} s"
+                for name, key in (
+                    ("load", "decode"), ("segment", "segment"),
+                    ("detect", "detect"), ("align", "align"),
+                    ("stack", "stack"), ("develop", "enhance"),
+                )
+                if key in timings
+            ]
+            log(f"Timing: {' · '.join(parts)} · total {total:.0f} s")
         progress(1.0, "Done.")
         return StackResult(
             preview=preview,

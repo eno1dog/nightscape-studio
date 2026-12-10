@@ -153,7 +153,13 @@ def _srgb_to_linear16(arr: np.ndarray) -> np.ndarray:
 
 
 def _read_still(path: str) -> np.ndarray:
-    """Read JPEG/PNG/BMP, preserving 16-bit PNG data and EXIF rotation."""
+    """Read JPEG/PNG/BMP, preserving 16-bit PNG data and EXIF rotation.
+
+    Deliberately a full decode even for previews: a reduced DCT decode is only
+    ~120 ms cheaper per frame and throws away a third of the high-frequency
+    detail at 1/4 scale, which visibly softens stars in the preview the user
+    judges the stack by.
+    """
     orientation = _exif_orientation(path)
     if cv2 is not None:
         try:

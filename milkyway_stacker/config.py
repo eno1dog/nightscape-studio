@@ -200,7 +200,7 @@ class StackSettings:
     homogenize_flats: bool = True
     distortion: str = "off"             # off | lens | complex
     align_model: str = "rotation"       # rotation | similarity | lens | complex
-    max_detect_dim: int = 3000
+    max_detect_dim: int = 2000
     quality_screen: bool = True
     hot_pixels: bool = True
     # ---- rejection / integration

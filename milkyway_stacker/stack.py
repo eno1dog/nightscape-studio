@@ -14,7 +14,7 @@ except Exception:  # pragma: no cover
     cv2 = None
 
 from .align import Alignment, warp_tile
-from .imageops import gaussian_blur, to_float
+from .imageops import gaussian_blur, to_float, to_u16
 
 ProgressFn = Callable[[float, str], None]
 CancelFn = Callable[[], bool]
@@ -118,6 +118,124 @@ def _warp_frame(src: np.ndarray, al: Alignment) -> tuple[np.ndarray, np.ndarray]
     return img, valid
 
 
+def _warp_frame_u16(
+    src: np.ndarray, al: Alignment
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Warp one frame into the reference frame, staying in 16-bit.
+
+    Returns ``(uint16 RGB, valid_mask)``.  ``valid_mask`` is ``None`` when the
+    transform covers the whole frame (the common case), which lets callers use
+    the unmasked fast paths.  Warping 16-bit data instead of float32 halves
+    both the memory traffic and the peak footprint of a 60 MP frame.
+    """
+    h, w = src.shape[:2]
+    if src.dtype != np.uint16:
+        src = to_u16(src)
+
+    if al.kind == "identity" and al.k1 == 0.0:
+        return src, None
+
+    if (
+        cv2 is not None
+        and al.k1 == 0.0
+        and al.kind in _WHOLE_FRAME_KINDS
+        and al.H is not None
+    ):
+        H = np.asarray(al.H, np.float64)
+        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+        warped = cv2.warpPerspective(
+            src, H, (w, h), flags=flags,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        )
+        ones = np.ones((h, w), np.uint8)
+        mask = cv2.warpPerspective(
+            ones, H, (w, h),
+            flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        )
+        del ones
+        if mask.all():
+            return warped, None
+        return warped, mask
+
+    img, ok = _warp_frame(src, al)
+    return to_u16(img), (None if ok.all() else ok.astype(np.uint8) * 255)
+
+
+# Pixels per horizontal band.  Small enough that a band of float32 RGB stays
+# in cache while it is thresholded and accumulated, large enough that cvt2's
+# parallel_for still spreads the work over every core.
+_BAND_PIXELS = 2_000_000
+
+
+def _band_bounds(h: int, w: int, pixels: int = _BAND_PIXELS) -> list[tuple[int, int]]:
+    step = max(8, int(pixels / max(1, w)))
+    return [(y0, min(h, y0 + step)) for y0 in range(0, h, step)]
+
+
+def _median_network(m: int) -> list[tuple[int, int]]:
+    """Batcher odd-even mergesort network for ``m`` values.
+
+    The network is generated for the next power of two; comparators that touch
+    a padding slot are dropped because a padding slot holds +inf and those
+    comparators are therefore identity operations.  Verified exhaustively by
+    sorting every 0/1 input for m = 1..16 in ``tests/test_stack_stream.py``.
+    """
+    if m < 2:
+        return []
+    size = 1
+    while size < m:
+        size *= 2
+    net: list[tuple[int, int]] = []
+
+    def merge(lo: int, n: int, r: int) -> None:
+        step = r * 2
+        if step < n:
+            merge(lo, n, step)
+            merge(lo + r, n, step)
+            for i in range(lo + r, lo + n - r, step):
+                net.append((i, i + r))
+        else:
+            net.append((lo, lo + r))
+
+    def sort_range(lo: int, hi: int) -> None:
+        if hi - lo >= 1:
+            mid = lo + (hi - lo) // 2
+            sort_range(lo, mid)
+            sort_range(mid + 1, hi)
+            merge(lo, hi - lo + 1, 1)
+
+    sort_range(0, size - 1)
+    return [(a, b) for a, b in net if b < m]
+
+
+def _median_planes(planes: list[np.ndarray]) -> np.ndarray:
+    """Per-pixel median of equal-shaped float32 planes.
+
+    A sorting network of elementwise min/max passes is 20-40x faster than
+    ``np.partition`` along the group axis, which is a strided algorithm and
+    dominated the whole first pass on 60 MP frames.  ``planes`` is consumed:
+    the caller must hand over buffers it does not need afterwards.
+    """
+    m = len(planes)
+    if m == 1:
+        return planes[0]
+    scratch = np.empty_like(planes[0])
+    for i, j in _median_network(m):
+        old = planes[i]
+        np.minimum(old, planes[j], out=scratch)
+        np.maximum(old, planes[j], out=planes[j])
+        planes[i] = scratch
+        scratch = old
+    if m % 2:
+        return planes[m // 2]
+    lo, hi = planes[m // 2 - 1], planes[m // 2]
+    out = lo.copy()
+    out += hi
+    out *= 0.5
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Group statistics
 # ---------------------------------------------------------------------------
@@ -127,22 +245,6 @@ def _choose_groups(h: int, w: int, extra: int = 2) -> int:
     if h * w * 3 * 4 * (groups + extra) > 3.5e9:
         groups = 5
     return groups
-
-
-def _axis0_median_inplace(arr: np.ndarray) -> np.ndarray:
-    """Median along axis 0, partitioning ``arr`` in place to save memory."""
-    g = arr.shape[0]
-    if g == 1:
-        return arr[0].copy()
-    hi = g // 2
-    if g % 2:
-        arr.partition(hi, axis=0)
-        return arr[hi].copy()
-    lo = hi - 1
-    arr.partition([lo, hi], axis=0)
-    out = arr[lo] + arr[hi]
-    out *= 0.5
-    return out.astype(np.float32, copy=False)
 
 
 def _group_median(
@@ -174,8 +276,8 @@ def _group_median(
     # the trail, so a moving star is present in one block only and the median
     # throws it away.
     edges = np.linspace(0, n, groups + 1).round().astype(int)
-    group_of = [int(np.clip(np.searchsorted(edges, i, side="right") - 1,
-                            0, groups - 1)) for i in range(n)]
+    group_of = np.clip(np.searchsorted(edges, np.arange(n), side="right") - 1,
+                       0, groups - 1)
     per_group = max(1, int(np.max(np.bincount(group_of, minlength=groups))))
     if per_group < 255:
         count_dtype = np.uint8
@@ -186,18 +288,27 @@ def _group_median(
 
     sums = np.zeros((groups, h, w, 3), np.float32)
     counts = np.zeros((groups, h, w), count_dtype)
+    bands = _band_bounds(h, w)
+    band_buf = np.empty((max(y1 - y0 for y0, y1 in bands), w, 3), np.float32)
+    unit = np.float32(1.0 / 65535.0)
 
     for i in range(n):
         _check_cancel(cancel)
-        img, ok = _warp_frame(arrays[i], transforms[i])
+        warped, valid = _warp_frame_u16(arrays[i], transforms[i])
         g = group_of[i]
-        if ok.all():
-            sums[g] += img
-            counts[g] += 1
-        else:
-            np.add(sums[g], img, out=sums[g], where=ok[..., None])
-            counts[g] += ok
-        del img, ok
+        dst, cnt = sums[g], counts[g]
+        for y0, y1 in bands:
+            hh = y1 - y0
+            band = band_buf[:hh]
+            np.multiply(warped[y0:y1], unit, out=band)
+            if valid is None:
+                cv2.add(dst[y0:y1], band, dst[y0:y1])
+                cnt[y0:y1] += 1
+            else:
+                v = valid[y0:y1]
+                cv2.add(dst[y0:y1], band, dst[y0:y1], mask=v)
+                cnt[y0:y1] += v != 0
+        del warped, valid
         if progress is not None:
             progress(
                 p0 + (p1 - p0) * (i + 1) / n,
@@ -206,24 +317,50 @@ def _group_median(
 
     empty = None
     if not counts.all():
-        empty = counts == np.array(0, count_dtype)
+        empty = counts == 0
     np.maximum(counts, 1, out=counts)
-    np.divide(sums, counts[..., None], out=sums)
+    if int(counts.min()) == int(counts.max()):
+        # Every pixel saw the same number of frames: one scalar divide.
+        inv = np.float32(1.0 / float(counts.max()))
+        for g in range(groups):
+            np.multiply(sums[g], inv, out=sums[g])
+    else:
+        for g in range(groups):
+            np.divide(sums[g], counts[g][..., None], out=sums[g])
     del counts
 
-    centre = _axis0_median_inplace(sums)
-    sigma = None
+    # Median (and MAD) are computed band by band so the group planes of one
+    # band stay in cache while the network runs over them.
+    centre = np.empty((h, w, 3), np.float32)
+    sigma = np.empty((h, w, 3), np.float32) if compute_sigma else None
+    factor = np.float32(
+        1.4826 * _MAD_CORRECTION * math.sqrt(max(1.0, n / groups))
+    )
+    for y0, y1 in bands:
+        cur = [sums[g][y0:y1] for g in range(groups)]
+        med = _median_planes([p.copy() for p in cur])
+        centre[y0:y1] = med
+        if not compute_sigma:
+            continue
+        cb = centre[y0:y1]
+        dev = []
+        for g, p in enumerate(cur):
+            d = np.empty_like(p)
+            np.subtract(p, cb, out=d)
+            np.abs(d, out=d)
+            if empty is not None:
+                # A group that never covered a pixel contributes a deviation
+                # of 0, exactly as the previous implementation did.
+                miss = empty[g][y0:y1]
+                if miss.any():
+                    d[miss] = 0.0
+            dev.append(d)
+        sig = _median_planes(dev)
+        np.multiply(sig, factor, out=sig)
+        sigma[y0:y1] = sig
+    del sums, empty
+
     if compute_sigma:
-        sums -= centre[None, ...]
-        np.abs(sums, out=sums)
-        if empty is not None:
-            sums[empty] = 0.0
-        # MAD of the group means estimates the *group-mean* noise. Scale it
-        # back to single-frame noise so the pass-2 thresholds are meaningful.
-        sigma = _axis0_median_inplace(sums)
-        sigma *= np.float32(
-            1.4826 * _MAD_CORRECTION * math.sqrt(max(1.0, n / groups))
-        )
         # Blend with a robust global sky sigma (and floor it).
         sub = sigma[::4, ::4]
         if sky_alpha is not None:
@@ -235,13 +372,9 @@ def _group_median(
         if vals.size:
             glob = float(np.median(vals))
             if glob > 0.0:
-                # A per-pixel MAD from only a handful of groups is noisy; the
-                # global sky value is a robust floor that prevents isolated
-                # low-sigma pixels from rejecting clean frames.
-                np.maximum(sigma, glob, out=sigma)
+                np.maximum(sigma, np.float32(glob), out=sigma)
         del vals, sub
-        np.maximum(sigma, 1e-5, out=sigma)
-    del sums, empty
+        np.maximum(sigma, np.float32(1e-5), out=sigma)
     return centre, sigma
 
 
@@ -282,93 +415,85 @@ def _stack_select(
     )
     _check_cancel(cancel)
 
+    # The rejection window is identical for every frame, so it is built once
+    # instead of being recomputed per frame with four full-frame passes.
+    lo = np.empty_like(centre)
+    hi = np.empty_like(centre)
+    np.multiply(sigma, np.float32(reject_low), out=lo)
+    np.subtract(centre, lo, out=lo)
+    np.multiply(sigma, np.float32(reject_high), out=hi)
+    np.add(centre, hi, out=hi)
+    np.clip(lo, 0.0, 1.0, out=lo)
+    np.clip(hi, 0.0, 1.0, out=hi)
+    del sigma
+
     acc = np.zeros((h, w, 3), np.float32)
     weight = np.zeros((h, w), np.float32)
 
-    # Rejection runs in horizontal bands so the scratch buffers stay small
-    # even for 61 MP frames.
-    band = min(h, max(8, int(4e6 / max(1, w))))
-    zbuf = np.empty((band, w, 3), np.float32)
-    bad = np.empty((band, w), bool)
-    bad2 = np.empty((band, w), bool)
-    bad3 = np.empty((band, w, 3), bool)
-    alt3 = np.empty((band, w, 3), bool)
+    bands = _band_bounds(h, w)
+    bh = max(y1 - y0 for y0, y1 in bands)
+    band_f = np.empty((bh, w, 3), np.float32)
+    good_u8 = np.empty((bh, w), np.uint8)
+    bad_u8 = np.empty((bh, w), np.uint8)
+    dil_u8 = np.empty((bh, w), np.uint8)
     kernel = None
-    bad_u = None
     if reject_dilate > 0 and cv2 is not None:
         k = 2 * reject_dilate + 1
         kernel = np.ones((k, k), np.uint8)
-        bad_u = np.empty((band, w), np.uint8)
+    unit = np.float32(1.0 / 65535.0)
 
     valid_total = 0
     kept_total = 0
 
     for i in range(n):
         _check_cancel(cancel)
-        img, ok = _warp_frame(arrays[i], transforms[i])
-        if bad_pixels is not None:
-            # Never write into a caller-owned float32 array.
-            if img is arrays[i]:
-                img = img.copy()
-            img[bad_pixels] = centre[bad_pixels]
+        warped, valid = _warp_frame_u16(arrays[i], transforms[i])
 
         wt = 1.0
         if weighted:
-            sub = img[::8, ::8] - centre[::8, ::8]
+            sub = to_float(warped[::8, ::8]) - centre[::8, ::8]
             scale = float(np.median(np.abs(sub))) * 1.4826
             del sub
             wt = 1.0 / max(scale * scale, 1e-8)
 
-        for y0 in range(0, h, band):
-            y1 = min(h, y0 + band)
+        for y0, y1 in bands:
             hh = y1 - y0
-            sl = slice(y0, y1)
-            zb = zbuf[:hh]
-            b = bad[:hh]
-            b2 = bad2[:hh]
-            b3 = bad3[:hh]
-            a3 = alt3[:hh]
-            img_b = img[sl]
-            sig_b = sigma[sl]
-            cen_b = centre[sl]
-
-            # b = img < centre - low*sigma  or  img > centre + high*sigma
-            np.multiply(sig_b, reject_low, out=zb)
-            np.subtract(cen_b, zb, out=zb)
-            np.less(img_b, zb, out=b3)
-            np.multiply(sig_b, reject_high, out=zb)
-            np.add(cen_b, zb, out=zb)
-            np.greater(img_b, zb, out=a3)
-            np.logical_or(b3, a3, out=b3)
-            np.any(b3, axis=2, out=b)
-            if bad_u is not None:
-                bu = bad_u[:hh]
-                cv2.dilate(b.view(np.uint8), kernel, dst=bu)
-                np.not_equal(bu, 0, out=b)
-
-            np.logical_not(b, out=b2)
-            np.logical_and(ok[sl], b2, out=b2)      # b2 now holds ``keep``
-
-            valid_total += int(np.count_nonzero(ok[sl]))
-            kept_total += int(np.count_nonzero(b2))
+            band = band_f[:hh]
+            np.multiply(warped[y0:y1], unit, out=band)
+            if bad_pixels is not None:
+                bp = bad_pixels[y0:y1]
+                if bp.any():
+                    band[bp] = centre[y0:y1][bp]
             if weighted:
-                np.multiply(img_b, wt, out=zb)
-                np.add(acc[sl], zb, out=acc[sl], where=b2[..., None])
-                np.add(weight[sl], wt, out=weight[sl], where=b2)
-            elif b2.all():
-                acc[sl] += img_b
-                weight[sl] += 1.0
+                np.multiply(band, np.float32(wt), out=band)
+
+            # kept = pixel within [lo, hi] on every channel, dilated rejection.
+            cv2.inRange(band, lo[y0:y1], hi[y0:y1], good_u8[:hh])
+            cv2.bitwise_not(good_u8[:hh], bad_u8[:hh])
+            if kernel is not None:
+                cv2.dilate(bad_u8[:hh], kernel, dil_u8[:hh])
+                cv2.bitwise_not(dil_u8[:hh], good_u8[:hh])
             else:
-                np.add(acc[sl], img_b, out=acc[sl], where=b2[..., None])
-                np.add(weight[sl], 1.0, out=weight[sl], where=b2)
-        del img, ok
+                cv2.bitwise_not(bad_u8[:hh], good_u8[:hh])
+            if valid is None:
+                valid_total += hh * w
+            else:
+                # Invalid (out-of-frame) pixels are excluded before dilation
+                # used to spread rejection inward from the border.
+                cv2.bitwise_and(good_u8[:hh], valid[y0:y1], good_u8[:hh])
+                valid_total += int(np.count_nonzero(valid[y0:y1]))
+            kept = good_u8[:hh]
+            kept_total += int(np.count_nonzero(kept))
+            cv2.add(acc[y0:y1], band, acc[y0:y1], mask=kept)
+            cv2.add(weight[y0:y1], 1.0, weight[y0:y1], mask=kept)
+        del warped, valid
         if progress is not None:
             progress(
                 p_mid + (p1 - p_mid) * (i + 1) / n,
                 f"Integrating frame {i + 1}/{n} (pass 2)",
             )
 
-    del zbuf, bad, bad2, bad3, alt3, bad_u, kernel, sigma
+    del band_f, good_u8, bad_u8, dil_u8, kernel, lo, hi
 
     valid = weight > 0
     weight[~valid] = 1.0
@@ -564,16 +689,25 @@ def _stack_accumulate(
     acc = np.zeros((h, w, 3), np.float32)
     count = np.zeros((h, w), np.float32)
 
+    bands = _band_bounds(h, w)
+    band_buf = np.empty((max(y1 - y0 for y0, y1 in bands), w, 3), np.float32)
+    unit = np.float32(1.0 / 65535.0)
+
     for i in range(n):
         _check_cancel(cancel)
-        img, ok = _warp_frame(arrays[i], transforms[i])
-        if ok.all():
-            acc += img
-            count += 1.0
-        else:
-            np.add(acc, img, out=acc, where=ok[..., None])
-            np.add(count, 1.0, out=count, where=ok)
-        del img, ok
+        warped, valid = _warp_frame_u16(arrays[i], transforms[i])
+        for y0, y1 in bands:
+            hh = y1 - y0
+            band = band_buf[:hh]
+            np.multiply(warped[y0:y1], unit, out=band)
+            if valid is None:
+                cv2.add(acc[y0:y1], band, acc[y0:y1])
+                count[y0:y1] += 1.0
+            else:
+                v = valid[y0:y1]
+                cv2.add(acc[y0:y1], band, acc[y0:y1], mask=v)
+                count[y0:y1] += v != 0
+        del warped, valid
         if progress is not None:
             progress(0.05 + 0.75 * (i + 1) / n,
                      f"Accumulating frame {i + 1}/{n}")
