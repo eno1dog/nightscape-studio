@@ -74,7 +74,7 @@ def collect_hints(
         hints.append(Hint("warn", "Only one star image: there is nothing to stack yet.",
                           "add_stars"))
 
-    if settings.mode == "stars":
+    if settings.mode != "trails":
         if settings.method in ("select", "freeze") and n_stars < 4:
             hints.append(Hint(
                 "warn",
@@ -107,6 +107,12 @@ def collect_hints(
                 "Freeze ground keeps the foreground sharp and stacks only the sky. "
                 "Mark the sky region so the ground is excluded.",
                 "edit_mask",
+            ))
+        if settings.mode == "milky":
+            hints.append(Hint(
+                "tip",
+                "The landscape is taken from your chosen base frame (double-click "
+                "a thumbnail), so pick one where the foreground is sharp.",
             ))
         if settings.timelapse and n_stars < settings.timelapse_frames:
             hints.append(Hint(
@@ -157,7 +163,7 @@ def collect_hints(
             "Time-lapse writes one numbered frame per group of images into the "
             "folder you choose when you press Stack.",
         ))
-    elif settings.mode == "stars":
+    elif settings.mode != "trails":
         hints.append(Hint(
             "tip",
             "Stack once, perfect the look in Develop, then press Export for a "

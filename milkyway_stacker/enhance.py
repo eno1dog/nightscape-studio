@@ -167,7 +167,7 @@ def apply_enhancements(
     log=None,
 ) -> np.ndarray:
     out = img
-    if settings.mode == "stars":
+    if settings.mode in ("stars", "milky"):
         if settings.light_pollution != "off":
             if log is not None:
                 log(f"Reducing light pollution ({settings.light_pollution}).")

@@ -137,6 +137,8 @@ class Recipe:
             bits.append(f"{len(self.bias_paths)} bias")
         if self.stack.mode == "trails":
             bits.append("star trails")
+        elif self.stack.mode == "milky":
+            bits.append("milky way")
         else:
             bits.append("deep sky")
         if not self.develop.is_neutral():

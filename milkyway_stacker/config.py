@@ -36,6 +36,7 @@ FILTER_IMAGES = (
 )
 
 MODES = {
+    "milky": "Milky Way",
     "stars": "Deep sky",
     "trails": "Star trails",
 }
@@ -191,7 +192,7 @@ class StackSettings:
     """All stacking options exposed in the UI."""
 
     # ---- workflow
-    mode: str = "stars"                 # stars | trails
+    mode: str = "milky"                 # milky | stars | trails
     method: str = "freeze"              # accumulate | select | freeze | align_only
 
     # ---- star-trail blending
@@ -255,11 +256,12 @@ class StackSettings:
             problems.append("Unknown comet fade direction.")
         if self.mode == "trails" and self.method == "align_only":
             problems.append("Align only is not available for star trails.")
-        if self.timelapse and self.mode != "stars":
-            problems.append("Time-lapse is only available for deep-sky stacking.")
+        if self.timelapse and self.mode not in ("stars", "milky"):
+            problems.append("Time-lapse is only available for stacked scenes.")
         if self.timelapse and self.method == "align_only":
             problems.append("Time-lapse is not available in Align only mode.")
-        if self.mode == "stars" and self.method == "align_only" and self.timelapse:
+        if self.mode in ("stars", "milky") and self.method == "align_only" \
+                and self.timelapse:
             problems.append("Align only cannot also render a time-lapse.")
         if self.output_format not in OUTPUT_FORMATS:
             problems.append("Unknown output format.")
@@ -321,7 +323,7 @@ class StackSettings:
             ]
         else:
             method = METHODS.get(self.method, self.method).split(" (")[0]
-            bits = ["mode=stars", f"method={method}"]
+            bits = [f"mode={self.mode}", f"method={method}"]
             bits += [
                 f"auto_brightness={self.auto_brightness}",
                 f"hdr={self.hdr}",

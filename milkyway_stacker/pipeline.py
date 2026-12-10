@@ -50,6 +50,7 @@ from .trails import estimate_gap_length, fill_gaps, remove_streaks
 ProgressFn = Callable[[float, str], None]
 LogFn = Callable[[str], None]
 CancelFn = Callable[[], bool]
+PreviewFn = Callable[[np.ndarray], None]
 
 
 class PipelineError(RuntimeError):
@@ -978,11 +979,45 @@ def _align_only_dir(path: str) -> str:
     return root + "_aligned"
 
 
+def estimate_stack(frames: int, width: int, height: int,
+                   settings: StackSettings) -> tuple[float, float]:
+    """Rough peak memory (GB) and wall-clock time (seconds) for a stack.
+
+    These are deliberately approximate: the point is to warn the user before a
+    ten-minute, multi-gigabyte commitment, not to predict the last second.  The
+    peak follows the working sets allocated by :mod:`stack` (a handful of
+    float32 RGB frame-sized arrays) plus the decoded uint16 input frames.
+    """
+    n = max(1, int(frames))
+    pixels = max(1, int(width)) * max(1, int(height))
+    frame_bytes = pixels * 3 * 2 * n
+
+    if settings.mode == "trails":
+        working = pixels * 3 * 4 * 3
+        seconds = 12.0 + n * (0.8 + 0.6 * pixels / 26e6)
+    else:
+        method = settings.method
+        slower = method in ("select", "freeze")
+        if slower:
+            groups = 5 if pixels * 3 * 4 * 9 > 3.5e9 else 7
+            working = pixels * 3 * 4 * (groups + 6)
+        elif method == "align_only":
+            working = pixels * 3 * 4 * 2
+        else:
+            working = pixels * 3 * 4 * 4
+        seconds = 20.0 + n * (1.1 + 2.0 * pixels / 26e6)
+        if slower:
+            seconds *= 1.35
+
+    return (frame_bytes + working) / 1e9, seconds
+
+
 def run_job(
     job: StackJob,
     progress: ProgressFn | None = None,
     log: LogFn | None = None,
     cancel: CancelFn | None = None,
+    on_preview: PreviewFn | None = None,
 ) -> StackResult:
     progress = progress or (lambda f, m: None)
     log = log or (lambda m: None)
@@ -1028,9 +1063,19 @@ def run_job(
                 settings, hdr=False, auto_brightness=False)
             log("Tone mapping skipped for already-developed still frames.")
 
+        def _emit_live(small_linear: np.ndarray):
+            """Turn a small linear running mean into a display preview."""
+            if on_preview is None or job.preview:
+                return
+            try:
+                on_preview(_preview(small_linear, still_input))
+            except Exception as exc:  # a preview must not stop the stack
+                log(f"Live preview skipped: {exc}")
+
         # -------------------------------------------------------- segmentation
         segment_started = time.perf_counter()
-        need_ground = settings.method == "freeze" and settings.mode == "stars"
+        need_ground = (settings.method == "freeze"
+                       and settings.mode in ("stars", "milky"))
         if settings.auto_segment and job.mask.is_all() and (
             settings.mode == "trails" or need_ground
         ):
@@ -1080,7 +1125,7 @@ def run_job(
         # time-lapse path integrates its own short subsets.
         frame_weights = None
         if (getattr(settings, "frame_weight", False)
-                and settings.mode == "stars"
+                and settings.mode in ("stars", "milky")
                 and settings.method in ("select", "freeze", "accumulate")):
             frame_weights = _frame_weights(
                 getattr(loaded, "noise", []), ok_idx)
@@ -1121,8 +1166,12 @@ def run_job(
 
         # ------------------------------------------------------------- stacking
         n_used = len(ok_idx)
+        # Stacking receives only the aligned frames, so the reference index has
+        # to be remapped into that subset before it can select the ground.
+        base_local = ok_idx.index(base) if base in ok_idx else None
         method = stack_settings.method
-        if settings.mode == "stars" and method in ("select", "freeze") and n_used < 4:
+        if settings.mode in ("stars", "milky") \
+                and method in ("select", "freeze") and n_used < 4:
             log(
                 f"{method} needs 4 or more aligned images ({n_used} available); "
                 "using accumulation instead."
@@ -1132,7 +1181,8 @@ def run_job(
         progress(0.56, "Stacking…")
         stack_started = time.perf_counter()
         try:
-            if settings.timelapse and not job.preview and settings.mode == "stars" \
+            if settings.timelapse and not job.preview \
+                    and settings.mode in ("stars", "milky") \
                     and settings.method != "align_only":
                 frames = int(max(2, settings.timelapse_frames))
                 if n_used < frames:
@@ -1156,6 +1206,8 @@ def run_job(
                         progress=_map_progress(
                             progress, 0.56 + 0.26 * g / groups, 0.26 / groups),
                         cancel=cancel, log=None,
+                        ground_index=(None if base_local is None
+                                      else base_local - g),
                     )
                     enhance_started = time.perf_counter()
                     out = apply_enhancements(out, valid, alpha, tone_settings, log=None)
@@ -1182,6 +1234,8 @@ def run_job(
                     cancel=cancel,
                     log=log,
                     weights=frame_weights,
+                    ground_index=base_local,
+                    on_preview=_emit_live,
                 )
                 if settings.mode == "trails" and settings.gap_fill:
                     gap_length = int(settings.gap_length)

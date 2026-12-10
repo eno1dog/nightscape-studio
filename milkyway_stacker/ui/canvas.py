@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
@@ -141,6 +142,7 @@ class ImageCanvas(QWidget):
         self._strokes: list[list[tuple[float, float]]] = []
         self._current: list[tuple[float, float]] | None = None
         self._hover: QPointF | None = None
+        self._last_cursor_emit = 0.0
 
         self._crop_mode = False
         self._crop: list[float] | None = None
@@ -159,6 +161,9 @@ class ImageCanvas(QWidget):
 
     def image_size(self) -> QSize:
         return self._after.size() if self._after is not None else QSize()
+
+    def detail_text(self) -> str:
+        return self._detail_short or self._detail
 
     def set_images(self, after: np.ndarray | None, before: np.ndarray | None = None,
                    detail: str = "", preserve_view: bool = True):
@@ -342,6 +347,14 @@ class ImageCanvas(QWidget):
         rect = self._image_rect()
         scale = self.scale()
         return QPointF(rect.left() + x * scale, rect.top() + y * scale)
+
+    def hover_image_position(self) -> QPointF | None:
+        """Where the pointer last was, in image pixels, if it was on the image."""
+        return self._hover
+
+    def view_centre_image(self) -> QPointF | None:
+        """The image pixel shown at the centre of the viewport."""
+        return self._to_image(QPointF(self.width() / 2.0, self.height() / 2.0))
 
     # -------------------------------------------------------------- compare
     def set_compare(self, mode: str):
@@ -616,7 +629,13 @@ class ImageCanvas(QWidget):
             image_pos = self._to_image(pos)
             if image_pos is not None:
                 self._hover = image_pos
-                self.cursor_info.emit(int(image_pos.x()), int(image_pos.y()))
+                now = time.monotonic()
+                # The coordinate read-out does not need 120 updates a second,
+                # and every text change invalidates the canvas bar's layout.
+                if now - self._last_cursor_emit >= 0.05:
+                    self._last_cursor_emit = now
+                    self.cursor_info.emit(int(image_pos.x()),
+                                          int(image_pos.y()))
             else:
                 self._hover = None
         if self._dragging_split:
@@ -652,8 +671,9 @@ class ImageCanvas(QWidget):
                 elif self._current is not None:
                     self._extend_stroke(image_pos)
         if self._paint_mode != "none" or self._crop_mode or self._pick_mode:
-            self.update()
-        elif self._hover is not None:
+            # Only a tool cursor needs repainting as the pointer moves.  An
+            # ordinary hover used to re-scale the whole photograph on every
+            # event, which is what made the window stutter while a stack ran.
             self.update()
 
     def mouseReleaseEvent(self, event):  # noqa: N802 - Qt API
@@ -686,10 +706,9 @@ class ImageCanvas(QWidget):
             return
         if self._pick_mode:
             return
-        if self._fit:
-            self.zoom_actual()
-        else:
-            self.zoom_fit()
+        # Double-click is the universal "get me back to normal": recentre and
+        # fit the frame, even if it is already fit (which also clears a pan).
+        self.zoom_fit()
 
     def leaveEvent(self, event):  # noqa: N802 - Qt API
         self._hover = None
@@ -741,6 +760,32 @@ class ImageCanvas(QWidget):
         super().keyPressEvent(event)
 
     # ---------------------------------------------------------------- paint
+    def _draw_fitted(self, painter: QPainter, rect: QRectF,
+                     image: QImage | None):
+        """Draw only the visible part of ``image``, mapped onto ``rect``.
+
+        Qt would otherwise re-scale the entire photograph on every paint, even
+        when the window shows a small corner of it at 100%.
+        """
+        if image is None:
+            return
+        view = QRectF(self.rect()).intersected(rect)
+        if view.isEmpty() or rect.width() <= 0 or rect.height() <= 0:
+            return
+        iw = max(1, image.width())
+        ih = max(1, image.height())
+        sx = (view.left() - rect.left()) / rect.width()
+        sy = (view.top() - rect.top()) / rect.height()
+        sw = view.width() / rect.width()
+        sh = view.height() / rect.height()
+        source = QRectF(
+            min(max(0.0, sx), 1.0) * iw,
+            min(max(0.0, sy), 1.0) * ih,
+            min(sw, 1.0) * iw,
+            min(sh, 1.0) * ih,
+        )
+        painter.drawImage(view, image, source)
+
     def paintEvent(self, event):  # noqa: N802 - Qt API
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -759,24 +804,24 @@ class ImageCanvas(QWidget):
         painter.save()
         painter.setClipRect(rect)
         if self._show_before and self._before is not None and self._compare == "toggle":
-            painter.drawImage(rect, self._before)
+            self._draw_fitted(painter, rect, self._before)
         elif self._compare == "split" and self._before is not None:
-            painter.drawImage(rect, self._after)
+            self._draw_fitted(painter, rect, self._after)
             split_x = rect.left() + rect.width() * self._split
             painter.save()
             painter.setClipRect(QRectF(rect.left(), rect.top(),
                                        split_x - rect.left(), rect.height()))
-            painter.drawImage(rect, self._before)
+            self._draw_fitted(painter, rect, self._before)
             painter.restore()
         else:
-            painter.drawImage(rect, self._after)
+            self._draw_fitted(painter, rect, self._after)
 
         if self._clip_image is not None:
-            painter.drawImage(rect, self._clip_image)
+            self._draw_fitted(painter, rect, self._clip_image)
 
         if self._overlay is not None and self._show_overlay:
             painter.setOpacity(self._overlay_opacity)
-            painter.drawImage(rect, self._overlay)
+            self._draw_fitted(painter, rect, self._overlay)
             painter.setOpacity(1.0)
         painter.restore()
 

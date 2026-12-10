@@ -49,7 +49,7 @@ def _shortcut_groups() -> list[tuple[str, list[tuple[str, str]]]]:
             ("Scroll", "Zoom around the pointer"),
             ("Pinch", "Zoom on a trackpad"),
             ("Drag", "Pan the frame"),
-            ("Double-click", "Toggle between fit and 100%"),
+            ("Double-click", "Recentre and fit the frame"),
             ("Esc", "Leave the crop, pick or streak tool"),
         ]),
         ("Develop", [

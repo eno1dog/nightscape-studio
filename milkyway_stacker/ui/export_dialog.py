@@ -29,15 +29,30 @@ CODECS = {"h264": "H.264", "hevc": "HEVC", "prores": "ProRes"}
 RESOLUTIONS = {"original": "Original", "4k": "4K", "1080p": "1080p", "720p": "720p"}
 
 
+def _format_bytes(size: float) -> str:
+    size = max(0.0, float(size))
+    if size < 1024:
+        return f"{size:.0f} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        size /= 1024.0
+        if size < 1024.0 or unit == "TB":
+            return f"{size:.1f} {unit}"
+    return f"{size:.1f} TB"
+
+
 class ExportDialog(QDialog):
     def __init__(self, settings: ExportSettings | None = None,
-                 default_path: str = "", parent=None):
+                 default_path: str = "", parent=None,
+                 source_size: tuple[int, int] | None = None,
+                 frame_count: int = 0):
         super().__init__(parent)
         self.setWindowTitle("Export")
         self.setModal(True)
         self.setMinimumWidth(500)
         self._settings = settings or ExportSettings()
         self._path = default_path
+        self._source_size = source_size
+        self._frame_count = int(frame_count)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(22, 20, 22, 18)
@@ -123,6 +138,11 @@ class ExportDialog(QDialog):
         self.note.setObjectName("hint")
         self.note.setWordWrap(True)
         body.addWidget(self.note)
+
+        self.estimate = QLabel("")
+        self.estimate.setObjectName("hint")
+        self.estimate.setWordWrap(True)
+        body.addWidget(self.estimate)
         outer.addWidget(card)
 
         buttons = QHBoxLayout()
@@ -145,9 +165,44 @@ class ExportDialog(QDialog):
         self.codec.changed.connect(self._kind_changed)
         self.format.changed.connect(self._format_changed)
         self.color.changed.connect(self._color_changed)
+        self.resize_field.changed.connect(self._update_estimate)
+        self.format.changed.connect(self._update_estimate)
+        self.kind.changed.connect(self._update_estimate)
+        self.resolution.changed.connect(self._update_estimate)
         self._load_settings(self._settings)
         self._kind_changed(self._settings.kind)
         self._sync_output()
+        self._update_estimate()
+
+    def _update_estimate(self, *_):
+        """Show the output dimensions and a rough file size before writing."""
+        if self._source_size is None:
+            self.estimate.setText("")
+            return
+        src_w, src_h = self._source_size
+        kind = self.kind.key() or "image"
+        percent = max(1, int(round(self.resize_field.value()))) / 100.0
+        if kind == "video":
+            self.estimate.setText(
+                f"{src_w} × {src_h} source · video is encoded at the selected "
+                "resolution")
+            return
+        width = max(1, int(round(src_w * percent)))
+        height = max(1, int(round(src_h * percent)))
+        fmt = self.format.key() or "tiff"
+        bits = {"tiff": 16, "tiff8": 8, "jpeg": 8, "png": 8,
+                "fits": 32}.get(fmt, 16)
+        pixels = width * height * 3
+        raw = pixels * (4 if bits == 32 else bits / 8)
+        ratio = {"jpeg": 0.18, "png": 0.55}.get(fmt, 1.0)
+        size = raw * ratio
+        label = f"{width} × {height} · {bits}-bit {fmt.upper()}"
+        if kind == "sequence":
+            frames = max(0, self._frame_count)
+            if frames:
+                label += f" · {frames} frames"
+                size *= frames
+        self.estimate.setText(f"{label} · ≈ {_format_bytes(size)}")
 
     def _sync_output(self, *_):
         if (self.kind.key() or "image") == "video":

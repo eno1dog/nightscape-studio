@@ -272,6 +272,26 @@ def test_freeze_smoke():
     assert stats.get("streaming") is True
 
 
+def test_live_preview():
+    frames, transforms = make_frames()
+    alpha = np.ones((H, W), np.float32)
+    settings = StackSettings(method="select", auto_brightness=False, hdr=False)
+    shots: list[np.ndarray] = []
+    out, valid, stats = stack_images(
+        frames, transforms, settings, alpha, on_preview=shots.append)
+
+    assert 1 <= len(shots) <= 16, len(shots)
+    for shot in shots:
+        assert shot.dtype == np.float32, shot.dtype
+        assert shot.ndim == 3 and shot.shape[2] == 3, shot.shape
+        assert max(shot.shape[:2]) <= 640, shot.shape
+        assert np.isfinite(shot).all()
+    # A running mean of the same frames the stack integrates should look like a
+    # dimmed copy of the result, not a black or saturated frame.
+    assert float(shots[-1].max()) > 0.0
+    print("live preview: ok")
+
+
 def main():
     test_select()
     test_median_network()
@@ -281,6 +301,7 @@ def main():
     test_uint8_frames()
     test_freeze_valid_tracks_sky_coverage()
     test_freeze_smoke()
+    test_live_preview()
     print("\nALL STREAMING STACK TESTS PASSED")
 
 

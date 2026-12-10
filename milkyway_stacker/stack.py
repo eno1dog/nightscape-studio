@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 import warnings
 from typing import Callable
 
@@ -18,6 +19,74 @@ from .imageops import gaussian_blur, to_float, to_u16
 
 ProgressFn = Callable[[float, str], None]
 CancelFn = Callable[[], bool]
+PreviewFn = Callable[[np.ndarray], None]
+
+
+class _LivePreview:
+    """A tiny running mean of the aligned frames, for the canvas.
+
+    The full-resolution stack owns several gigabytes, so this helper never
+    keeps or copies a full frame: it decimates before resizing, accumulates in
+    float32 at roughly 640 px, and reports at most ~16 times per stack.
+    """
+
+    def __init__(self, callback: PreviewFn | None, n: int,
+                 max_dim: int = 640, every: int | None = None,
+                 max_updates: int = 16):
+        self._callback = callback
+        self._every = int(every or max(1, math.ceil(max(1, n) / 16)))
+        self._max_dim = int(max_dim)
+        self._max_updates = int(max_updates)
+        self._sum: np.ndarray | None = None
+        self._count = 0
+        self._seen = 0
+        self._emitted = 0
+        self._last_emit = 0.0
+
+    def feed(self, warped: np.ndarray):
+        if self._callback is None or warped is None:
+            return
+        self._seen += 1
+        h, w = warped.shape[:2]
+        if h < 2 or w < 2:
+            return
+        # Sample first: a strided read over a memmap touches only the pages it
+        # needs, and a 60 MP frame becomes a ~2 MB array instead of a 100 ms
+        # full-frame resize.
+        step = max(1, min(h, w) // 450)
+        sub = np.ascontiguousarray(warped[::step, ::step])
+        scale = min(1.0, self._max_dim / float(max(sub.shape[:2])))
+        pw = max(1, int(round(sub.shape[1] * scale)))
+        ph = max(1, int(round(sub.shape[0] * scale)))
+        try:
+            if cv2 is not None and (pw, ph) != (sub.shape[1], sub.shape[0]):
+                small = cv2.resize(sub, (pw, ph), interpolation=cv2.INTER_AREA)
+            else:
+                small = sub
+            frame = to_float(small)
+        except Exception:
+            return
+        if self._sum is None or self._sum.shape != frame.shape:
+            self._sum = np.zeros_like(frame)
+            self._count = 0
+        self._sum += frame
+        self._count += 1
+
+        now = time.monotonic()
+        due = (self._seen == 1
+               or self._seen % self._every == 0
+               or now - self._last_emit >= 0.5)
+        if not due or self._emitted >= self._max_updates:
+            return
+        self._emitted += 1
+        self._last_emit = now
+        try:
+            self._callback(
+                (self._sum / float(self._count)).astype(np.float32))
+        except Exception:
+            # A preview must never take the stack down with it.
+            pass
+
 
 # Transform kinds that can be applied to a whole frame with cv2.warpPerspective.
 _WHOLE_FRAME_KINDS = frozenset(
@@ -308,6 +377,7 @@ def _group_median(
     p1: float,
     label: str,
     suffix: str = "",
+    on_preview: PreviewFn | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Accumulate group means and return their per-pixel median.
 
@@ -364,6 +434,8 @@ def _group_median(
                 cv2.add(cnt[y0:y1], 1, cnt[y0:y1])
             else:
                 cv2.add(cnt[y0:y1], 1, cnt[y0:y1], mask=valid[y0:y1])
+        if on_preview is not None:
+            on_preview.feed(warped)
         del warped, valid
         if progress is not None:
             progress(
@@ -450,6 +522,7 @@ def _stack_select(
     p0: float = 0.05,
     p1: float = 0.98,
     weights: list[float] | None = None,
+    preview: "_LivePreview | None" = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     n = len(arrays)
     h, w = arrays[0].shape[:2]
@@ -481,6 +554,7 @@ def _stack_select(
         progress=progress, cancel=cancel,
         p0=p0, p1=p_mid,
         label="Integrating frame", suffix=" (pass 1)",
+        on_preview=preview,
     )
     _check_cancel(cancel)
 
@@ -558,6 +632,8 @@ def _stack_select(
                 np.multiply(band, frame_w, out=band)
             cv2.add(acc[y0:y1], band, acc[y0:y1], mask=kept)
             cv2.add(weight[y0:y1], frame_w, weight[y0:y1], mask=kept)
+        if preview is not None:
+            preview.feed(warped)
         del warped, valid
         if progress is not None:
             progress(
@@ -623,6 +699,8 @@ def _stack_freeze(
     bad_pixels: np.ndarray | None = None,
     log: Callable[[str], None] | None = None,
     weights: list[float] | None = None,
+    ground_index: int | None = None,
+    preview: "_LivePreview | None" = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     n = len(arrays)
     h, w = arrays[0].shape[:2]
@@ -632,6 +710,7 @@ def _stack_freeze(
         arrays, transforms, settings, sky_alpha,
         progress, cancel, bad_pixels=bad_pixels, log=None,
         groups=groups, p0=0.05, p1=0.70, weights=weights,
+        preview=preview,
     )
     _check_cancel(cancel)
 
@@ -641,10 +720,18 @@ def _stack_freeze(
     # average of all their positions and reads as a ghosted double edge with
     # bright rims.  Three consecutive frames keep the silhouette crisp, still
     # reject stars drifting through the branches, and cut sensor noise by
-    # about half.
+    # about half.  A Milky Way scene anchors that block on the frame the user
+    # chose as the reference, so the landscape matches the composition they
+    # picked instead of whatever happens to sit in the middle of the sequence.
     identity = Alignment()
     ground_count = min(3, n)
-    ground_lo = max(0, min(n // 2 - ground_count // 2, n - ground_count))
+    if ground_index is not None and 0 <= int(ground_index) < n:
+        centre = int(ground_index)
+        anchor = "reference"
+    else:
+        centre = n // 2
+        anchor = "middle"
+    ground_lo = max(0, min(centre - ground_count // 2, n - ground_count))
     if ground_count < n:
         ground_arrays = [arrays[i]
                          for i in range(ground_lo, ground_lo + ground_count)]
@@ -688,9 +775,11 @@ def _stack_freeze(
     stats["frames"] = n
     stats["valid_fraction"] = float(valid.mean()) if valid.size else 0.0
     if log is not None:
+        where = ("the reference frame" if anchor == "reference"
+                 else "the middle of the sequence")
         log(
-            f"Froze foreground from the {ground_count} frames nearest the "
-            f"middle of the sequence (streaming sky, {groups} groups)."
+            f"Froze foreground from the {ground_count} frames nearest "
+            f"{where} (streaming sky, {groups} groups)."
         )
     return out, valid, stats
 
@@ -709,6 +798,9 @@ def stack_images(
     *,
     bad_pixels: np.ndarray | None = None,
     weights: list[float] | None = None,
+    ground_index: int | None = None,
+    on_preview: PreviewFn | None = None,
+    preview_every: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """Stack ``arrays`` onto the reference frame.
 
@@ -743,6 +835,8 @@ def stack_images(
 
     method = settings.method
     mode = settings.mode
+    preview = _LivePreview(on_preview, n, every=preview_every) \
+        if on_preview is not None else None
 
     try:
         if mode == "trails":
@@ -757,16 +851,17 @@ def stack_images(
 
         if method == "accumulate":
             return _stack_accumulate(arrays, transforms, sky_alpha, progress,
-                                     cancel, weights=weights)
+                                     cancel, weights=weights, preview=preview)
 
         if method == "freeze":
             return _stack_freeze(arrays, transforms, settings, sky_alpha,
                                  progress, cancel, bad_pixels=bad_pixels, log=log,
-                                 weights=weights)
+                                 weights=weights, ground_index=ground_index,
+                                 preview=preview)
 
         return _stack_select(arrays, transforms, settings, sky_alpha,
                              progress, cancel, bad_pixels=bad_pixels, log=log,
-                             weights=weights)
+                             weights=weights, preview=preview)
     finally:
         # One 60 MP scratch frame must not outlive the stack that needed it.
         _release_ram_frame()
@@ -782,6 +877,7 @@ def _stack_accumulate(
     progress: ProgressFn | None,
     cancel: CancelFn | None,
     weights: list[float] | None = None,
+    preview: "_LivePreview | None" = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     n = len(arrays)
     h, w = arrays[0].shape[:2]
@@ -809,6 +905,8 @@ def _stack_accumulate(
                 v = valid[y0:y1]
                 cv2.add(acc[y0:y1], band, acc[y0:y1], mask=v)
                 count[y0:y1] += np.float32(frame_w) * (v != 0)
+        if preview is not None:
+            preview.feed(warped)
         del warped, valid
         if progress is not None:
             progress(0.05 + 0.75 * (i + 1) / n,

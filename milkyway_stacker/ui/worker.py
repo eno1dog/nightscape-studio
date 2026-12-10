@@ -12,6 +12,7 @@ from ..pipeline import CancelledError, PipelineError, StackJob, StackResult, run
 
 class JobWorker(QThread):
     progress = Signal(float, str)
+    preview = Signal(object)     # small uint8 RGB frame while stacking
     log = Signal(str)
     done = Signal(object)        # StackResult
     failed = Signal(str)
@@ -38,6 +39,7 @@ class JobWorker(QThread):
                 progress=lambda frac, msg: self.progress.emit(float(frac), msg),
                 log=lambda msg: self.log.emit(msg),
                 cancel=self._stop.is_set,
+                on_preview=lambda image: self.preview.emit(image),
             )
         except CancelledError:
             self.canceled.emit()

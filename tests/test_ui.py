@@ -93,7 +93,7 @@ class FakeExportDialog:
 def export_with(window, app, settings: ExportSettings, path: str) -> bool:
     old_dialog = mw.ExportDialog
 
-    def factory(_settings, _default_path, _parent=None):
+    def factory(_settings, _default_path, _parent=None, **_kwargs):
         dialog = FakeExportDialog(_settings, path)
         dialog._settings = settings
         return dialog
@@ -136,7 +136,8 @@ def main():
 
         # ------------------------------------------------------- stack options
         panel = window.stack_panel
-        assert window.stack_settings.mode == "stars"
+        assert window.stack_settings.mode == "milky"
+        assert window.stack_settings.method == "freeze"
         pick(panel.method, "freeze")
         assert window.stack_panel.collect().method == "freeze"
         pick(panel.distortion, "complex")
@@ -315,6 +316,27 @@ def main():
         spin(app, 0.25)
         window._reset_develop()
         spin(app, 0.25)
+
+        # Copy/paste the develop recipe as JSON, then a full-resolution loupe.
+        exposure.slider.setValue(exposure._to_slider(1.7))
+        spin(app, 0.3)
+        window._copy_develop_settings()
+        clipboard = app.clipboard().text()
+        assert clipboard.lstrip().startswith("{") and "exposure" in clipboard
+        window._reset_develop()
+        spin(app, 0.25)
+        assert abs(window.develop_panel.collect().adjustments("whole").exposure) < 0.01
+        window._paste_develop_settings()
+        spin(app, 0.3)
+        assert abs(window.develop_panel.collect().adjustments("whole").exposure - 1.7) < 0.06
+
+        window.detail_button.setChecked(True)
+        spin(app, 0.4)
+        assert window._detail_on and window.canvas.has_image()
+        assert "1:1 detail" in window.canvas.detail_text()
+        window.detail_button.setChecked(False)
+        spin(app, 0.3)
+        assert not window._detail_on
         print("develop ok")
 
         # ------------------------------------------------------- recipe io
@@ -447,10 +469,15 @@ def main():
         print("hint rules ok")
 
         # ------------------------------------------------- preset follows mode
-        window.stack_settings.mode = "stars"
+        window.stack_settings.mode = "milky"
         window._dev_user_edited = False
         window._auto_preset_for_mode()
         assert window.develop_settings.preset == "Milky Way"
+        window.stack_settings.mode = "stars"
+        window._dev_user_edited = False
+        window._auto_preset_for_mode()
+        assert window.develop_settings.preset == "Deep Sky", (
+            window.develop_settings.preset)
         window.stack_settings.mode = "trails"
         window._dev_user_edited = False
         window._auto_preset_for_mode()

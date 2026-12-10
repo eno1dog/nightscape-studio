@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 
@@ -10,6 +11,7 @@ from PySide6.QtCore import QSettings, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -63,7 +65,7 @@ from ..narrowband import (
     preview_of,
 )
 from ..output import format_extension
-from ..pipeline import StackJob, StackResult
+from ..pipeline import StackJob, StackResult, estimate_stack
 from ..rawio import decode_image
 from ..recipe import RECIPE_FILTER, Recipe, RecipeError, default_recipe_path
 from ..samples import ensure_samples
@@ -225,6 +227,7 @@ class MainWindow(QMainWindow):
         self._task_kind = ""
         self._busy = False
         self._workspace = "stack"
+        self._live_token = 0
 
         self._result: StackResult | None = None
         self._dev_linear: np.ndarray | None = None
@@ -236,6 +239,7 @@ class MainWindow(QMainWindow):
         self._dev_base: np.ndarray | None = None
         self._dev_base_key = None
         self._dev_user_edited = False
+        self._detail_on = False
 
         self._recipe_path: str | None = None
         self._recipe_dirty = False
@@ -243,6 +247,7 @@ class MainWindow(QMainWindow):
         self._streak_mask: np.ndarray | None = None
         self._base_preview: np.ndarray | None = None
         self._base_preview_key = None
+        self._base_dims: tuple[int, int] | None = None
 
         self._history: list[DevelopSettings] = []
         self._history_index = -1
@@ -406,7 +411,7 @@ class MainWindow(QMainWindow):
 
     def _build_left_column(self) -> QWidget:
         column = QWidget()
-        column.setMinimumWidth(248)
+        column.setMinimumWidth(236)
         layout = QVBoxLayout(column)
         layout.setContentsMargins(0, 0, 4, 0)
         layout.setSpacing(9)
@@ -551,6 +556,11 @@ class MainWindow(QMainWindow):
         row.addStretch(1)
         self.cursor_label = QLabel("")
         self.cursor_label.setObjectName("hint")
+        # A fixed width keeps the read-out from nudging the splitter (and
+        # repainting the whole sidebar) every time the pointer gains a digit.
+        self.cursor_label.setFixedWidth(88)
+        self.cursor_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(self.cursor_label)
         layout.addWidget(bar)
 
@@ -568,7 +578,7 @@ class MainWindow(QMainWindow):
 
     def _build_right_column(self) -> QWidget:
         wrapper = QWidget()
-        wrapper.setMinimumWidth(288)
+        wrapper.setMinimumWidth(272)
         wrapper.setMaximumWidth(446)
         outer = QVBoxLayout(wrapper)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -620,12 +630,17 @@ class MainWindow(QMainWindow):
         self.undo_button.clicked.connect(self._undo_develop)
         self.redo_button = small_button("↷ Redo", "Redo the next develop change")
         self.redo_button.clicked.connect(self._redo_develop)
-        self.history_label = QLabel("History")
-        self.history_label.setObjectName("hint")
+        self.history_picker = QComboBox()
+        self.history_picker.setObjectName("historyPicker")
+        self.history_picker.setMaximumWidth(178)
+        self.history_picker.setToolTip(
+            "Jump back to any earlier develop step")
+        self.history_picker.setAccessibleName("Develop history")
+        self.history_picker.activated.connect(self._jump_history)
         hist.addWidget(self.undo_button)
         hist.addWidget(self.redo_button)
-        hist.addStretch(1)
-        hist.addWidget(self.history_label)
+        hist.addWidget(self.history_picker, 1)
+        hist.addStretch(0)
         layout.addWidget(self.history_bar)
 
         self.history_bar.hide()
@@ -635,8 +650,11 @@ class MainWindow(QMainWindow):
     def _build_actionbar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("actionBar")
-        row = QHBoxLayout(bar)
-        row.setContentsMargins(16, 8, 16, 8)
+        outer = QVBoxLayout(bar)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        row = QHBoxLayout()
+        row.setContentsMargins(16, 7, 16, 3)
         row.setSpacing(7)
 
         self.stack_actions = QWidget()
@@ -666,36 +684,25 @@ class MainWindow(QMainWindow):
         self.back_button = small_button(
             "↩  Back to Stack", "Go back to the stack workspace")
         self.back_button.clicked.connect(lambda: self._show_workspace("stack"))
+        self.detail_button = QPushButton("1:1 Detail")
+        self.detail_button.setProperty("flat", True)
+        self.detail_button.setCheckable(True)
+        self.detail_button.setToolTip(
+            "Render the region under the pointer at full resolution")
+        self.detail_button.setAccessibleName("Full-resolution detail preview")
+        self.detail_button.toggled.connect(self._toggle_detail)
         self.develop_export_button = QPushButton("Export…")
         self.develop_export_button.setProperty("accent", True)
+        self.develop_export_button.setToolTip(
+            "Export the developed image, a sequence or a movie")
+        self.develop_export_button.setAccessibleName("Export developed image")
         self.develop_export_button.clicked.connect(self._export)
-        self.develop_export_button.hide()
         dev_row.addWidget(self.back_button)
+        dev_row.addWidget(self.detail_button)
+        dev_row.addWidget(self.develop_export_button)
         row.addWidget(self.develop_actions)
 
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.setProperty("flat", True)
-        self.cancel_button.hide()
-        self.cancel_button.clicked.connect(self._cancel)
-        row.addWidget(self.cancel_button)
-
         row.addStretch(1)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 1000)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(False)
-        self.progress.setMinimumWidth(150)
-        self.progress.setMaximumWidth(280)
-        self.progress.setVisible(False)
-        self.progress.setAccessibleName("Job progress")
-        row.addWidget(self.progress)
-        self.status_label = ElidedLabel("")
-        self.status_label.setObjectName("subtitle")
-        self.status_label.setAccessibleName("Status")
-        self.status_label.setMinimumWidth(190)
-        self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight
-                                       | Qt.AlignmentFlag.AlignVCenter)
-        row.addWidget(self.status_label)
 
         self.details_button = QPushButton("Details")
         self.details_button.setProperty("flat", True)
@@ -710,6 +717,37 @@ class MainWindow(QMainWindow):
         self.report_button.clicked.connect(self._show_frame_report)
         row.addWidget(self.report_button)
         row.addWidget(self.details_button)
+        outer.addLayout(row)
+
+        # The status gets its own full-width line so a long processing message
+        # is always readable instead of being elided next to the buttons.
+        status = QHBoxLayout()
+        status.setContentsMargins(16, 0, 16, 7)
+        status.setSpacing(8)
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("statusLine")
+        self.status_label.setAccessibleName("Status")
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setToolTip("")
+        status.addWidget(self.status_label, 1)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedWidth(170)
+        self.progress.setVisible(False)
+        self.progress.setAccessibleName("Job progress")
+        status.addWidget(self.progress)
+
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setProperty("flat", True)
+        self.cancel_button.setToolTip("Stop the job after the current step")
+        self.cancel_button.setAccessibleName("Cancel job")
+        self.cancel_button.hide()
+        self.cancel_button.clicked.connect(self._cancel)
+        status.addWidget(self.cancel_button)
+        outer.addLayout(status)
         return bar
 
     def _build_log_drawer(self) -> QFrame:
@@ -809,6 +847,15 @@ class MainWindow(QMainWindow):
         redo.setShortcut(QKeySequence.StandardKey.Redo)
         redo.triggered.connect(self._redo_develop)
         edit_menu.addAction(redo)
+        edit_menu.addSeparator()
+        copy_dev = QAction("Copy Develop Settings", self)
+        copy_dev.setShortcut(QKeySequence("Ctrl+Shift+C"))
+        copy_dev.triggered.connect(self._copy_develop_settings)
+        edit_menu.addAction(copy_dev)
+        paste_dev = QAction("Paste Develop Settings", self)
+        paste_dev.setShortcut(QKeySequence("Ctrl+Shift+V"))
+        paste_dev.triggered.connect(self._paste_develop_settings)
+        edit_menu.addAction(paste_dev)
 
         view_menu = bar.addMenu("&View")
         fit = QAction("Zoom to Fit", self)
@@ -915,6 +962,11 @@ class MainWindow(QMainWindow):
         self._workspace = key if key in ("stack", "develop") else "stack"
         self.workspace_toggle.set_key(self._workspace)
         develop = self._workspace == "develop"
+        if not develop and self._detail_on:
+            self._detail_on = False
+            self.detail_button.blockSignals(True)
+            self.detail_button.setChecked(False)
+            self.detail_button.blockSignals(False)
         # Frame lists only matter while stacking; in Develop the canvas gets
         # the space back so the image is as large as possible.
         self.left_column.setVisible(not develop)
@@ -923,7 +975,7 @@ class MainWindow(QMainWindow):
         self.inspector_title.setText("Develop" if develop else "Stack")
         self.inspector_subtitle.setText(
             "Non-destructive light & colour" if develop
-            else "Alignment, calibration & star trails")
+            else "Scene, alignment & calibration")
         self.stack_actions.setVisible(not develop)
         self.develop_actions.setVisible(develop)
         self.history_bar.setVisible(develop)
@@ -1048,6 +1100,7 @@ class MainWindow(QMainWindow):
 
     def _invalidate_result(self):
         self._result = None
+        self.gallery.clear_badges()
         self._dev_linear = None
         self._dev_scale = 1.0
         self._dev_alpha = None
@@ -1062,6 +1115,7 @@ class MainWindow(QMainWindow):
         self._history_time = 0.0
         self._base_preview = None
         self._base_preview_key = None
+        self._base_dims = None
         self._update_overlay()
         self._update_history_ui()
         self.develop_panel.setEnabled(False)
@@ -1123,6 +1177,7 @@ class MainWindow(QMainWindow):
         self.sample_button.setEnabled(not busy)
         self.export_button.setEnabled(n > 0 and not busy)
         self.develop_export_button.setEnabled(has_result and not busy)
+        self.detail_button.setEnabled(has_result and not busy)
         self.report_button.setEnabled(
             has_result and not busy and bool(self._result.stats.get("frames")))
         report_action = getattr(self, "report_action", None)
@@ -1171,6 +1226,26 @@ class MainWindow(QMainWindow):
         )
         self.hint_bar.set_hints(hints)
         self.stack_panel.set_mask_label(self.mask)
+        self._refresh_preflight()
+
+    def _refresh_preflight(self):
+        """Show the approximate price of the next stack before it starts."""
+        if self._workspace != "stack" or self._base_dims is None:
+            self.stack_panel.cost_label.setText("")
+            return
+        frames = self.gallery.count()
+        if frames <= 0:
+            self.stack_panel.cost_label.setText("")
+            return
+        width, height = self._base_dims
+        gb, seconds = estimate_stack(frames, width, height,
+                                     self.stack_panel.collect())
+        eta = format_eta(seconds)
+        self.stack_panel.cost_label.setText(
+            f"{frames} frames · {width}×{height} · ≈ {gb:.1f} GB · {eta}")
+        self.stack_panel.cost_label.setToolTip(
+            "Estimated peak memory and run time for the full-resolution stack. "
+            "Actual figures depend on the machine and the frames.")
 
     def _hint_action(self, action: str):
         if action == "add_stars":
@@ -1290,7 +1365,7 @@ class MainWindow(QMainWindow):
         self.bias_panel.set_paths([])
         self.dark_panel.set_paths(darks)
         self.flat_panel.set_paths([])
-        self.stack_settings.mode = "stars"
+        self.stack_settings.mode = "milky"
         self.stack_panel.set_settings(self.stack_settings)
         self._show_workspace("stack")
         self.status_label.setText(f"Sample loaded · {len(lights)} frames")
@@ -1377,6 +1452,11 @@ class MainWindow(QMainWindow):
                 display = preview_from_linear(
                     to_float(arr), max_dim=1500,
                     stretch=bool(info.get("is_raw")))
+                scale = float(info.get("scale", 1.0)) or 1.0
+                self._base_dims = (
+                    max(1, int(round(arr.shape[1] / scale))),
+                    max(1, int(round(arr.shape[0] / scale))),
+                )
             except Exception as exc:
                 self.canvas.clear("Could not load the base frame", str(exc))
                 return
@@ -1464,9 +1544,13 @@ class MainWindow(QMainWindow):
             "Previewing…" if preview else "Stacking…",
             "This can take a while for many large RAW frames.")
         self._set_running(True)
+        self._live_token += 1
+        token = self._live_token
 
         worker = JobWorker(job, self)
         worker.progress.connect(self._on_progress)
+        worker.preview.connect(
+            lambda image, t=token: self._on_live_preview(image, t))
         worker.log.connect(self.log)
         worker.done.connect(lambda result, p=preview: self._on_done(result, p))
         worker.failed.connect(self._on_failed)
@@ -1575,6 +1659,7 @@ class MainWindow(QMainWindow):
         """Make ``result`` the develop source and open the Develop workspace."""
         self._auto_preset_for_mode()
         self._ensure_develop_source()
+        self.gallery.set_badges(result.stats.get("frames") or [])
         self._history = []
         self._history_index = -1
         self._seed_history()
@@ -1638,6 +1723,14 @@ class MainWindow(QMainWindow):
         self.cancel_button.setEnabled(False)
         self.status_label.setText("Cancelling…")
         self.log("Cancelling — finishing the current step…")
+
+    def _on_live_preview(self, image, token: int):
+        """Show the running integration while the real stack is still working."""
+        if (image is None or not self._busy or token != self._live_token):
+            return
+        self.canvas.set_images(
+            image, None, detail="Live preview · stacking",
+            preserve_view=True)
 
     def _on_progress(self, frac: float, message: str):
         frac = float(np.clip(frac, 0.0, 1.0))
@@ -1750,9 +1843,11 @@ class MainWindow(QMainWindow):
         broken render; the Star Trails preset pulls the background back to a
         true night level.  Both presets stay available in Develop.
         """
-        wanted = (
-            "Star Trails" if self.stack_settings.mode == "trails"
-            else "Milky Way")
+        wanted = {
+            "trails": "Star Trails",
+            "stars": "Deep Sky",
+            "milky": "Milky Way",
+        }.get(self.stack_settings.mode, "Milky Way")
         if self._dev_user_edited or self.develop_settings.preset == wanted:
             return
         self.develop_panel.apply_preset(wanted)
@@ -1807,8 +1902,79 @@ class MainWindow(QMainWindow):
         self._dev_base_key = key
         return img
 
+    def _toggle_detail(self, checked: bool):
+        """Switch the develop canvas between the proxy and a 1:1 loupe."""
+        if checked and (self._result is None or self._result.image is None):
+            self.detail_button.blockSignals(True)
+            self.detail_button.setChecked(False)
+            self.detail_button.blockSignals(False)
+            return
+        self._detail_on = bool(checked)
+        if self._detail_on:
+            self._render_detail()
+        else:
+            self._render_develop()
+            self.canvas.zoom_fit()
+
+    def _render_detail(self):
+        """Render a full-resolution window around the pointer, then show it 1:1."""
+        if self._result is None or self._result.image is None:
+            return
+        image = self._result.image
+        h, w = image.shape[:2]
+        original = self.develop_panel.collect()
+        self.develop_settings = original
+        # The stored crop is normalised to the whole frame; it cannot be reused
+        # on a window, so the loupe shows the uncropped (still rotated) frame.
+        local = DevelopSettings.from_dict(original.to_dict())
+        local.crop = None
+
+        point = (self.canvas.hover_image_position()
+                 or self.canvas.view_centre_image())
+        if point is not None:
+            cx, cy = int(point.x()), int(point.y())
+        else:
+            cx, cy = w // 2, h // 2
+        span = max(320, min(1600, w, h))
+        x0 = max(0, min(w - span, cx - span // 2))
+        y0 = max(0, min(h - span, cy - span // 2))
+        x1, y1 = min(w, x0 + span), min(h, y0 + span)
+        crop = np.ascontiguousarray(image[y0:y1, x0:x1])
+
+        alpha = self._result.sky_alpha
+        if alpha is not None and alpha.shape[:2] == (h, w):
+            alpha = np.ascontiguousarray(alpha[y0:y1, x0:x1])
+        else:
+            alpha = None
+        valid = self._result.valid
+        if valid is not None and valid.shape[:2] == (h, w):
+            valid = np.ascontiguousarray(valid[y0:y1, x0:x1])
+        else:
+            valid = None
+        if not local.segmentation:
+            alpha = None
+        try:
+            display = render_preview(
+                crop, local, sky_alpha=alpha, valid=valid, max_dim=None,
+                background=local.background, neutralize=local.neutralize,
+                scnr=local.scnr,
+                repair_cores=local.repair_cores, deconvolve=True,
+                star_balance=None)
+        except Exception as exc:
+            self.log(f"Detail preview failed: {exc}")
+            return
+        self.canvas.set_images(
+            display, None,
+            detail=f"1:1 detail · {display.shape[1]}×{display.shape[0]} px")
+        self.canvas.zoom_actual()
+        self.develop_panel.set_histogram(histogram(display))
+        self._record_history(original)
+
     def _render_develop(self):
         if self._dev_linear is None:
+            return
+        if self._detail_on:
+            self._render_detail()
             return
         settings = self.develop_panel.collect()
         self.develop_settings = settings
@@ -1879,6 +2045,40 @@ class MainWindow(QMainWindow):
         self._history_time = 0.0
         self._update_history_ui()
 
+    def _copy_develop_settings(self):
+        """Put the current develop recipe on the clipboard as readable JSON."""
+        text = json.dumps(self.develop_settings.to_dict(), indent=2,
+                          sort_keys=True)
+        QApplication.clipboard().setText(text)
+        self._status("Develop settings copied")
+        self.log("Copied develop settings to the clipboard as JSON.")
+
+    def _paste_develop_settings(self):
+        """Apply a develop recipe copied from another stack as JSON."""
+        text = QApplication.clipboard().text().strip()
+        if not text:
+            QMessageBox.information(
+                self, APP_NAME, "The clipboard is empty.")
+            return
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("expected a JSON object")
+            settings = DevelopSettings.from_dict(data)
+        except (ValueError, TypeError, KeyError) as exc:
+            QMessageBox.warning(
+                self, APP_NAME,
+                "The clipboard does not contain valid develop settings.\n\n"
+                f"{exc}")
+            return
+        self._apply_history(settings)
+        # _apply_history resets the merge timer, so this lands as a new step.
+        self._record_history(self.develop_settings)
+        self._dev_user_edited = True
+        self._mark_dirty()
+        self._status("Develop settings pasted")
+        self.log("Pasted develop settings from the clipboard.")
+
     def _undo_develop(self):
         if self._history_index > 0:
             self._history_index -= 1
@@ -1893,12 +2093,77 @@ class MainWindow(QMainWindow):
         self.undo_button.setEnabled(self._history_index > 0)
         self.redo_button.setEnabled(
             0 <= self._history_index + 1 < len(self._history))
-        total = len(self._history)
-        if total:
-            self.history_label.setText(
-                f"History {self._history_index + 1}/{total}")
-        else:
-            self.history_label.setText("History")
+        labels = ["1 · Original"]
+        for i in range(1, len(self._history)):
+            step = self._describe_history_step(
+                self._history[i - 1], self._history[i])
+            labels.append(f"{i + 1} · {step}")
+        picker = self.history_picker
+        picker.blockSignals(True)
+        picker.clear()
+        picker.addItems(labels)
+        if self._history:
+            picker.setCurrentIndex(
+                max(0, min(self._history_index, len(labels) - 1)))
+        picker.blockSignals(False)
+        picker.setEnabled(len(self._history) > 1)
+
+    @staticmethod
+    def _describe_history_step(before: DevelopSettings,
+                               after: DevelopSettings) -> str:
+        """A short, human name for what one history step changed."""
+        old, new = before.to_dict(), after.to_dict()
+        names: list[str] = []
+        if new.get("preset") != old.get("preset"):
+            names.append(str(new.get("preset") or "Neutral"))
+
+        fields = (
+            ("exposure", "Exposure"), ("contrast", "Contrast"),
+            ("highlights", "Highlights"), ("shadows", "Shadows"),
+            ("whites", "Whites"), ("blacks", "Blacks"),
+            ("saturation", "Saturation"), ("vibrance", "Vibrance"),
+            ("clarity", "Clarity"), ("denoise", "Denoise"),
+            ("sharpen", "Sharpen"), ("vignette", "Vignette"),
+            ("grain", "Grain"), ("black_point", "Black point"),
+            ("white_point", "White point"), ("midtone", "Midtone"),
+            ("curve_points", "Curve"),
+            ("wb_r", "White balance"), ("wb_g", "White balance"),
+            ("wb_b", "White balance"),
+        )
+        for part in ("whole", "sky", "foreground"):
+            a = new.get(part) or {}
+            b = old.get(part) or {}
+            for field, label in fields:
+                if a.get(field) == b.get(field):
+                    continue
+                prefix = "" if part == "whole" else f"{part.title()} "
+                names.append(prefix + label)
+        for field, label in (
+            ("auto_stretch", "Auto stretch"), ("stretch", "Stretch"),
+            ("background", "Background"), ("neutralize", "Neutralise"),
+            ("star_balance", "Star balance"), ("scnr", "Green removal"),
+            ("repair_cores", "Core repair"), ("deconvolve", "Deconvolution"),
+            ("edge", "Sky mask edge"), ("segmentation", "Sky mask"),
+            ("rotation", "Rotation"), ("crop", "Crop"),
+        ):
+            if new.get(field) != old.get(field):
+                names.append(label)
+
+        unique: list[str] = []
+        for name in names:
+            if name not in unique:
+                unique.append(name)
+        if not unique:
+            return "Edit"
+        text = " · ".join(unique[:2])
+        if len(unique) > 2:
+            text += f" +{len(unique) - 2}"
+        return text
+
+    def _jump_history(self, index: int):
+        if 0 <= index < len(self._history) and index != self._history_index:
+            self._history_index = index
+            self._apply_history(self._history[index])
 
     def _reset_develop(self):
         neutral = DevelopSettings(segmentation=True)
@@ -2139,6 +2404,9 @@ class MainWindow(QMainWindow):
         self.zoom_label.setText(f"{prefix}{scale * 100:.0f}%")
 
     def _on_cursor_info(self, x: int, y: int):
+        if (x, y) == getattr(self, "_cursor_xy", None):
+            return
+        self._cursor_xy = (x, y)
         self.cursor_label.setText(f"x {x}  y {y}")
 
     def _canvas_compare(self, mode: str):
@@ -2332,10 +2600,17 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, APP_NAME, "Add frames before exporting.")
             return
+        if self._result is not None and self._result.image is not None:
+            source_size = (int(self._result.image.shape[1]),
+                           int(self._result.image.shape[0]))
+        else:
+            source_size = self._base_dims
         dialog = ExportDialog(
             self.export_settings,
             self._default_export_path(self.export_settings.kind),
-            self)
+            self,
+            source_size=source_size,
+            frame_count=self.gallery.count())
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         self.export_settings = dialog.settings()
@@ -2584,9 +2859,11 @@ class MainWindow(QMainWindow):
             "Drop light frames onto the gallery or use <i>＋ Frames</i>. "
             "RAW files from most cameras work, and FITS or linear TIFF stacks "
             "are accepted too.<br><br>"
-            "<b>2. Choose a mode</b><br>"
-            "Deep sky aligns and stacks stars; Star trails keeps the frames "
-            "as shot and blends them into long trails.<br><br>"
+            "<b>2. Choose a scene</b><br>"
+            "Milky Way keeps the landscape from your chosen frame sharp while "
+            "it stacks the sky; Deep sky aligns and stacks stars only; Star "
+            "trails keeps the frames as shot and blends them into long "
+            "trails.<br><br>"
             "<b>3. Optional calibration</b><br>"
             "Add bias, dark and flat frames for cleaner results.<br><br>"
             "<b>4. Stack</b><br>"

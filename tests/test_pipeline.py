@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from milkyway_stacker.config import StackSettings
 from milkyway_stacker.mask import SkyMask
-from milkyway_stacker.pipeline import StackJob, run_job
+from milkyway_stacker.pipeline import StackJob, run_job, estimate_stack
 from milkyway_stacker.rawio import decode_image
 from tests.test_core import known_similarity, render_stars, to_u16
 
@@ -257,6 +257,43 @@ def test_frame_weighting(root: str):
     print("frame weighting is wired through the pipeline and off by default")
 
 
+def test_live_preview(tmp_root: str):
+    """The pipeline should hand back small, displayable frames mid-stack."""
+    paths, _darks, _flats = make_dataset(tmp_root)
+    shots: list[np.ndarray] = []
+    job = StackJob(
+        star_paths=paths,
+        base_index=2,
+        output_path=os.path.join(tmp_root, "live.tif"),
+        settings=StackSettings(method="select", auto_brightness=False,
+                               hdr=False),
+        mask=SkyMask(),
+    )
+    result = run_job(job, on_preview=shots.append)
+    assert 1 <= len(shots) <= 16, len(shots)
+    for image in shots:
+        assert image.dtype == np.uint8, image.dtype
+        assert image.ndim == 3 and image.shape[2] == 3, image.shape
+        assert max(image.shape[:2]) <= 1400, image.shape
+        assert np.isfinite(image).all()
+    assert result.preview is not None
+    print("live preview:", len(shots), "frame(s)")
+
+
+def test_estimate_stack():
+    """The preflight should scale with frame count, pixels and method."""
+    settings = StackSettings(method="accumulate")
+    gb, seconds = estimate_stack(20, 4000, 6000, settings)
+    assert gb > 0 and seconds > 0
+    select_gb, select_s = estimate_stack(
+        20, 4000, 6000, StackSettings(method="select"))
+    assert select_gb > gb, (gb, select_gb)
+    assert select_s > seconds, (seconds, select_s)
+    more_gb, more_s = estimate_stack(40, 4000, 6000, settings)
+    assert more_gb > gb and more_s > seconds
+    print("cost estimate:", f"{gb:.1f} GB", f"{seconds:.0f} s")
+
+
 def main():
     with tempfile.TemporaryDirectory() as root:
         paths, darks, flats = make_dataset(root)
@@ -266,6 +303,8 @@ def main():
         test_base_survives_a_skipped_frame(root)
         test_bias_frames(root)
         test_frame_weighting(root)
+        test_live_preview(root)
+        test_estimate_stack()
         out = os.path.join(root, "stacked.tif")
         mask = SkyMask(kind="gradient", line=0.72, gradient=0.08)
         settings = StackSettings(

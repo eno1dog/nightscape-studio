@@ -36,11 +36,13 @@ class HelpTopic:
 HELP: dict[str, HelpTopic] = {
     # ------------------------------------------------------------- workflow
     "stack.mode": HelpTopic(
-        "Stacking type",
-        "Deep sky stacks moving stars; Star trails blends a locked-off sequence.",
-        "Choose Deep sky for Milky Way and nebula frames where the stars should "
-        "stay round. Choose Star trails when the camera stayed on a tripod and "
-        "you want the stars to draw arcs across the frame.",
+        "Scene",
+        "Milky Way keeps the landscape; Deep sky stacks stars only; Star trails blends the sequence.",
+        "Milky Way is the nightscape path: frames are star-aligned and stacked, "
+        "while the landscape is kept sharp from the base frame you choose. Deep "
+        "sky stacks the stars and ignores the foreground, which suits nebulae "
+        "and galaxies. Star trails keeps the camera locked off and blends every "
+        "frame into arcs. The scene also selects a matching Develop preset.",
     ),
     "stack.method": HelpTopic(
         "Stacking method",
@@ -364,9 +366,9 @@ HELP: dict[str, HelpTopic] = {
         "Zoom and pan",
         "Inspect stars at 100% or fit the whole frame.",
         "Scroll to zoom around the pointer, drag to pan, and double-click to "
-        "toggle between fit and 100%. Keyboard: + and - zoom, F fits, Z (or 1) "
-        "shows 100%, and the arrow keys nudge the view. Right-click for the "
-        "same commands without leaving the image.",
+        "recentre and fit the frame again. Keyboard: + and - zoom, F fits, Z "
+        "(or 1) shows 100%, and the arrow keys nudge the view. Right-click for "
+        "the same commands without leaving the image.",
     ),
     "canvas.clipping": HelpTopic(
         "Clipping warning",

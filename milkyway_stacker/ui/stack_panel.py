@@ -42,7 +42,7 @@ from .widgets import (
     small_button,
 )
 
-MODES = {"stars": "Deep sky", "trails": "Star trails"}
+MODES = {"milky": "Milky Way", "stars": "Deep sky", "trails": "Star trails"}
 
 
 def _legacy_model(distortion: str) -> str:
@@ -85,6 +85,12 @@ class StackPanel(QScrollArea):
         reset.clicked.connect(self.reset_requested.emit)
         footer.addWidget(reset)
         footer.addStretch(1)
+        self.cost_label = QLabel("")
+        self.cost_label.setObjectName("hint")
+        self.cost_label.setWordWrap(True)
+        self.cost_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        footer.addWidget(self.cost_label, 1)
         layout.addLayout(footer)
         layout.addStretch(1)
 
@@ -95,7 +101,8 @@ class StackPanel(QScrollArea):
     def _build_stack(self) -> Section:
         section = Section("Stack", "stack.mode")
         self.mode = SegmentedControl(
-            [("stars", "Deep sky"), ("trails", "Star trails")], "stack.mode")
+            [("milky", "Milky Way"), ("stars", "Deep sky"),
+             ("trails", "Star trails")], "stack.mode")
         self.mode.set_key(self.settings.mode)
         section.add(self.mode)
 
@@ -309,13 +316,20 @@ class StackPanel(QScrollArea):
     def _mode_changed(self, mode: str):
         if mode == "trails":
             self.method.set_key("select")
+        elif mode == "milky":
+            # A nightscape is the one scene where the landscape must survive:
+            # default to the freeze method so the ground comes from the
+            # reference frame instead of smearing across the sequence.
+            self.method.set_key("freeze")
+            self.auto_segment.setChecked(True)
         self.settings = self.collect()
         self._update_enabled()
         self.changed.emit()
 
     def _update_enabled(self, *_):
-        mode = self.mode.key() or "stars"
+        mode = self.mode.key() or "milky"
         trails = mode == "trails"
+        milky = mode == "milky"
         method = self.method.key() or "select"
         align_only = method == "align_only"
 
@@ -324,10 +338,14 @@ class StackPanel(QScrollArea):
         for widget in (
             self.trail_blend, self.trail_comet, self.trail_fade,
             self.trail_align, self.gap_fill, self.gap_auto, self.gap_length,
-            self.gap_sensitivity, self.gap_amount, self.auto_segment,
-            self.show_mask,
+            self.gap_sensitivity, self.gap_amount,
         ):
             widget.setVisible(trails)
+        # The sky/ground mask controls belong to any scene that keeps the
+        # landscape: star trails for the sky-only blend, Milky Way for freeze.
+        ground_scene = trails or (milky and method == "freeze")
+        self.auto_segment.setVisible(ground_scene)
+        self.show_mask.setVisible(ground_scene)
         self.trail_tail.setVisible(trails and self.trail_comet.isChecked()
                                    and (self.trail_blend.key() == "lighten"))
         self.trail_fade.setVisible(trails and self.trail_comet.isChecked()
@@ -415,7 +433,7 @@ class StackPanel(QScrollArea):
         self._update_enabled()
 
     def collect(self) -> StackSettings:
-        mode = self.mode.key() or "stars"
+        mode = self.mode.key() or "milky"
         method = self.method.key() or "select"
         trails = mode == "trails"
         if trails:

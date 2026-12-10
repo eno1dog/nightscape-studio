@@ -215,12 +215,6 @@ Ordered by user-visible value per unit of work.
 
 | Item | Why | Notes |
 | --- | --- | --- |
-| Memory/time preflight | StarStaX shows an estimate; a 192-frame 26 MP stack is a 10-minute commitment | Peak RSS is already measured per method; show “≈ 7.4 GB, 3–4 min” in the hint bar or Stack button tooltip |
-| History list | Undo/redo only steps one at a time; Siril exposes the whole stack | Turn the existing `_history` into a clickable list with named steps |
-| 100% region preview in Develop | The develop proxy is capped at 1500 px; judging stars needs 1:1 | Render a crop around the pointer at full resolution on demand |
-| Gallery metadata badges | Users cannot see exposure/ISO/star count without opening the frame report | Overlay a compact quality pill (stars, σ) on each thumbnail |
-| Export estimate | “4656 × 3520 · 16-bit TIFF · ≈ 98 MB” prevents surprises | Needs source dimensions passed to `ExportDialog` |
-| Copy/paste develop settings | Common when comparing two stacks of the same field | Serialize `DevelopSettings` to the clipboard as JSON |
 | Frame report filter | 192 rows are hard to scan after a bad night | “Skipped only” toggle and a text filter |
 
 ### Later
@@ -248,7 +242,72 @@ Ordered by user-visible value per unit of work.
 
 ---
 
-## 6. Reproducing the numbers
+## 6. Full-interface pass (second December 2026)
+
+The earlier pass polished the shell. This pass restructured the workflow around
+the scene and made long jobs legible while they run.
+
+### Scene is the first decision
+
+The Stack inspector now opens with a three-way **Milky Way / Deep sky / Star
+trails** selector. Milky Way is the default: it selects the `freeze` method so
+the landscape comes from the chosen reference frame, and turns on automatic sky
+segmentation. Deep sky stacks stars only; Star trails keeps the camera locked
+off and exposes the trail controls. The scene also chooses the matching Develop
+preset unless the user has already edited the picture. Mode, method, mask and
+the help card all agree on the same model in `config.py`, `pipeline.py`,
+`stack.py`, `ui/stack_panel.py` and `ui/hints.py`.
+
+### Calm under load
+
+- **Live stack preview.** While a full-resolution stack integrates, the pipeline
+  emits a ≤640 px running mean roughly sixteen times. It is decimated before it
+  is resized, so a 60 MP frame costs ~10 ms instead of ~100 ms, and it never
+  copies a full-resolution array across threads. The canvas shows it with
+  “Live preview · stacking” until the finished frame arrives. A per-run token
+  drops stale frames so a late preview cannot overwrite the result.
+- **Status strip.** The action bar is now two rows: commands first, then a
+  full-width status line with the phase message, smoothed ETA, a determinate
+  progress bar and Cancel. The message is never elided while a job runs.
+- **No stutter while moving the pointer.** The cursor read-out has a fixed width
+  and only updates when the integer pixel changes; the canvas repaints on hover
+  only for a real tool (streak brush, crop, colour pick), not in browse mode;
+  and image drawing samples only the visible source rectangle instead of
+  re-scaling the whole photograph on every paint.
+- **Preflight cost.** The Stack footer shows “192 frames · 6000×4000 ·
+  ≈ 7.4 GB · ~5:20 left” before the job starts, using the same working-set
+  model the stack allocates.
+
+### The six open improvements
+
+| Item | What changed |
+| --- | --- |
+| Memory/time preflight | `pipeline.estimate_stack` models peak bytes and run time; shown in the Stack footer and refreshed on every settings change |
+| Clickable history | Undo/redo now sit beside a named history picker (“3 · Exposure · Contrast”) that jumps to any earlier step |
+| 1:1 develop detail | A checkable **1:1 Detail** button renders a full-resolution window under the pointer through the whole develop chain and shows it at actual pixels |
+| Gallery quality badges | After a stack, each thumbnail carries a compact pill such as “★ 214 · σ 63”, in the danger colour when the frame was skipped |
+| Export size estimate | The Export dialog shows “6000 × 4000 · 16-bit TIFF · ≈ 137 MB”, including the frame count for sequences |
+| Copy/paste settings | Edit ▸ Copy/Paste Develop Settings round-trips the whole `DevelopSettings` as indented JSON on the clipboard and records a new history step |
+
+The Develop export button, previously created and hidden, is now the visible
+primary action. The 1:1 detail loupe clears the stored crop (which is normalised
+to the whole frame) and keeps rotation, so the window is honest about what it
+shows.
+
+### Measured after the second pass
+
+- `minimumSizeHint` is **1073 × 529** at the 1080 × 700 minimum; the canvas is
+  507 px wide.
+- 3 controls still lack tooltips (two self-labelled workspace segments and Qt’s
+  internal spin-box line edit); one lacks an accessible name (the same line
+  edit). No label is clipped and neither inspector scrolls horizontally.
+- All 15 test files pass, including new checks for the live-preview callback,
+  the cost estimate, JSON copy/paste and the 1:1 loupe. `pyflakes`,
+  `compileall` and `git diff --check` are clean.
+
+---
+
+## 7. Reproducing the numbers
 
 ```bash
 # structural audit (tooltips, names, clipping, scrollbars)

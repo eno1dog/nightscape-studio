@@ -9,7 +9,15 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QObject, QSize, Qt, QThreadPool, QRunnable, Signal
+from PySide6.QtCore import (
+    QObject,
+    QRectF,
+    QSize,
+    Qt,
+    QThreadPool,
+    QRunnable,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -36,7 +44,7 @@ from PySide6.QtWidgets import (
 
 from ..config import FILTER_IMAGES, IMAGE_EXTENSIONS
 from .help import HelpButton
-from .theme import ACCENT, ACCENT_SOFT, BG, BORDER, MUTED, TEXT_DIM
+from .theme import ACCENT, ACCENT_SOFT, BG, BORDER, DANGER, MUTED, TEXT_DIM
 from .widgets import Pill, small_button
 
 THUMB_W = 226
@@ -126,7 +134,8 @@ def _auto_expose(image: QImage) -> QImage:
         return image
 
 
-def _icon_from_image(image: QImage) -> QIcon:
+def _icon_from_image(image: QImage, badge: str = "",
+                     warn: bool = False) -> QIcon:
     if image.isNull():
         return QIcon()
     image = _auto_expose(image)
@@ -148,6 +157,21 @@ def _icon_from_image(image: QImage) -> QIcon:
     clip.addRoundedRect(0, 0, THUMB_W, THUMB_H, 8, 8)
     painter.setClipPath(clip)
     painter.drawPixmap(0, 0, pix)
+    if badge:
+        font = QFont(painter.font())
+        font.setPointSize(8)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        width = metrics.horizontalAdvance(badge) + 12
+        pill = QRectF(6, THUMB_H - 23, min(width, THUMB_W - 12), 17)
+        painter.setOpacity(0.84)
+        painter.setBrush(QColor(DANGER if warn else BG))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(pill, 8, 8)
+        painter.setOpacity(1.0)
+        painter.setPen(QColor("#ffffff" if warn else ACCENT))
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, badge)
     painter.end()
     return QIcon(rounded)
 
@@ -313,6 +337,8 @@ class FrameGallery(QFrame):
         self._signals = _ThumbSignals(self)
         self._signals.ready.connect(self._thumbnail_ready)
         self._generation = 0
+        self._thumbs: dict[str, QImage] = {}
+        self._badges: dict[str, tuple[str, bool]] = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(11, 9, 11, 9)
@@ -529,9 +555,45 @@ class FrameGallery(QFrame):
         item = self._items.get(path)
         if item is None or not isinstance(image, QImage):
             return
-        icon = _icon_from_image(image)
+        self._thumbs[path] = image
+        self._refresh_icon(path)
+
+    def _refresh_icon(self, path: str):
+        item = self._items.get(path)
+        image = self._thumbs.get(path)
+        if item is None or image is None:
+            return
+        badge, warn = self._badges.get(path, ("", False))
+        icon = _icon_from_image(image, badge=badge, warn=warn)
         if not icon.isNull():
             item.setIcon(icon)
+
+    def set_badges(self, rows: list[dict]):
+        """Overlay the last stack's star count and sky noise on each frame."""
+        self._badges = {}
+        for row in rows or []:
+            try:
+                index = int(row.get("index"))
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= index < len(self._paths)):
+                continue
+            stars = int(row.get("stars") or 0)
+            noise = float(row.get("noise") or 0.0)
+            if not stars and not noise:
+                continue
+            text = f"★ {stars}"
+            if noise:
+                text += f" · σ {noise * 1e4:.0f}"
+            self._badges[self._paths[index]] = (
+                text, row.get("status") != "used")
+        for path in self._paths:
+            self._refresh_icon(path)
+
+    def clear_badges(self):
+        self._badges = {}
+        for path in self._paths:
+            self._refresh_icon(path)
 
     def _decorate(self):
         base = self.base_index()
