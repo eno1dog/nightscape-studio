@@ -925,6 +925,11 @@ class MainWindow(QMainWindow):
         self._hint_timer.start()
 
     def _refresh_hints(self):
+        stats = (self._result.stats or {}) if self._result is not None else {}
+        sky_fraction = 1.0
+        if self._result is not None and self._result.sky_alpha is not None:
+            # Cheap subsample: the hint strip refreshes on every edit.
+            sky_fraction = float(np.mean(self._result.sky_alpha[::8, ::8]))
         hints = collect_hints(
             self.stack_settings,
             self.gallery.count(),
@@ -935,6 +940,9 @@ class MainWindow(QMainWindow):
             self._workspace,
             has_result=(
                 self._result is not None and self._result.image is not None),
+            skipped=int(stats.get("skipped", 0) or 0),
+            total=int(stats.get("frames_total", 0) or 0),
+            sky_fraction=sky_fraction,
         )
         self.hint_bar.set_hints(hints)
         self.stack_panel.set_mask_label(self.mask)

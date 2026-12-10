@@ -365,6 +365,24 @@ def main():
         print("trails preview ok:", stack_stats.get("blend"),
               "gap", stack_stats.get("gap_length"))
 
+        # --------------------------------------------------------- hint rules
+        from milkyway_stacker.ui.hints import collect_hints
+
+        develop = collect_hints(
+            window.stack_settings, 10, 0, 0, window.mask, "", "develop",
+            has_result=True, skipped=3, total=10)
+        assert any("3 of 10" in h.text for h in develop), [h.text for h in develop]
+        develop = collect_hints(
+            window.stack_settings, 10, 0, 0, window.mask, "", "develop",
+            has_result=True, sky_fraction=0.001)
+        assert any("almost no sky" in h.text for h in develop), (
+            [h.text for h in develop])
+        develop = collect_hints(
+            window.stack_settings, 10, 0, 0, window.mask, "", "develop",
+            has_result=True, sky_fraction=0.7)
+        assert not any("almost no sky" in h.text for h in develop)
+        print("hint rules ok")
+
         # ------------------------------------------------- preset follows mode
         window.stack_settings.mode = "stars"
         window._dev_user_edited = False

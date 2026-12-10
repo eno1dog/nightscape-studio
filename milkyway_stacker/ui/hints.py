@@ -24,6 +24,9 @@ def collect_hints(
     output_path: str,
     workspace: str = "stack",
     has_result: bool = False,
+    skipped: int = 0,
+    total: int = 0,
+    sky_fraction: float = 1.0,
 ) -> list[Hint]:
     hints: list[Hint] = []
 
@@ -37,6 +40,19 @@ def collect_hints(
                 "stack finishes.",
                 "add_stars"))
         else:
+            if skipped > 0 and total > 0:
+                hints.append(Hint(
+                    "warn",
+                    f"{skipped} of {total} frames were skipped (too few stars "
+                    "or poor quality), so the stack used the rest. Marking a "
+                    "sky region usually gets them back.",
+                    "edit_mask"))
+            if 0.0 < sky_fraction < 0.02:
+                hints.append(Hint(
+                    "warn",
+                    "Auto sky / foreground found almost no sky. Paint the sky "
+                    "region so the landscape is not stacked as stars.",
+                    "edit_mask"))
             hints.append(Hint(
                 "tip",
                 "The Sky and Foreground targets take separate adjustments, so "
