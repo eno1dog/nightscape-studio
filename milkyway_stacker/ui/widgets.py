@@ -35,6 +35,36 @@ from .help import HelpButton
 from .theme import ACCENT, ACCENT_DARK, ACCENT_SOFT, BG, BORDER, BORDER_SOFT, MUTED, PANEL, PANEL_ALT, TEXT, TEXT_DIM
 
 
+class ElidedLabel(QLabel):
+    """Single-line label that shortens itself instead of clipping mid-word."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__("", parent)
+        self._full = ""
+        self.setFullText(text)
+
+    def setFullText(self, text: str) -> None:  # noqa: N802 - local API
+        self._full = text
+        self.setToolTip(text)
+        self._apply_elide()
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt override
+        self.setFullText(text)
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._apply_elide()
+
+    def _apply_elide(self) -> None:
+        if not self._full:
+            super().setText("")
+            return
+        width = max(0, self.width() - 2)
+        elided = self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideRight, width)
+        super().setText(elided)
+
+
 class _NoWheelSlider(QSlider):
     """Hairline slider that only reacts to the wheel when it has focus.
 
@@ -463,6 +493,7 @@ class SegmentedControl(QWidget):
             button.setCheckable(True)
             button.setProperty("segment", True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setMinimumWidth(button.sizeHint().width())
             button.clicked.connect(lambda _=False, k=key: self._selected(k))
             self._group.addButton(button)
             self._buttons[key] = button
@@ -712,6 +743,15 @@ class HistogramView(QWidget):
         painter.drawRoundedRect(rect, 7, 7)
 
         if not self._data:
+            inner = rect.adjusted(5, 6, -5, -6)
+            painter.setPen(QPen(QColor(BORDER_SOFT), 1))
+            for frac in (0.25, 0.5, 0.75):
+                x = inner.left() + inner.width() * frac
+                painter.drawLine(QPointF(x, inner.top()),
+                                 QPointF(x, inner.bottom()))
+            painter.setPen(QPen(QColor("#26272c"), 1))
+            painter.drawLine(QPointF(inner.left(), inner.bottom()),
+                             QPointF(inner.right(), inner.bottom()))
             painter.setPen(QColor(MUTED))
             font = QFont(self.font())
             font.setPointSize(9)

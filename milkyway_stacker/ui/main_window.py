@@ -61,7 +61,13 @@ from .hints import Hint, collect_hints
 from .mask_editor import edit_mask
 from .stack_panel import StackPanel
 from .theme import ACCENT, MUTED, OK, WARN, brand_pixmap
-from .widgets import HelpButton, Pill, SegmentedControl, small_button
+from .widgets import (
+    ElidedLabel,
+    HelpButton,
+    Pill,
+    SegmentedControl,
+    small_button,
+)
 from .worker import JobWorker, TaskWorker
 
 HINT_ACTIONS = {
@@ -92,7 +98,7 @@ class HintBar(QFrame):
         self.dot.setStyleSheet(
             f"color: {MUTED}; font-size: 9px;")
         self.dot.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-        self.text = QLabel("")
+        self.text = ElidedLabel("")
         self.text.setStyleSheet("font-size: 11px;")
         self.text.setWordWrap(False)
         self.action_button = QPushButton("Fix")
@@ -206,6 +212,12 @@ class MainWindow(QMainWindow):
         self._hint_timer.setSingleShot(True)
         self._hint_timer.setInterval(180)
         self._hint_timer.timeout.connect(self._refresh_hints)
+
+        self._bar_timer = QTimer(self)
+        self._bar_timer.setSingleShot(True)
+        self._bar_timer.setInterval(60)
+        self._bar_timer.timeout.connect(self._update_tool_visibility)
+        self._bar_width = -1
 
         self._build_ui()
         self._build_menus()
@@ -329,6 +341,7 @@ class MainWindow(QMainWindow):
 
         bar = QFrame()
         bar.setObjectName("canvasBar")
+        self.canvas_bar = bar
         row = QHBoxLayout(bar)
         row.setContentsMargins(9, 5, 9, 5)
         row.setSpacing(3)
@@ -355,14 +368,17 @@ class MainWindow(QMainWindow):
         self.zoom_label.setMinimumWidth(38)
         self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row.addWidget(self.zoom_label)
-        row.addWidget(HelpButton("canvas.zoom"))
-        row.addWidget(group_rule())
+        self.zoom_help = HelpButton("canvas.zoom")
+        row.addWidget(self.zoom_help)
+        self.zoom_rule = group_rule()
+        row.addWidget(self.zoom_rule)
 
         self.compare = SegmentedControl(
             [("off", "After"), ("split", "Split"), ("toggle", "Before")],
             "canvas.compare")
         row.addWidget(self.compare)
-        row.addWidget(group_rule())
+        self.compare_rule = group_rule()
+        row.addWidget(self.compare_rule)
 
         self.overlay_button = QPushButton("Sky")
         self.overlay_button.setProperty("flat", True)
@@ -772,20 +788,38 @@ class MainWindow(QMainWindow):
     def _update_tool_visibility(self):
         develop = self._workspace == "develop"
         trails = self.stack_panel.settings.mode == "trails"
-        visible = self.brush_button.isVisible()
-        self.brush_slider.setVisible(visible)
-        self.brush_help.setVisible(visible)
-        if not develop:
-            self.crop_button.setVisible(False)
-            self.crop_help.setVisible(False)
-            self.pick_button.setVisible(False)
-            self.pick_help.setVisible(False)
-        if develop:
-            self.brush_button.setVisible(False)
-            self.brush_help.setVisible(False)
-            self.brush_slider.setVisible(False)
+        has_image = self._result is not None and self._result.image is not None
+        width = self.canvas_bar.width()
+        self._bar_width = width
+        help_action = getattr(self, "help_action", None)
+        show_help = width >= 640 and (
+            help_action is None or help_action.isChecked())
+
+        # Crop, pick and before/after only mean something once a frame exists.
+        show_compare = has_image and width >= 560
+        self.compare.setVisible(show_compare)
+        self.zoom_rule.setVisible(show_compare)
+        self.compare_rule.setVisible(has_image)
+        self.overlay_button.setVisible(has_image)
+        self.overlay_help.setVisible(has_image and show_help)
+        crop = develop and has_image
+        self.crop_button.setVisible(crop)
+        self.crop_help.setVisible(crop and show_help)
+        self.pick_button.setVisible(crop)
+        self.pick_help.setVisible(crop and show_help)
+        self.zoom_help.setVisible(show_help)
+
+        brush = trails and not develop
+        self.brush_button.setVisible(brush)
+        self.brush_help.setVisible(brush and show_help)
+        self.brush_slider.setVisible(brush)
         # The streak tool only makes sense while stacking trails.
-        self.brush_button.setEnabled(trails and not develop and not self._busy)
+        self.brush_button.setEnabled(brush and not self._busy)
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        if hasattr(self, "canvas_bar"):
+            self._bar_timer.start()
 
     # ------------------------------------------------------------------ state
     def _result_detail(self) -> str:
@@ -834,6 +868,7 @@ class MainWindow(QMainWindow):
         self.develop_panel.setEnabled(False)
         self.develop_export_button.setEnabled(False)
         self._update_buttons()
+        self._update_tool_visibility()
 
     def _on_stack_changed(self):
         self.stack_settings = self.stack_panel.collect()
@@ -868,6 +903,7 @@ class MainWindow(QMainWindow):
         self.brush_button.setEnabled(
             not busy and self._workspace == "stack"
             and self.stack_settings.mode == "trails")
+        self._update_tool_visibility()
 
     # ------------------------------------------------------------------ hints
     def _schedule_hints(self):
@@ -1232,6 +1268,7 @@ class MainWindow(QMainWindow):
     def _set_help(self, checked: bool):
         set_help_visible(bool(checked))
         self.help_button.setChecked(bool(checked))
+        self._update_tool_visibility()
 
     # --------------------------------------------------------------- develop
     def _ensure_develop_source(self) -> bool:
