@@ -1,0 +1,876 @@
+"""Star alignment: triangle matching, RANSAC similarity/homography, warping."""
+
+from __future__ import annotations
+
+import itertools
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+try:
+    from scipy.spatial import cKDTree
+except Exception:  # pragma: no cover
+    cKDTree = None
+
+try:
+    from scipy import ndimage
+except Exception:  # pragma: no cover
+    ndimage = None
+
+try:
+    import cv2
+except Exception:  # pragma: no cover
+    cv2 = None
+
+from .imageops import to_float
+
+
+# ---------------------------------------------------------------------------
+# Transform model
+# ---------------------------------------------------------------------------
+@dataclass
+class Alignment:
+    """Maps *reference* pixel coordinates to *source image* pixel coordinates.
+
+    The mapping is ``q = H * D(p)`` where ``D`` is an optional radial
+    distortion term applied in reference coordinates and ``H`` is a
+    homography (similarity transforms are stored as affine homographies).
+    """
+
+    H: np.ndarray = field(default_factory=lambda: np.eye(3, dtype=np.float64))
+    kind: str = "identity"          # identity | similarity | homography
+    k1: float = 0.0
+    cx: float = 0.0
+    cy: float = 0.0
+    rn: float = 1.0
+    inliers: int = 0
+    matches: int = 0
+    rms: float = 0.0
+    success: bool = True
+    note: str = ""
+
+    # ------------------------------------------------------------------ maps
+    def map_xy(self, x: np.ndarray, y: np.ndarray):
+        x = np.asarray(x, np.float64)
+        y = np.asarray(y, np.float64)
+        if self.k1:
+            dx = x - self.cx
+            dy = y - self.cy
+            r2 = (dx * dx + dy * dy) / (self.rn * self.rn)
+            f = 1.0 + self.k1 * r2
+            x = self.cx + dx * f
+            y = self.cy + dy * f
+        if self.kind == "homography":
+            den = self.H[2, 0] * x + self.H[2, 1] * y + self.H[2, 2]
+            ok = np.abs(den) > 1e-9
+            safe = np.where(ok, den, 1.0)
+            sx = (self.H[0, 0] * x + self.H[0, 1] * y + self.H[0, 2]) / safe
+            sy = (self.H[1, 0] * x + self.H[1, 1] * y + self.H[1, 2]) / safe
+        else:
+            sx = self.H[0, 0] * x + self.H[0, 1] * y + self.H[0, 2]
+            sy = self.H[1, 0] * x + self.H[1, 1] * y + self.H[1, 2]
+            ok = np.ones_like(sx, bool)
+        return sx, sy, ok
+
+    def map_points(self, pts: np.ndarray) -> np.ndarray:
+        sx, sy, _ = self.map_xy(pts[:, 0], pts[:, 1])
+        return np.stack([sx, sy], axis=1)
+
+    def scaled(self, f: float) -> "Alignment":
+        """Convert a transform between two resolutions."""
+        S = np.array([[f, 0, 0], [0, f, 0], [0, 0, 1]], np.float64)
+        Sinv = np.array([[1 / f, 0, 0], [0, 1 / f, 0], [0, 0, 1]], np.float64)
+        return Alignment(
+            H=S @ self.H @ Sinv,
+            kind=self.kind,
+            k1=self.k1,
+            cx=self.cx * f,
+            cy=self.cy * f,
+            rn=self.rn * f,
+            inliers=self.inliers,
+            matches=self.matches,
+            rms=self.rms * f,
+            success=self.success,
+            note=self.note,
+        )
+
+    def summary(self) -> str:
+        a = self.H[0, 0]
+        b = self.H[1, 0]
+        scale = math.hypot(a, b)
+        rot = math.degrees(math.atan2(b, a))
+        return (
+            f"{self.kind}, {self.inliers} stars, RMS {self.rms:.2f}px, "
+            f"scale {scale:.4f}, rot {rot:+.2f}°"
+        )
+
+
+def identity_alignment() -> Alignment:
+    return Alignment(kind="identity", note="reference frame")
+
+
+# ---------------------------------------------------------------------------
+# Triangle matching
+# ---------------------------------------------------------------------------
+def _triangles(points: np.ndarray, max_stars: int = 80):
+    pts = np.asarray(points[:max_stars, :2], np.float64)
+    n = len(pts)
+    if n < 3:
+        empty = np.zeros((0, 3), np.int32)
+        return empty, np.zeros((0, 2)), np.zeros((0,))
+    idx = np.array(list(itertools.combinations(range(n), 3)), dtype=np.int32)
+    pa, pb, pc = pts[idx[:, 0]], pts[idx[:, 1]], pts[idx[:, 2]]
+    # side opposite each vertex
+    s0 = np.linalg.norm(pb - pc, axis=1)
+    s1 = np.linalg.norm(pc - pa, axis=1)
+    s2 = np.linalg.norm(pa - pb, axis=1)
+    sides = np.stack([s0, s1, s2], axis=1)
+    order = np.argsort(-sides, axis=1)          # longest first
+    s_sorted = np.take_along_axis(sides, order, axis=1)
+    long_s, mid_s, short_s = s_sorted[:, 0], s_sorted[:, 1], s_sorted[:, 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r1 = short_s / long_s
+        r2 = mid_s / long_s
+    good = (
+        (long_s > 8.0)
+        & (r1 > 0.08)
+        & (r2 > 0.10)
+        & (r2 < 0.985)
+        & np.isfinite(r1)
+        & np.isfinite(r2)
+    )
+    # canonical vertex order = opposite long, mid, short side
+    canon = np.take_along_axis(idx, order, axis=1)
+    inv = np.stack([r1, r2], axis=1)
+    return canon[good], inv[good], long_s[good]
+
+
+def _match_triangles(
+    ref_stars: np.ndarray,
+    img_stars: np.ndarray,
+    max_stars: int = 80,
+    tol: float = 0.002,
+):
+    rc, ri, _ = _triangles(ref_stars, max_stars)
+    ic, ii, _ = _triangles(img_stars, max_stars)
+    if len(rc) == 0 or len(ic) == 0:
+        empty3 = np.zeros((0, 3, 2))
+        empty2 = np.zeros((0, 2))
+        return empty3, empty3, empty2, empty2, 0
+    tree_i = cKDTree(ii)
+    tree_r = cKDTree(ri)
+    d_ri, j = tree_i.query(ri, k=1, distance_upper_bound=tol)
+    d_ir, i = tree_r.query(ii, k=1, distance_upper_bound=tol)
+    pairs = []
+    for a in range(len(ri)):
+        b = int(j[a])
+        if b >= len(ii) or not np.isfinite(d_ri[a]):
+            continue
+        if int(i[b]) == a:
+            pairs.append((a, b))
+    if not pairs:
+        empty3 = np.zeros((0, 3, 2))
+        empty2 = np.zeros((0, 2))
+        return empty3, empty3, empty2, empty2, 0
+    pa = np.array([p[0] for p in pairs], int)
+    pb = np.array([p[1] for p in pairs], int)
+    P3 = ref_stars[rc[pa], :2].astype(np.float64)     # K x 3 x 2
+    Q3 = img_stars[ic[pb], :2].astype(np.float64)
+    P = P3.reshape(-1, 2)
+    Q = Q3.reshape(-1, 2)
+    # Many triangles vote for the same star pair; keep unique coordinate pairs.
+    if len(P):
+        keys = np.round(np.concatenate([P, Q], axis=1), 3)
+        _, first = np.unique(keys, axis=0, return_index=True)
+        P, Q = P[first], Q[first]
+    return P3, Q3, P.astype(np.float64), Q.astype(np.float64), len(P)
+
+
+def _triangle_similarities(P3: np.ndarray, Q3: np.ndarray):
+    """Least-squares similarity for each matched triangle."""
+    if len(P3) == 0:
+        return np.zeros(0, complex), np.zeros(0, complex)
+    pm = P3.mean(axis=1)
+    qm = Q3.mean(axis=1)
+    dp = P3 - pm[:, None, :]
+    dq = Q3 - qm[:, None, :]
+    num = np.sum(
+        (dq[..., 0] + 1j * dq[..., 1]) * (dp[..., 0] - 1j * dp[..., 1]),
+        axis=1,
+    )
+    den = np.sum(dp[..., 0] ** 2 + dp[..., 1] ** 2, axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        a = num / den
+    t = (qm[:, 0] + 1j * qm[:, 1]) - a * (pm[:, 0] + 1j * pm[:, 1])
+    mag = np.abs(a)
+    good = np.isfinite(a) & np.isfinite(t) & (den > 1e-6) & (mag > 0.5) & (mag < 2.0)
+    return a[good], t[good]
+
+
+def _vote_similarity(
+    P3: np.ndarray,
+    Q3: np.ndarray,
+    P: np.ndarray,
+    Q: np.ndarray,
+    tol_px: float,
+):
+    """Deterministic coarse fit: triangle transforms vote for rotation/scale."""
+    a_cand, t_cand = _triangle_similarities(P3, Q3)
+    if len(a_cand) < 3:
+        return None
+    ang = np.angle(a_cand)
+    logscale = np.log(np.abs(a_cand))
+    # rotation/scale histogram (correct triangles form a strong peak)
+    bins = (720, 400)
+    rng = [[-np.pi, np.pi], [-0.7, 0.7]]
+    hist, ang_edges, sc_edges = np.histogram2d(ang, logscale, bins=bins, range=rng)
+    if ndimage is not None:
+        smooth = ndimage.uniform_filter(hist, size=3, mode="nearest")
+    else:
+        smooth = hist
+    k0, k1 = np.unravel_index(int(np.argmax(smooth)), smooth.shape)
+    if smooth[k0, k1] < 2:
+        return None
+    da = (rng[0][1] - rng[0][0]) / bins[0]
+    ds = (rng[1][1] - rng[1][0]) / bins[1]
+    ca = 0.5 * (ang_edges[k0] + ang_edges[k0 + 1])
+    cs = 0.5 * (sc_edges[k1] + sc_edges[k1 + 1])
+    close = (
+        np.abs(np.angle(np.exp(1j * (ang - ca)))) < 3.0 * da
+    ) & (np.abs(logscale - cs) < 3.0 * ds)
+    if close.sum() < 2:
+        return None
+    ang_med = ca + float(np.median(np.angle(np.exp(1j * (ang[close] - ca)))))
+    scale_med = float(np.exp(np.median(logscale[close])))
+    a0 = scale_med * complex(math.cos(ang_med), math.sin(ang_med))
+    t0 = complex(np.median(t_cand[close].real), np.median(t_cand[close].imag))
+
+    # pick point correspondences consistent with the voted transform
+    best = None
+    for _ in range(3):
+        res = np.abs((Q[:, 0] + 1j * Q[:, 1]) - (a0 * (P[:, 0] + 1j * P[:, 1]) + t0))
+        keep = res < max(tol_px * 2.0, 6.0)
+        if keep.sum() < 6:
+            break
+        a, t = _fit_similarity(P[keep], Q[keep])
+        res = np.abs((Q[:, 0] + 1j * Q[:, 1]) - (a * (P[:, 0] + 1j * P[:, 1]) + t))
+        keep = res < tol_px
+        if keep.sum() < 6:
+            break
+        a0, t0 = a, t
+        best = (a, t, keep)
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Model fitting
+# ---------------------------------------------------------------------------
+def _fit_similarity(P: np.ndarray, Q: np.ndarray) -> tuple[complex, complex]:
+    A = np.stack([P[:, 0] + 1j * P[:, 1], np.ones(len(P), np.complex128)], axis=1)
+    coef, *_ = np.linalg.lstsq(A, Q[:, 0] + 1j * Q[:, 1], rcond=None)
+    return complex(coef[0]), complex(coef[1])
+
+
+def _similarity_matrix(a: complex, t: complex) -> np.ndarray:
+    return np.array(
+        [[a.real, -a.imag, t.real], [a.imag, a.real, t.imag], [0, 0, 1]],
+        np.float64,
+    )
+
+
+def _ransac_similarity(
+    P: np.ndarray,
+    Q: np.ndarray,
+    tol: float,
+    iters: int = 3000,
+    rng: np.random.Generator | None = None,
+) -> tuple[complex, complex, np.ndarray]:
+    n = len(P)
+    if n < 2:
+        return 1 + 0j, 0 + 0j, np.zeros(n, bool)
+    rng = rng or np.random.default_rng(12345)
+    Pc = P[:, 0] + 1j * P[:, 1]
+    Qc = Q[:, 0] + 1j * Q[:, 1]
+    best_count = -1
+    best_a, best_t = 1 + 0j, 0 + 0j
+    batch = 256
+    done = 0
+    while done < iters:
+        b = min(batch, iters - done)
+        i = rng.integers(0, n, size=b)
+        j = rng.integers(0, n, size=b)
+        distinct = i != j
+        dp = Pc[i] - Pc[j]
+        dq = Qc[i] - Qc[j]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            a = dq / dp
+            t = Qc[i] - a * Pc[i]
+        mag = np.abs(a)
+        valid = distinct & np.isfinite(a) & (mag > 0.5) & (mag < 2.0)
+        if not np.any(valid):
+            done += b
+            continue
+        a = a[valid]
+        t = t[valid]
+        pred = a[:, None] * Pc[None, :] + t[:, None]       # b x n
+        res = np.abs(pred - Qc[None, :])
+        counts = (res < tol).sum(axis=1)
+        k = int(np.argmax(counts))
+        if counts[k] > best_count:
+            best_count = int(counts[k])
+            best_a, best_t = complex(a[k]), complex(t[k])
+        done += b
+
+    if best_count < 2:
+        return best_a, best_t, np.zeros(n, bool)
+    for _ in range(2):
+        pred = best_a * Pc + best_t
+        inl = np.abs(pred - Qc) < tol
+        if inl.sum() < 2:
+            break
+        best_a, best_t = _fit_similarity(P[inl], Q[inl])
+    pred = best_a * Pc + best_t
+    inl = np.abs(pred - Qc) < tol
+    return best_a, best_t, inl
+
+
+def _fit_radial(
+    P: np.ndarray,
+    Q: np.ndarray,
+    a: complex,
+    t: complex,
+    center: tuple[float, float],
+    rn: float,
+) -> tuple[float, complex, complex, float]:
+    """Fit a single radial distortion coefficient on the reference side.
+
+    Returns ``(k1, a, t, rms)``; ``k1`` is 0 when distortion does not help.
+    """
+    try:
+        from scipy.optimize import least_squares
+    except Exception:  # pragma: no cover
+        return 0.0, 0.0
+
+    cx, cy = center
+    diag = max(rn, 1.0)
+
+    def residual(params):
+        ar, ai, tx, ty, k1 = params
+        aa = ar + 1j * ai
+        dx = P[:, 0] - cx
+        dy = P[:, 1] - cy
+        r2 = (dx * dx + dy * dy) / (rn * rn)
+        f = 1.0 + k1 * r2
+        xd = cx + dx * f
+        yd = cy + dy * f
+        pred = aa * (xd + 1j * yd) + (tx + 1j * ty)
+        d = pred - (Q[:, 0] + 1j * Q[:, 1])
+        return np.concatenate([d.real, d.imag])
+
+    p0 = np.array([a.real, a.imag, t.real, t.imag, 0.0])
+    lo = np.array([-4, -4, -diag * 4, -diag * 4, -0.35])
+    hi = np.array([4, 4, diag * 4, diag * 4, 0.35])
+    try:
+        res = least_squares(residual, p0, bounds=(lo, hi), loss="soft_l1",
+                            f_scale=2.0, max_nfev=120)
+    except Exception:
+        return 0.0, a, t, 0.0
+    ar, ai, tx, ty, k1 = res.x
+    rms0 = float(np.sqrt(np.mean(np.abs(
+        a * (P[:, 0] + 1j * P[:, 1]) + t - (Q[:, 0] + 1j * Q[:, 1])) ** 2)))
+    d = residual(res.x)
+    rms1 = float(np.sqrt(np.mean(d * d)))
+    if rms1 > rms0 * 0.98 or abs(k1) < 1e-5:
+        return 0.0, a, t, rms0
+    return float(k1), complex(ar, ai), complex(tx, ty), rms1
+
+
+def _homography(P: np.ndarray, Q: np.ndarray, tol: float):
+    if cv2 is not None and len(P) >= 4:
+        H, mask = cv2.findHomography(P.reshape(-1, 1, 2), Q.reshape(-1, 1, 2),
+                                     cv2.RANSAC, tol)
+        if H is not None:
+            inl = mask.ravel().astype(bool)
+            if inl.sum() >= 4:
+                H2, _ = cv2.findHomography(P[inl].reshape(-1, 1, 2),
+                                           Q[inl].reshape(-1, 1, 2), 0)
+                if H2 is not None:
+                    H = H2
+            return H.astype(np.float64), inl
+    # DLT + RANSAC fallback
+    rng = np.random.default_rng(7)
+    best = (None, np.zeros(len(P), bool), -1)
+    for _ in range(2000):
+        idx = rng.choice(len(P), 4, replace=False)
+        H = _dlt(P[idx], Q[idx])
+        if H is None:
+            continue
+        mapped = np.stack([
+            (H[0, 0] * P[:, 0] + H[0, 1] * P[:, 1] + H[0, 2]),
+            (H[1, 0] * P[:, 0] + H[1, 1] * P[:, 1] + H[1, 2]),
+        ], 1)
+        den = H[2, 0] * P[:, 0] + H[2, 1] * P[:, 1] + H[2, 2]
+        ok = np.abs(den) > 1e-9
+        mapped = mapped / np.where(ok, den, np.nan)[:, None]
+        res = np.linalg.norm(mapped - Q, axis=1)
+        inl = np.isfinite(res) & (res < tol)
+        if inl.sum() > best[2]:
+            best = (H, inl, int(inl.sum()))
+    if best[0] is None:
+        return None, np.zeros(len(P), bool)
+    H = best[0]
+    if best[1].sum() >= 4:
+        H2 = _dlt(P[best[1]], Q[best[1]])
+        if H2 is not None:
+            H = H2
+    return H, best[1]
+
+
+def _dlt(P: np.ndarray, Q: np.ndarray):
+    rows = []
+    for (x, y), (u, v) in zip(P, Q):
+        rows.append([-x, -y, -1, 0, 0, 0, u * x, u * y, u])
+        rows.append([0, 0, 0, -x, -y, -1, v * x, v * y, v])
+    A = np.asarray(rows, np.float64)
+    try:
+        _, _, vt = np.linalg.svd(A)
+        H = vt[-1].reshape(3, 3)
+    except Exception:
+        return None
+    if abs(H[2, 2]) < 1e-12:
+        return None
+    H = H / H[2, 2]
+    return H
+
+
+# ---------------------------------------------------------------------------
+# Guided matching helpers
+# ---------------------------------------------------------------------------
+def _guided_matches(
+    ref_stars: np.ndarray,
+    img_stars: np.ndarray,
+    al: Alignment,
+    gate: float,
+    ratio: float = 0.65,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Match stars by predicting their positions with a current transform."""
+    pts = ref_stars[:, :2].astype(np.float64)
+    if len(pts) == 0 or len(img_stars) < 2:
+        return np.zeros((0, 2)), np.zeros((0, 2))
+    pred = al.map_points(pts)
+    tree = cKDTree(img_stars[:, :2])
+    dist, idx = tree.query(pred, k=2, distance_upper_bound=gate)
+    good = (
+        np.isfinite(dist[:, 0])
+        & (idx[:, 0] < len(img_stars))
+        & (dist[:, 0] < gate)
+    )
+    # nearest neighbour must be clearly better than the runner-up
+    good &= dist[:, 0] < ratio * np.maximum(dist[:, 1], 1e-6)
+    order = np.argsort(dist[:, 0])
+    seen: set[int] = set()
+    keep: list[int] = []
+    for o in order:
+        if not good[o]:
+            continue
+        j = int(idx[o, 0])
+        if j in seen:
+            continue
+        seen.add(j)
+        keep.append(int(o))
+    if not keep:
+        return np.zeros((0, 2)), np.zeros((0, 2))
+    keep_arr = np.asarray(keep, int)
+    return pts[keep_arr], img_stars[idx[keep_arr, 0], :2].astype(np.float64)
+
+
+def _nearest_spacing(stars: np.ndarray) -> float:
+    pts = stars[:, :2]
+    if len(pts) < 2:
+        return 50.0
+    tree = cKDTree(pts)
+    d, _ = tree.query(pts, k=2)
+    return float(np.median(d[:, 1]))
+
+
+def _support(
+    al: Alignment,
+    ref_stars: np.ndarray,
+    img_stars: np.ndarray,
+    tol: float,
+) -> int:
+    if len(ref_stars) == 0 or len(img_stars) == 0:
+        return 0
+    pred = al.map_points(ref_stars[:, :2])
+    tree = cKDTree(img_stars[:, :2])
+    d, _ = tree.query(pred, k=1, distance_upper_bound=tol)
+    return int(np.sum(np.isfinite(d)))
+
+
+def _residual_rms(al: Alignment, P: np.ndarray, Q: np.ndarray) -> float:
+    if len(P) == 0:
+        return float("inf")
+    mapped = al.map_points(P)
+    r = np.linalg.norm(mapped - Q, axis=1)
+    return float(np.sqrt(np.mean(r * r)))
+
+
+def _central_similarity(
+    ref_stars: np.ndarray,
+    img_stars: np.ndarray,
+    cx: float,
+    cy: float,
+    icx: float,
+    icy: float,
+    rn: float,
+    gate: float,
+):
+    """Estimate a zoom/rotation/translation from near-centre stars only.
+
+    Distortion is weakest at the optical centre, so this estimate is nearly
+    bias-free even when the full frame is strongly distorted.
+    """
+    best = None
+    for frac in (0.25, 0.35, 0.45):
+        rr = np.hypot(ref_stars[:, 0] - cx, ref_stars[:, 1] - cy)
+        ri = np.hypot(img_stars[:, 0] - icx, img_stars[:, 1] - icy)
+        br = ref_stars[rr <= frac * rn]
+        bi = img_stars[ri <= frac * rn]
+        if len(br) < 6 or len(bi) < 6:
+            continue
+        P3, Q3, P, Q, pairs = _match_triangles(br, bi, max_stars=120, tol=0.01)
+        if len(P) < 6:
+            continue
+        voted = _vote_similarity(P3, Q3, P, Q, gate)
+        if voted is None:
+            continue
+        a, t, _inl = voted
+        supp = _support(_similarity_alignment(a, t, cx, cy, rn),
+                        ref_stars, img_stars, gate)
+        if best is None or supp > best[0]:
+            best = (supp, a, t)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _radial_from_center(
+    ref_stars: np.ndarray,
+    img_stars: np.ndarray,
+    a0: complex,
+    t0: complex,
+    cx: float,
+    cy: float,
+    rn: float,
+    gate: float,
+    lo: float = -0.28,
+    hi: float = 0.28,
+    step: float = 0.005,
+):
+    """Search the radial coefficient that explains the most stars."""
+    tree = cKDTree(img_stars[:, :2])
+    best = None
+    for k1 in np.arange(lo, hi + 1e-9, step):
+        al = _similarity_alignment(a0, t0, cx, cy, rn, float(k1))
+        pred = al.map_points(ref_stars[:, :2])
+        d, _ = tree.query(pred, k=1, distance_upper_bound=gate)
+        supp = int(np.sum(np.isfinite(d)))
+        if best is None or supp > best[0]:
+            best = (supp, float(k1))
+    if best is None or best[0] < 8:
+        return None
+    _, k1 = best
+    a, t = a0, t0
+    al = _similarity_alignment(a, t, cx, cy, rn, k1)
+    for _ in range(5):
+        pred = al.map_points(ref_stars[:, :2])
+        d, idx = tree.query(pred, k=1, distance_upper_bound=gate)
+        ok = np.isfinite(d) & (idx < len(img_stars))
+        if ok.sum() < 8:
+            return None
+        k1n, an, tn, _r = _fit_radial(ref_stars[ok, :2], img_stars[idx[ok], :2],
+                                      a, t, (cx, cy), rn)
+        if abs(k1n) < 1e-5:
+            break
+        a, t, k1 = an, tn, k1n
+        al = _similarity_alignment(a, t, cx, cy, rn, k1)
+    if abs(k1) < 1e-5:
+        return None
+    return a, t, k1
+
+
+def _similarity_alignment(a: complex, t: complex, cx: float, cy: float,
+                          rn: float, k1: float = 0.0) -> Alignment:
+    return Alignment(H=_similarity_matrix(a, t), kind="similarity",
+                     k1=k1, cx=cx, cy=cy, rn=rn)
+
+
+# ---------------------------------------------------------------------------
+# Public alignment API
+# ---------------------------------------------------------------------------
+def estimate_alignment(
+    ref_stars: np.ndarray,
+    img_stars: np.ndarray,
+    ref_shape: tuple[int, int],
+    img_shape: tuple[int, int],
+    mode: str = "off",
+    log=None,
+) -> Alignment:
+    """Estimate the reference -> image transform from two star lists."""
+    rh, rw = ref_shape[:2]
+    ih, iw = img_shape[:2]
+    diag = math.hypot(max(rw, iw), max(rh, ih))
+    cx, cy = rw / 2.0, rh / 2.0
+    rn = 0.5 * math.hypot(rw, rh)
+
+    if len(ref_stars) < 6 or len(img_stars) < 6:
+        note = f"too few stars (reference {len(ref_stars)}, image {len(img_stars)})"
+        return Alignment(success=False, note=note)
+
+    # ---- coarse: triangle invariants + deterministic vote -------------------
+    P3 = Q3 = np.zeros((0, 3, 2))
+    P = Q = np.zeros((0, 2))
+    pairs = 0
+    for max_stars, inv_tol in ((80, 0.0015), (120, 0.003)):
+        P3, Q3, P, Q, pairs = _match_triangles(ref_stars, img_stars,
+                                               max_stars=max_stars, tol=inv_tol)
+        if pairs >= 6 and len(P) >= 6:
+            break
+    if len(P) < 6:
+        return Alignment(success=False, note="not enough matching star patterns")
+
+    tol_coarse = max(3.0, 0.0008 * diag)
+    voted = _vote_similarity(P3, Q3, P, Q, tol_coarse)
+    if voted is not None:
+        a, t, inl = voted
+    else:
+        a, t, inl = _ransac_similarity(P, Q, tol=tol_coarse, iters=8000)
+    if inl.sum() < 6:
+        return Alignment(success=False,
+                         note=f"alignment failed ({pairs} triangle matches)")
+
+    # ---- refine: predict, re-match, re-fit ---------------------------------
+    gate_tight = max(4.0, 0.0010 * diag)
+    al = _similarity_alignment(a, t, cx, cy, rn)
+    for _ in range(2):
+        Pg, Qg = _guided_matches(ref_stars, img_stars, al, gate_tight, ratio=0.9)
+        if len(Pg) < 6:
+            break
+        a2, t2, inl2 = _ransac_similarity(Pg, Qg, tol=gate_tight, iters=2500)
+        if inl2.sum() < 6:
+            break
+        a, t = _fit_similarity(Pg[inl2], Qg[inl2])
+        al = _similarity_alignment(a, t, cx, cy, rn)
+
+    Ps, Qs = _guided_matches(ref_stars, img_stars, al, gate_tight, ratio=0.9)
+    support = max(_support(al, ref_stars, img_stars, gate_tight), len(Ps))
+    rms = _residual_rms(al, Ps, Qs)
+    if support < 6:
+        return Alignment(success=False, note="alignment is not reliable")
+
+    kind = "similarity"
+    H = al.H
+    k1 = 0.0
+    spacing = _nearest_spacing(img_stars)
+    gate_wide = max(12.0, min(0.55 * spacing, 0.12 * diag))
+
+    # ---- complex distortion: guided homography -----------------------------
+    if mode == "complex":
+        Pg, Qg = _guided_matches(ref_stars, img_stars, al, gate_wide, ratio=0.55)
+        if len(Pg) >= 10:
+            Hh, _mask = _homography(Pg, Qg, tol=gate_tight)
+            if Hh is not None:
+                alh = Alignment(H=Hh, kind="homography")
+                for _ in range(2):
+                    P2, Q2 = _guided_matches(ref_stars, img_stars, alh,
+                                             gate_tight, ratio=0.9)
+                    if len(P2) < 8:
+                        break
+                    H2, _m = _homography(P2, Q2, tol=gate_tight)
+                    if H2 is None:
+                        break
+                    alh = Alignment(H=H2, kind="homography")
+                supp_h = _support(alh, ref_stars, img_stars, gate_tight)
+                Ph, Qh = _guided_matches(ref_stars, img_stars, alh,
+                                         gate_tight, ratio=0.9)
+                rms_h = _residual_rms(alh, Ph, Qh)
+                det = float(np.linalg.det(Hh[:2, :2]))
+                if supp_h >= max(8, int(0.9 * support)) and 0.1 < abs(det) < 10.0:
+                    H, kind, k1 = alh.H, "homography", 0.0
+                    support, rms = supp_h, rms_h
+
+    # ---- lens distortion: radial coefficient -------------------------------
+    elif mode == "lens":
+        boot = None
+        centre = _central_similarity(ref_stars, img_stars, cx, cy,
+                                     iw / 2.0, ih / 2.0, rn, gate_tight)
+        if centre is not None:
+            boot = _radial_from_center(ref_stars, img_stars,
+                                       centre[0], centre[1],
+                                       cx, cy, rn, gate_tight)
+        if boot is None:
+            # fall back to a broad guided similarity search
+            Pg, Qg = _guided_matches(ref_stars, img_stars, al, gate_wide,
+                                     ratio=0.55)
+            if len(Pg) >= 10:
+                a_g, t_g, _inl = _ransac_similarity(
+                    Pg, Qg, tol=gate_wide, iters=4000)
+                boot = _radial_from_center(ref_stars, img_stars,
+                                           a_g, t_g, cx, cy, rn, gate_tight)
+        if boot is not None:
+            a_boot, t_boot, k1_best = boot
+            alr = _similarity_alignment(a_boot, t_boot, cx, cy, rn, k1_best)
+            for _ in range(3):
+                P2, Q2 = _guided_matches(ref_stars, img_stars, alr,
+                                         gate_tight, ratio=0.9)
+                if len(P2) < 8:
+                    break
+                k1b, a2, t2, _rb = _fit_radial(P2, Q2, a_boot, t_boot,
+                                               (cx, cy), rn)
+                if abs(k1b) < 1e-5:
+                    break
+                a_boot, t_boot, k1_best = a2, t2, k1b
+                alr = _similarity_alignment(a_boot, t_boot, cx, cy, rn, k1_best)
+            supp_r = _support(alr, ref_stars, img_stars, gate_tight)
+            P4, Q4 = _guided_matches(ref_stars, img_stars, alr,
+                                     gate_tight, ratio=0.9)
+            rms_r = _residual_rms(alr, P4, Q4)
+            if k1_best and supp_r >= max(8, int(0.9 * support)):
+                H, k1 = alr.H, k1_best
+                support, rms = supp_r, rms_r
+
+    # ---- sanity checks ------------------------------------------------------
+    scale = math.hypot(H[0, 0], H[1, 0])
+    if kind != "homography" and not (0.75 < scale < 1.35):
+        return Alignment(success=False, note=f"implausible scale {scale:.2f}")
+    if kind == "homography":
+        det = float(np.linalg.det(H[:2, :2]))
+        if not (0.4 < abs(det) < 2.5):
+            return Alignment(success=False, note=f"implausible distortion ({det:.2f})")
+    if not np.all(np.isfinite(H)):
+        return Alignment(success=False, note="invalid transform")
+    required = max(8, int(0.15 * min(len(ref_stars), len(img_stars))))
+    if support < required:
+        return Alignment(
+            success=False,
+            note=f"only {support} stars matched (need {required})",
+        )
+
+    return Alignment(
+        H=H, kind=kind, k1=k1,
+        cx=cx, cy=cy, rn=rn,
+        inliers=int(support), matches=int(pairs), rms=rms, success=True,
+    )
+
+
+def estimate_translation(
+    ref_luma: np.ndarray,
+    img_luma: np.ndarray,
+    max_dim: int = 1200,
+) -> Alignment:
+    """Phase-correlation translation fallback when stars are hard to match."""
+    from .imageops import resize_to_max
+
+    ref, _ = resize_to_max(ref_luma.astype(np.float32), max_dim)
+    img, _ = resize_to_max(img_luma.astype(np.float32), max_dim)
+    h = min(ref.shape[0], img.shape[0])
+    w = min(ref.shape[1], img.shape[1])
+    ref = ref[:h, :w]
+    img = img[:h, :w]
+    if ref.size == 0:
+        return Alignment(success=False, note="empty images for fallback")
+    if cv2 is not None:
+        try:
+            (dx, dy), response = cv2.phaseCorrelate(ref, img)
+        except Exception:
+            return Alignment(success=False, note="phase correlation failed")
+        # phaseCorrelate works on the resized arrays; scale back up
+        sx = ref_luma.shape[1] / ref.shape[1]
+        sy = ref_luma.shape[0] / ref.shape[0]
+        # choose the translation sign that actually reduces difference
+        best = None
+        for sign in (1.0, -1.0):
+            Hs = np.array([[1, 0, sign * dx * sx], [0, 1, sign * dy * sy], [0, 0, 1]])
+            shifted = _shift_image(img, sign * dx, sign * dy)
+            err = float(np.mean(np.abs(shifted - ref)))
+            if best is None or err < best[0]:
+                best = (err, Hs)
+        return Alignment(H=best[1], kind="similarity", inliers=0, rms=best[0],
+                         note="translation fallback (low confidence)")
+    # FFT fallback
+    f_ref = np.fft.rfft2(ref - ref.mean())
+    f_img = np.fft.rfft2(img - img.mean())
+    cross = f_ref * np.conj(f_img)
+    cross /= np.maximum(np.abs(cross), 1e-9)
+    corr = np.fft.irfft2(cross, s=ref.shape)
+    peak = np.unravel_index(np.argmax(corr), corr.shape)
+    dy = peak[0] if peak[0] < h // 2 else peak[0] - h
+    dx = peak[1] if peak[1] < w // 2 else peak[1] - w
+    sx = ref_luma.shape[1] / ref.shape[1]
+    sy = ref_luma.shape[0] / ref.shape[0]
+    H = np.array([[1, 0, -dx * sx], [0, 1, -dy * sy], [0, 0, 1]], np.float64)
+    return Alignment(H=H, kind="similarity", rms=0.0,
+                     note="translation fallback (low confidence)")
+
+
+def _shift_image(img: np.ndarray, dx: float, dy: float) -> np.ndarray:
+    if cv2 is not None:
+        M = np.array([[1, 0, dx], [0, 1, dy]], np.float32)
+        return cv2.warpAffine(img, M, (img.shape[1], img.shape[0]),
+                              flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_REPLICATE)
+    if ndimage is not None:
+        return ndimage.shift(img, (dy, dx), order=1, mode="nearest")
+    return img
+
+
+# ---------------------------------------------------------------------------
+# Warping
+# ---------------------------------------------------------------------------
+def warp_tile(
+    src: np.ndarray,
+    al: Alignment,
+    x0: int,
+    y0: int,
+    w: int,
+    h: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Warp a tile of the reference frame into the source image.
+
+    Returns ``(float32 RGB tile in 0..1, valid_mask)``.
+    """
+    y1 = y0 + h
+    x1 = x0 + w
+    if al.kind == "identity" and al.k1 == 0.0:
+        tile = src[y0:y1, x0:x1]
+        out = to_float(tile)
+        return out, np.ones((h, w), bool)
+
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    xx = xx.astype(np.float32)
+    yy = yy.astype(np.float32)
+    sx, sy, ok = al.map_xy(xx, yy)
+    sh, sw = src.shape[:2]
+    ok = ok & (sx >= 0) & (sx <= sw - 1) & (sy >= 0) & (sy <= sh - 1) & np.isfinite(sx) & np.isfinite(sy)
+    sx = np.nan_to_num(sx, nan=0.0, posinf=0.0, neginf=0.0)
+    sy = np.nan_to_num(sy, nan=0.0, posinf=0.0, neginf=0.0)
+    sx = np.clip(sx, 0, sw - 1).astype(np.float32)
+    sy = np.clip(sy, 0, sh - 1).astype(np.float32)
+
+    if cv2 is not None:
+        warped = cv2.remap(src, sx, sy, cv2.INTER_LINEAR,
+                           borderMode=cv2.BORDER_REPLICATE)
+        out = to_float(warped)
+    elif ndimage is not None:
+        out = np.empty((h, w, 3), np.float32)
+        for c in range(3):
+            out[..., c] = ndimage.map_coordinates(
+                to_float(src[..., c]), [sy, sx], order=1, mode="nearest")
+    else:
+        # nearest-neighbour fallback
+        idx_y = np.clip(np.round(sy).astype(int), 0, sh - 1)
+        idx_x = np.clip(np.round(sx).astype(int), 0, sw - 1)
+        out = to_float(src[idx_y, idx_x])
+    out[~ok] = 0.0
+    return out, ok

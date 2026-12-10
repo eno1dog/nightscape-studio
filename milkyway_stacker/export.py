@@ -1,0 +1,497 @@
+"""Export finished images, frame sequences and time-lapse videos.
+
+The images handed to this module are already display-referred sRGB data in the
+0..1 range.  ``save_image`` optionally re-encodes that data for linear or
+Adobe RGB delivery, but never applies a tone curve of its own.
+
+Video writing pipes raw ``rgb24`` frames to the system ``ffmpeg`` binary so the
+application does not need any Python video dependency.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import subprocess
+from collections.abc import Callable, Iterable
+from itertools import chain
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from .config import COLOR_SPACES
+from .imageops import resize
+
+try:
+    import tifffile
+except Exception:  # pragma: no cover - tifffile is a hard requirement in practice
+    tifffile = None
+
+
+ProgressFn = Callable[[float, str], None]
+CancelFn = Callable[[], bool]
+
+_FORMAT_EXTENSIONS = {
+    "tiff": ".tif",
+    "tiff8": ".tif",
+    "jpeg": ".jpg",
+    "png": ".png",
+}
+
+_IMAGE_SUFFIXES = {".tif", ".tiff", ".jpg", ".jpeg", ".png", ".bmp"}
+
+_CODECS = {
+    "h264": ("libx264", ".mp4"),
+    "hevc": ("libx265", ".mp4"),
+    "prores": ("prores_ks", ".mov"),
+}
+
+_RESOLUTIONS = {"4k": 3840, "1080p": 1920, "720p": 1280}
+
+_VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".avi", ".mkv"}
+
+
+class ExportError(RuntimeError):
+    """Raised when an export cannot be completed."""
+
+
+# ------------------------------------------------------------------ helpers
+def _known_format(fmt: str) -> str:
+    fmt = (fmt or "").lower()
+    if fmt not in _FORMAT_EXTENSIONS:
+        raise ExportError(f"Unknown export format: {fmt!r}")
+    return fmt
+
+
+def _format_suffixes(fmt: str) -> set[str]:
+    if fmt in ("tiff", "tiff8"):
+        return {".tif", ".tiff"}
+    if fmt == "jpeg":
+        return {".jpg", ".jpeg"}
+    return {".png"}
+
+
+def ensure_extension(path: str, fmt: str) -> str:
+    """Return ``path`` with the extension that belongs to ``fmt``.
+
+    A recognised image extension that does not match the requested format is
+    replaced.  Paths without an extension get one appended.
+    """
+    fmt = _known_format(fmt)
+    suffix = _FORMAT_EXTENSIONS[fmt]
+    root, current = os.path.splitext(path)
+    low = current.lower()
+    if low in _format_suffixes(fmt):
+        return path
+    if low in _IMAGE_SUFFIXES:
+        return root + suffix
+    return path + suffix
+
+
+def _to_display_float(image: Any) -> np.ndarray:
+    arr = np.asarray(image)
+    if arr.ndim == 2:
+        arr = np.repeat(arr[..., None], 3, axis=2)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ExportError("An image must be an HxWx3 RGB array.")
+    arr = arr[..., :3]
+    if arr.dtype == np.uint8:
+        return arr.astype(np.float32) * (1.0 / 255.0)
+    if arr.dtype == np.uint16:
+        return arr.astype(np.float32) * (1.0 / 65535.0)
+    if np.issubdtype(arr.dtype, np.floating):
+        return np.clip(arr.astype(np.float32, copy=False), 0.0, 1.0)
+    raise ExportError(f"Unsupported image dtype: {arr.dtype}")
+
+
+def _srgb_to_linear(x: np.ndarray) -> np.ndarray:
+    x = np.clip(x, 0.0, 1.0).astype(np.float32, copy=False)
+    low = x / 12.92
+    high = np.power((x + 0.055) / 1.055, 2.4)
+    return np.where(x <= 0.04045, low, high).astype(np.float32)
+
+
+def _encode_for_space(image: np.ndarray, space: str) -> np.ndarray:
+    """Display sRGB 0..1 -> the requested output encoding."""
+    if space not in COLOR_SPACES:
+        raise ExportError(f"Unknown colour space: {space!r}")
+    if space == "srgb":
+        return np.clip(image, 0.0, 1.0)
+    linear = _srgb_to_linear(image)
+    if space == "linear":
+        return linear
+    return np.power(linear, 1.0 / 2.19921875).astype(np.float32)
+
+
+def _to_u8(image: np.ndarray) -> np.ndarray:
+    return np.clip(image * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+
+def _to_u16(image: np.ndarray) -> np.ndarray:
+    return np.clip(image * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
+
+
+def _make_parent(path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+
+
+def _progress(progress: ProgressFn | None, frac: float, message: str) -> None:
+    if progress is not None:
+        progress(max(0.0, min(1.0, float(frac))), message)
+
+
+# --------------------------------------------------------------- single file
+def save_image(
+    display: Any,
+    path: str,
+    fmt: str = "tiff",
+    quality: int = 95,
+    color_space: str = "srgb",
+    metadata: str = "",
+    resize_percent: int = 100,
+) -> str:
+    """Save one display-referred sRGB image and return the final path."""
+    fmt = _known_format(fmt)
+    if color_space not in COLOR_SPACES:
+        raise ExportError(f"Unknown colour space: {color_space!r}")
+
+    image = _to_display_float(display)
+    percent = float(resize_percent)
+    if percent <= 0:
+        raise ExportError("resize_percent must be greater than zero.")
+    if abs(percent - 100.0) > 1e-9:
+        width = max(1, int(round(image.shape[1] * percent / 100.0)))
+        height = max(1, int(round(image.shape[0] * percent / 100.0)))
+        image = resize(image, width, height, area=True)
+
+    encoded = _encode_for_space(image, color_space)
+    path = ensure_extension(path, fmt)
+    _make_parent(path)
+
+    if fmt == "tiff":
+        data = _to_u16(encoded)
+        if tifffile is not None:
+            tifffile.imwrite(
+                path,
+                np.ascontiguousarray(data),
+                photometric="rgb",
+                resolution=(300, 300),
+                description=metadata,
+            )
+        else:  # pragma: no cover - fallback for a minimal install
+            Image.fromarray(data).save(path, compression="tiff_deflate")
+        return path
+
+    if fmt == "tiff8":
+        Image.fromarray(_to_u8(encoded)).save(path, compression="tiff_deflate")
+        return path
+
+    rgb8 = np.ascontiguousarray(_to_u8(encoded))
+    image_out = Image.fromarray(rgb8)
+    if fmt == "jpeg":
+        exif = image_out.getexif()
+        if metadata:
+            exif[0x010E] = metadata  # ImageDescription
+        image_out.save(
+            path,
+            quality=int(max(1, min(100, quality))),
+            subsampling=0,
+            exif=exif,
+            dpi=(300, 300),
+        )
+        return path
+
+    # PNG
+    image_out.save(path, optimize=True)
+    return path
+
+
+# ----------------------------------------------------------------- sequence
+def _sequence_fraction(index: int, total: int | None) -> float:
+    if total:
+        return min(1.0, index / float(total))
+    return 1.0 - math.exp(-index / 25.0)
+
+
+def save_sequence(
+    frames: Iterable[Any],
+    folder: str,
+    fmt: str = "tiff",
+    prefix: str = "Nightscape",
+    quality: int = 95,
+    color_space: str = "srgb",
+    metadata: str = "",
+    progress: ProgressFn | None = None,
+    cancel: CancelFn | None = None,
+) -> list[str]:
+    """Write numbered frames (``prefix_00001.ext``) into ``folder``."""
+    fmt = _known_format(fmt)
+    os.makedirs(folder, exist_ok=True)
+
+    try:
+        total: int | None = len(frames)  # type: ignore[arg-type]
+    except TypeError:
+        total = None
+
+    paths: list[str] = []
+    _progress(progress, 0.0, "Exporting frames…")
+    for index, frame in enumerate(frames, start=1):
+        if cancel is not None and cancel():
+            raise InterruptedError("Export cancelled.")
+        target = os.path.join(folder, f"{prefix}_{index:05d}")
+        paths.append(
+            save_image(
+                frame,
+                target,
+                fmt=fmt,
+                quality=quality,
+                color_space=color_space,
+                metadata=metadata,
+            )
+        )
+        _progress(
+            progress,
+            _sequence_fraction(index, total),
+            f"Saving frame {index}" + (f" of {total}" if total else ""),
+        )
+    _progress(progress, 1.0, f"Exported {len(paths)} frames.")
+    return paths
+
+
+# -------------------------------------------------------------------- video
+def ffmpeg_path() -> str | None:
+    """Return the path of the system ffmpeg binary, if one is installed."""
+    return shutil.which("ffmpeg")
+
+
+def video_available() -> bool:
+    return ffmpeg_path() is not None
+
+
+def _video_path(path: str, codec: str) -> str:
+    suffix = _CODECS[codec][1]
+    root, current = os.path.splitext(path)
+    if not current:
+        return path + suffix
+    if current.lower() in _VIDEO_SUFFIXES:
+        return root + suffix
+    return path + suffix
+
+
+def _frame_to_u8(frame: Any) -> np.ndarray:
+    arr = np.asarray(frame)
+    if arr.ndim == 2:
+        arr = np.repeat(arr[..., None], 3, axis=2)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ExportError("Every video frame must be an HxWx3 RGB array.")
+    arr = arr[..., :3]
+    if arr.dtype == np.uint8:
+        return np.ascontiguousarray(arr)
+    if np.issubdtype(arr.dtype, np.floating):
+        data = np.clip(arr, 0.0, 1.0) * 255.0 + 0.5
+    elif arr.dtype == np.uint16:
+        data = arr.astype(np.float32) * (255.0 / 65535.0) + 0.5
+    elif np.issubdtype(arr.dtype, np.integer):
+        max_value = float(np.iinfo(arr.dtype).max)
+        data = arr.astype(np.float32) * (255.0 / max_value) + 0.5
+    else:
+        raise ExportError(f"Unsupported video frame dtype: {arr.dtype}")
+    return np.ascontiguousarray(np.clip(data, 0, 255).astype(np.uint8))
+
+
+def _target_size(width: int, height: int, resolution: str, even: bool) -> tuple[int, int]:
+    key = (resolution or "original").lower()
+    if key not in ("original", *_RESOLUTIONS):
+        raise ExportError(f"Unknown video resolution: {resolution!r}")
+    scale = 1.0
+    if key != "original":
+        longest = max(width, height)
+        if longest > 0:
+            scale = min(1.0, _RESOLUTIONS[key] / float(longest))
+    out_w = max(1, int(round(width * scale)))
+    out_h = max(1, int(round(height * scale)))
+    if even:
+        out_w = max(2, out_w - out_w % 2)
+        out_h = max(2, out_h - out_h % 2)
+    return out_w, out_h
+
+
+def _crf_for_quality(quality: int) -> int:
+    q = max(1, min(100, int(quality)))
+    return int(round(16.0 + (100.0 - q) * (14.0 / 99.0)))
+
+
+def _close_stdin(process: subprocess.Popen) -> None:
+    if process.stdin is None:
+        return
+    try:
+        process.stdin.close()
+    except Exception:
+        pass
+
+
+def _read_stderr(process: subprocess.Popen) -> str:
+    if process.stderr is None:
+        return ""
+    try:
+        return process.stderr.read().decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+
+def _terminate(process: subprocess.Popen) -> str:
+    """Stop ffmpeg cleanly, wait for it, and return whatever it printed."""
+    _close_stdin(process)
+    if process.poll() is None:
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                pass
+        except Exception:
+            pass
+    return _read_stderr(process)
+
+
+def _remove(path: str) -> None:
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def encode_video(
+    frames: Iterable[Any],
+    path: str,
+    fps: int = 30,
+    codec: str = "h264",
+    resolution: str = "original",
+    quality: int = 95,
+    progress: ProgressFn | None = None,
+    cancel: CancelFn | None = None,
+) -> str:
+    """Encode RGB frames to a video with the system ffmpeg binary."""
+    codec = (codec or "").lower()
+    if codec not in _CODECS:
+        raise ExportError(f"Unknown video codec: {codec!r}")
+    executable = ffmpeg_path()
+    if executable is None:
+        raise ExportError(
+            "ffmpeg was not found. Install ffmpeg (for example with "
+            "`brew install ffmpeg`) to export videos."
+        )
+    if int(fps) <= 0:
+        raise ExportError("fps must be greater than zero.")
+
+    iterator = iter(frames)
+    try:
+        first = next(iterator)
+    except StopIteration:
+        raise ExportError("No frames to encode.") from None
+    first8 = _frame_to_u8(first)
+
+    try:
+        total: int | None = len(frames)  # type: ignore[arg-type]
+    except TypeError:
+        total = None
+
+    encoder, _ = _CODECS[codec]
+    even = codec in ("h264", "hevc")
+    width, height = _target_size(first8.shape[1], first8.shape[0], resolution, even)
+    path = _video_path(path, codec)
+    _make_parent(path)
+    _progress(progress, 0.0, "Starting video encoder…")
+
+    command = [
+        executable,
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(int(fps)),
+        "-i",
+        "-",
+        "-an",
+        "-c:v",
+        encoder,
+    ]
+    if codec == "prores":
+        command += ["-profile:v", "3", "-pix_fmt", "yuv422p10le"]
+    else:
+        command += ["-crf", str(_crf_for_quality(quality))]
+        command += ["-pix_fmt", "yuv420p", "-preset", "medium"]
+        if codec == "hevc":
+            command += ["-tag:v", "hvc1"]
+    command += ["-movflags", "+faststart", path]
+
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    done = 0
+    try:
+        for frame in chain((first,), iterator):
+            if cancel is not None and cancel():
+                raise InterruptedError("Export cancelled.")
+            data = _frame_to_u8(frame)
+            if data.shape[1] != width or data.shape[0] != height:
+                data = _frame_to_u8(resize(data, width, height, area=True))
+            process.stdin.write(data.tobytes())  # type: ignore[union-attr]
+            done += 1
+            _progress(
+                progress,
+                _sequence_fraction(done, total),
+                f"Encoding frame {done}" + (f" of {total}" if total else ""),
+            )
+    except InterruptedError:
+        _terminate(process)
+        _remove(path)
+        raise
+    except BrokenPipeError:
+        _close_stdin(process)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        error = _read_stderr(process)
+        _remove(path)
+        raise ExportError(
+            "ffmpeg stopped while encoding" + (f": {error}" if error else ".")
+        ) from None
+    except ExportError:
+        _terminate(process)
+        _remove(path)
+        raise
+    except Exception:
+        _terminate(process)
+        _remove(path)
+        raise
+
+    _close_stdin(process)
+    error = _read_stderr(process)
+    code = process.wait()
+    if code != 0:
+        _remove(path)
+        detail = error or f"exit code {code}"
+        raise ExportError(f"ffmpeg failed: {detail}")
+
+    _progress(progress, 1.0, "Video export complete.")
+    return path

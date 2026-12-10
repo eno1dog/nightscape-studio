@@ -1,0 +1,385 @@
+"""Offscreen GUI tests for Nightscape Studio.
+
+Run with:  QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_ui.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import numpy as np
+import tifffile
+from PIL import Image
+
+from PySide6.QtWidgets import QApplication, QDialog
+
+import milkyway_stacker.ui.main_window as mw
+from milkyway_stacker.config import ExportSettings
+from milkyway_stacker.mask import SkyMask
+from milkyway_stacker.recipe import Recipe, RecipeError
+from milkyway_stacker.ui.help import help_visible
+from milkyway_stacker.ui.main_window import MainWindow
+from milkyway_stacker.ui.mask_editor import MaskEditorDialog
+from milkyway_stacker.ui.theme import apply_theme
+from tests.test_pipeline import make_dataset
+
+
+def pick(field, key: str):
+    """Choose a combo option the way a user does (emits changed)."""
+    field.combo.setCurrentIndex(field.combo.findData(key))
+
+
+def choose(segment, key: str):
+    segment._buttons[key].click()
+
+
+def spin(app, seconds: float = 0.05):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        app.processEvents()
+
+
+def wait_for_worker(app, window, timeout=300.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        app.processEvents()
+        if window._worker is None:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def wait_for_task(app, window, timeout=300.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        app.processEvents()
+        if window._task is None:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class FakeExportDialog:
+    """Stand-in for the modal Export dialog used by the window."""
+
+    last_settings: ExportSettings | None = None
+
+    def __init__(self, settings, default_path, parent=None):
+        self._settings = ExportSettings(**settings.to_dict())
+        self._path = default_path
+        FakeExportDialog.last_settings = self._settings
+
+    def exec(self):
+        return QDialog.DialogCode.Accepted
+
+    def settings(self):
+        return self._settings
+
+    def path(self):
+        return self._path
+
+
+def export_with(window, app, settings: ExportSettings, path: str) -> bool:
+    old_dialog = mw.ExportDialog
+
+    def factory(_settings, _default_path, _parent=None):
+        dialog = FakeExportDialog(_settings, path)
+        dialog._settings = settings
+        return dialog
+
+    mw.ExportDialog = factory
+    try:
+        window._export()
+        return wait_for_task(app, window)
+    finally:
+        mw.ExportDialog = old_dialog
+
+
+def main():
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+
+    with tempfile.TemporaryDirectory() as root:
+        paths, darks, flats = make_dataset(root)
+        window = MainWindow()
+        window.show()
+        spin(app, 0.1)
+
+        # ------------------------------------------------------------- gallery
+        window.gallery.add_paths(paths)
+        window.dark_panel.add_paths(darks)
+        window.flat_panel.add_paths(flats)
+        spin(app)
+        assert window.gallery.count() == 6
+        assert window.dark_panel.count() == 4
+        assert window.flat_panel.count() == 3
+        # duplicates are ignored
+        window.gallery.add_paths(paths[:2])
+        assert window.gallery.count() == 6
+        window.gallery.set_base_index(3)
+        assert window._base_index() == 3
+        window.gallery.set_base_index(-1)
+        assert window._base_index() < 0
+        print("gallery ok")
+
+        # ------------------------------------------------------- stack options
+        panel = window.stack_panel
+        assert window.stack_settings.mode == "stars"
+        pick(panel.method, "freeze")
+        assert window.stack_panel.collect().method == "freeze"
+        pick(panel.distortion, "complex")
+        assert window.stack_panel.collect().distortion == "complex"
+        pick(panel.lp, "uneven")
+        panel.lp_strength.set_value(60)
+        assert abs(window.stack_panel.collect().light_pollution_strength - 0.6) < 1e-6
+        panel.enhance_stars.setChecked(True)
+        panel.enhance_amount.set_value(35)
+        assert round(window.stack_panel.collect().enhance_strength, 2) == 0.35
+
+        # align-only disables enhancement controls
+        pick(panel.method, "align_only")
+        spin(app)
+        assert not panel.auto_brightness.isEnabled()
+        assert not panel.enhance_stars.isEnabled()
+        assert not panel.timelapse.isEnabled()
+
+        # trails hide the star-stack controls and show trail controls
+        choose(panel.mode, "trails")
+        spin(app)
+        assert window.stack_panel.collect().mode == "trails"
+        assert window.stack_panel.collect().method == "select"
+        assert panel.method.isVisible() is False
+        assert panel.lp.isVisible() is False
+        assert panel.trail_blend.isVisible()
+        assert window.brush_button.isVisible()
+        assert window.brush_button.isEnabled()
+        panel.gap_fill.setChecked(True)
+        assert panel.gap_sensitivity.isEnabled()
+
+        choose(panel.mode, "stars")
+        spin(app)
+        assert panel.method.isEnabled()
+        assert panel.lp.isEnabled()
+        assert panel.auto_brightness.isEnabled()
+        print("stack panel ok")
+
+        # --------------------------------------------------------- mask editor
+        window._load_base_preview(force=True)
+        image = window._base_preview_display()
+        assert image is not None and image.dtype == np.uint8
+        dialog = MaskEditorDialog(image, SkyMask())
+        dialog.radio_boundary.setChecked(True)
+        dialog.line_slider.setValue(72)
+        dialog.grad_slider.setValue(9)
+        gradient = dialog.mask()
+        assert gradient.kind == "gradient"
+        assert abs(gradient.line - 0.72) < 0.011
+        assert abs(gradient.gradient - 0.09) < 0.011
+
+        dialog.radio_brush.setChecked(True)
+        dialog.size_slider.setValue(32)
+        h, w = dialog.canvas.img_h, dialog.canvas.img_w
+        dialog.canvas._paint_circle(w * 0.5, h * 0.5, False)
+        brush = dialog.mask()
+        assert brush.kind == "irregular"
+        assert brush.small.shape == (h, w)
+        assert brush.small.min() == 0 and brush.small.max() == 255
+        assert 0.9 < float((brush.small > 127).mean()) < 1.0
+        dialog.canvas._paint_circle(w * 0.5, h * 0.5, True)
+        restored = dialog.mask()
+        assert float((restored.small > 127).mean()) > 0.999
+        dialog.close()
+        window.mask = brush
+        window._refresh_hints()
+        assert window.stack_panel.mask_label.text() == brush.label()
+        print("mask editor ok")
+
+        # ------------------------------------------------------------- preview
+        assert window.canvas.has_image() is False or window._result is None
+        window._start(preview=True)
+        assert window._worker is not None
+        assert window.cancel_button.isVisible()
+        assert not window.stack_button.isEnabled()
+        assert wait_for_worker(app, window), "preview timed out"
+        assert window.canvas.has_image()
+        assert window.cancel_button.isVisible() is False
+        assert window.progress.value() == 1000
+        assert window._result is not None
+        assert window._result.output_paths == []
+        assert window._result.image is not None
+        assert window._result.stats.get("preview") is True
+        print("preview ok:", window.status_label.text())
+
+        # --------------------------------------------------------- full stack
+        # Keep the run fast and deterministic for the UI test.
+        pick(panel.lp, "off")
+        window.stack_panel.auto_brightness.setChecked(True)
+        window._start(preview=False)
+        assert wait_for_worker(app, window), "full stack timed out"
+        assert window._result is not None
+        assert window._result.output_paths == []
+        assert window._result.image is not None
+        assert window._result.stats.get("preview") is False
+        assert window._result.image.shape == (600, 800, 3)
+        assert window._workspace == "develop"
+        assert window.develop_panel.isEnabled()
+        assert window._dev_linear is not None
+        assert window._history and window._history_index == 0
+        assert window.canvas.has_image()
+        print("full stack ok:", window._result.image.shape)
+
+        # ------------------------------------------------------------ develop
+        before = window.develop_panel.collect().adjustments("whole").exposure
+        exposure = window.develop_panel._sliders["exposure"]
+        exposure.slider.setValue(exposure._to_slider(2.0))
+        spin(app, 0.35)
+        after = window.develop_panel.collect().adjustments("whole").exposure
+        assert abs(after - 2.0) < 0.051 and before != after
+        assert abs(window.develop_settings.adjustments("whole").exposure - 2.0) < 0.051
+        assert window.develop_panel.histogram._data
+        window._undo_develop()
+        assert abs(window.develop_panel.collect().adjustments("whole").exposure - 2.0) >= 0.051
+        window._redo_develop()
+        assert abs(window.develop_panel.collect().adjustments("whole").exposure - 2.0) < 0.051
+
+        choose(window.compare, "split")
+        spin(app)
+        assert window.canvas.compare_mode() == "split"
+        choose(window.compare, "off")
+        spin(app)
+        assert window.canvas.compare_mode() == "off"
+
+        window.overlay_button.setChecked(True)
+        window._update_overlay()
+        assert window.canvas.show_overlay()
+        window.overlay_button.setChecked(False)
+        window._update_overlay()
+        assert window.canvas.show_overlay() is False
+
+        window._neutralize_sky()
+        spin(app, 0.25)
+        window._reset_develop()
+        spin(app, 0.25)
+        print("develop ok")
+
+        # ------------------------------------------------------- recipe io
+        recipe = Recipe(
+            star_paths=window.gallery.paths(),
+            dark_paths=window.dark_panel.paths(),
+            flat_paths=window.flat_panel.paths(),
+            base_index=2,
+            mask=window.mask,
+            stack=window.stack_panel.collect(),
+            develop=window.develop_panel.collect(),
+            export=window.export_settings,
+        )
+        recipe_path = os.path.join(root, "session.nsp")
+        saved = recipe.save(recipe_path)
+        assert saved.endswith(".nsp") and os.path.isfile(saved)
+        loaded = Recipe.load(saved)
+        assert loaded.base_index == 2
+        assert loaded.mask.kind == "irregular"
+        assert loaded.stack.mode == recipe.stack.mode
+        assert loaded.develop.part in ("whole", "sky", "foreground")
+        legacy = os.path.join(root, "legacy.mws.json")
+        payload = loaded.to_dict()
+        payload.pop("stack")
+        payload["settings"] = recipe.stack.to_dict()
+        payload["version"] = 1
+        import json
+        with open(legacy, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        legacy_recipe = Recipe.load(legacy)
+        assert legacy_recipe.stack.method == recipe.stack.method
+        try:
+            Recipe.from_dict({"star_paths": [], "version": 2, "stack": "bad"})
+        except RecipeError:
+            pass
+        print("recipe ok")
+
+        # -------------------------------------------------------- export image
+        image_path = os.path.join(root, "exported.png")
+        settings = ExportSettings(kind="image", format="png", resize=100,
+                                  apply_develop=True)
+        assert export_with(window, app, settings, image_path)
+        assert os.path.isfile(image_path)
+        with Image.open(image_path) as im:
+            assert im.size == (800, 600)
+        print("export image ok")
+
+        # ----------------------------------------------------- export sequence
+        window.gallery.set_paths(paths[:2])
+        spin(app)
+        sequence_dir = os.path.join(root, "sequence")
+        settings = ExportSettings(kind="sequence", format="jpeg", quality=90,
+                                  apply_develop=True)
+        assert export_with(window, app, settings, sequence_dir)
+        files = sorted(f for f in os.listdir(sequence_dir)
+                       if f.lower().endswith(".jpg"))
+        assert len(files) == 2, files
+        print("export sequence ok")
+
+        # ------------------------------------------------------ PNG via gallery
+        window.gallery.set_paths(paths)
+        spin(app)
+        png_path = os.path.join(root, "ui_input.png")
+        Image.fromarray(
+            (tifffile.imread(paths[0]) / 257).astype(np.uint8)).save(png_path)
+        window.gallery.set_paths([png_path])
+        spin(app)
+        assert window.gallery.count() == 1
+        assert window.gallery.paths() == [png_path]
+        window._start(preview=True)
+        assert wait_for_worker(app, window), "PNG preview timed out"
+        assert window.canvas.has_image()
+        print("png via gallery ok")
+
+        # -------------------------------------------------------- trails flow
+        window._show_workspace("stack")
+        window.gallery.set_paths(paths)
+        spin(app)
+        window.mask = SkyMask()
+        panel = window.stack_panel
+        choose(panel.mode, "trails")
+        panel.trail_align.setChecked(False)
+        panel.gap_fill.setChecked(True)
+        panel.gap_auto.setChecked(True)
+        panel.auto_segment.setChecked(True)
+        spin(app)
+        assert panel.trail_blend.isVisible()
+        window._start(preview=True)
+        assert wait_for_worker(app, window), "trails preview timed out"
+        assert window._result is not None
+        assert window._result.sky_alpha is not None
+        stack_stats = window._result.stats.get("stack", {})
+        assert stack_stats.get("blend") == panel.collect().trail_blend
+        assert "gap_length" in stack_stats
+        assert window._result.stats.get("preview") is True
+        print("trails preview ok:", stack_stats.get("blend"),
+              "gap", stack_stats.get("gap_length"))
+
+        # ------------------------------------------------------------ help ui
+        assert help_visible() is True
+        window.help_button.setChecked(False)
+        assert help_visible() is False
+        window.help_button.setChecked(True)
+        assert help_visible() is True
+        window._quick_start  # menu action exists
+        print("help toggle ok")
+
+        # ------------------------------------------------------------ cleanup
+        window.close()
+        spin(app, 0.1)
+
+    print("\nALL UI TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

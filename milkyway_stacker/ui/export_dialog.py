@@ -1,0 +1,282 @@
+"""Export dialog for stills, image sequences and movies."""
+
+from __future__ import annotations
+
+import os
+
+from PySide6.QtWidgets import (
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..config import COLOR_SPACES, ExportSettings, OUTPUT_FORMATS
+from ..export import ensure_extension, video_available
+from .help import HelpButton
+from .theme import DANGER, TEXT_DIM
+from .widgets import ComboField, Divider, SegmentedControl, SliderField, ToggleField
+
+
+CODECS = {"h264": "H.264", "hevc": "HEVC", "prores": "ProRes"}
+RESOLUTIONS = {"original": "Original", "4k": "4K", "1080p": "1080p", "720p": "720p"}
+
+
+class ExportDialog(QDialog):
+    def __init__(self, settings: ExportSettings | None = None,
+                 default_path: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Export")
+        self.setModal(True)
+        self.setMinimumWidth(500)
+        self._settings = settings or ExportSettings()
+        self._path = default_path
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(22, 20, 22, 18)
+        outer.setSpacing(14)
+
+        title = QLabel("Export")
+        title.setObjectName("title")
+        outer.addWidget(title)
+        subtitle = QLabel(
+            "Write the finished frame, a numbered still sequence, or a movie.")
+        subtitle.setObjectName("subtitle")
+        subtitle.setWordWrap(True)
+        outer.addWidget(subtitle)
+
+        card = QFrame()
+        card.setObjectName("card")
+        body = QVBoxLayout(card)
+        body.setContentsMargins(14, 12, 14, 14)
+        body.setSpacing(11)
+
+        self.kind = SegmentedControl(
+            [("image", "Image"), ("sequence", "Sequence"), ("video", "Video")],
+            "export.kind")
+        body.addWidget(self.kind)
+
+        self.format = ComboField("Format", "export.format", OUTPUT_FORMATS)
+        body.addWidget(self.format)
+        self.quality = SliderField(
+            "Quality", "export.quality", 1, 100, self._settings.quality,
+            step=1, default=95)
+        body.addWidget(self.quality)
+        self.resize = SliderField(
+            "Resize", "export.resize", 10, 100, self._settings.resize,
+            step=1, default=100, suffix="%")
+        body.addWidget(self.resize)
+        self.color = ComboField("Colour", "export.color", COLOR_SPACES)
+        body.addWidget(self.color)
+
+        self.codec = ComboField("Codec", "export.codec", CODECS)
+        body.addWidget(self.codec)
+        self.resolution = ComboField(
+            "Resolution", "export.resolution", RESOLUTIONS)
+        body.addWidget(self.resolution)
+
+        fps_row = QHBoxLayout()
+        fps_row.setSpacing(6)
+        label = QLabel("Frame rate")
+        label.setStyleSheet(f"color: {TEXT_DIM};")
+        fps_row.addWidget(label)
+        fps_row.addWidget(HelpButton("export.fps"))
+        fps_row.addStretch(1)
+        self.fps = QSpinBox()
+        self.fps.setRange(1, 120)
+        self.fps.setValue(int(self._settings.fps))
+        self.fps.setSuffix(" fps")
+        self.fps.setFixedWidth(92)
+        fps_row.addWidget(self.fps)
+        self.fps_widget = QWidget()
+        self.fps_widget.setLayout(fps_row)
+        body.addWidget(self.fps_widget)
+
+        self.apply_develop = ToggleField(
+            "Apply develop edits", "export.develop",
+            self._settings.apply_develop)
+        body.addWidget(self.apply_develop)
+
+        body.addWidget(Divider())
+        path_label = QLabel("DESTINATION")
+        path_label.setObjectName("sectionTitle")
+        body.addWidget(path_label)
+        path_row = QHBoxLayout()
+        path_row.setSpacing(6)
+        self.path_edit = QLineEdit(self._path)
+        self.path_edit.setPlaceholderText("Choose a destination…")
+        self.browse = QPushButton("Browse…")
+        self.browse.setProperty("flat", True)
+        self.browse.clicked.connect(self._browse)
+        path_row.addWidget(self.path_edit, 1)
+        path_row.addWidget(self.browse, 0)
+        body.addLayout(path_row)
+
+        self.note = QLabel("")
+        self.note.setObjectName("hint")
+        self.note.setWordWrap(True)
+        body.addWidget(self.note)
+        outer.addWidget(card)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.warning = QLabel("")
+        self.warning.setStyleSheet(f"color: {DANGER}; font-size: 11px;")
+        self.warning.setWordWrap(True)
+        buttons.addWidget(self.warning, 1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        self.export_button = QPushButton("Export")
+        self.export_button.setProperty("accent", True)
+        self.export_button.setDefault(True)
+        self.export_button.clicked.connect(self._accept)
+        buttons.addWidget(cancel, 0)
+        buttons.addWidget(self.export_button, 0)
+        outer.addLayout(buttons)
+
+        self.kind.changed.connect(self._kind_changed)
+        self.codec.changed.connect(self._kind_changed)
+        self._load_settings(self._settings)
+        self._kind_changed(self._settings.kind)
+
+    # ----------------------------------------------------------------- state
+    def _load_settings(self, settings: ExportSettings):
+        self.kind.set_key(settings.kind if settings.kind in ("image", "sequence", "video")
+                          else "image")
+        self.format.set_key(settings.format)
+        self.quality.set_value(settings.quality)
+        self.resize.set_value(settings.resize)
+        self.color.set_key(settings.color_space)
+        self.codec.set_key(settings.video_codec)
+        self.resolution.set_key(settings.resolution)
+        self.fps.setValue(int(settings.fps))
+        self.apply_develop.setChecked(settings.apply_develop)
+
+    def settings(self) -> ExportSettings:
+        kind = self.kind.key() or "image"
+        codec = self.codec.key() or "h264"
+        return ExportSettings(
+            kind=kind,
+            format=self.format.key() or "tiff",
+            quality=int(round(self.quality.value())),
+            resize=int(round(self.resize.value())),
+            color_space=self.color.key() or "srgb",
+            video_codec=codec,
+            fps=int(self.fps.value()),
+            resolution=self.resolution.key() or "original",
+            apply_develop=self.apply_develop.isChecked(),
+        )
+
+    def path(self) -> str:
+        return self.path_edit.text().strip()
+
+    # -------------------------------------------------------------- handlers
+    def _kind_changed(self, *_):
+        kind = self.kind.key() or "image"
+        video = kind == "video"
+        sequence = kind == "sequence"
+        for widget in (self.format, self.resize, self.color):
+            widget.setVisible(not video)
+        self.quality.setVisible(True)
+        for widget in (self.codec, self.resolution, self.fps_widget):
+            widget.setVisible(video)
+        self.apply_develop.setVisible(True)
+        self.resize.setVisible(not video)
+        self.browse.setText("Folder…" if sequence else "Browse…")
+        if video:
+            codec = self.codec.key() or "h264"
+            ext = ".mov" if codec == "prores" else ".mp4"
+            self._path = self._replace_extension(self.path() or self._path, ext)
+            self.path_edit.setText(self._path)
+            self.note.setText(
+                "Video frames come from the source sequence with the current "
+                "develop edits baked in." if self.apply_develop.isChecked()
+                else "Video frames come from the source sequence.")
+        elif sequence:
+            folder = self._path
+            if os.path.splitext(folder)[1].lower() in (
+                    ".tif", ".tiff", ".jpg", ".jpeg", ".png", ".mp4", ".mov"):
+                folder = os.path.splitext(folder)[0] + "_sequence"
+            self._path = folder
+            self.path_edit.setText(folder)
+            self.note.setText(
+                "Numbered stills are written into this folder. The current "
+                "develop edits are baked in." if self.apply_develop.isChecked()
+                else "Numbered stills are written into this folder.")
+        else:
+            ext = {"tiff": ".tif", "tiff8": ".tif", "jpeg": ".jpg",
+                   "png": ".png"}.get(self.format.key() or "tiff", ".tif")
+            self._path = self._replace_extension(self.path() or self._path, ext)
+            self.path_edit.setText(self._path)
+            self.note.setText("One finished image is written to this file.")
+
+        if video and not video_available():
+            self.warning.setText(
+                "ffmpeg was not found. Install it with Homebrew to export video.")
+        else:
+            self.warning.setText("")
+        self.export_button.setEnabled(not (video and not video_available()))
+
+    def _replace_extension(self, path: str, extension: str) -> str:
+        root, ext = os.path.splitext(path)
+        if ext.lower() in (".tif", ".tiff", ".jpg", ".jpeg", ".png",
+                           ".mp4", ".mov", ".m4v"):
+            return root + extension
+        return path + extension if path else path
+
+    def _browse(self):
+        kind = self.kind.key() or "image"
+        if kind == "sequence":
+            start = self.path() or os.path.expanduser("~")
+            if not os.path.isdir(start):
+                start = os.path.dirname(start) or os.path.expanduser("~")
+            folder = QFileDialog.getExistingDirectory(
+                self, "Choose a folder for the sequence", start)
+            if folder:
+                self.path_edit.setText(folder)
+            return
+        video = kind == "video"
+        if video:
+            codec = self.codec.key() or "h264"
+            ext = ".mov" if codec == "prores" else ".mp4"
+            filt = "QuickTime movie (*.mov)" if codec == "prores" else "MP4 video (*.mp4)"
+        else:
+            fmt = self.format.key() or "tiff"
+            if fmt in ("tiff", "tiff8"):
+                ext, filt = ".tif", "TIFF image (*.tif *.tiff)"
+            elif fmt == "jpeg":
+                ext, filt = ".jpg", "JPEG image (*.jpg *.jpeg)"
+            else:
+                ext, filt = ".png", "PNG image (*.png)"
+        start = self.path() or os.path.expanduser("~")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export as", start, filt)
+        if path:
+            self.path_edit.setText(self._replace_extension(path, ext))
+
+    def _accept(self):
+        path = self.path().strip()
+        if not path:
+            QMessageBox.information(self, "Choose a destination",
+                                    "Choose where the export should be written.")
+            return
+        kind = self.kind.key() or "image"
+        if kind == "image":
+            fmt = self.format.key() or "tiff"
+            path = ensure_extension(path, fmt)
+        elif kind == "video":
+            codec = self.codec.key() or "h264"
+            ext = ".mov" if codec == "prores" else ".mp4"
+            path = self._replace_extension(path, ext)
+        else:
+            path = os.path.splitext(path)[0] if os.path.splitext(path)[1].lower() in (
+                ".tif", ".tiff", ".jpg", ".jpeg", ".png") else path
+        self.path_edit.setText(path)
+        self.accept()

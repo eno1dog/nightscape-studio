@@ -1,0 +1,194 @@
+"""End-to-end pipeline test using synthetic TIFF frames on disk."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+
+import numpy as np
+import tifffile
+import cv2
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from milkyway_stacker.config import StackSettings
+from milkyway_stacker.mask import SkyMask
+from milkyway_stacker.pipeline import StackJob, run_job
+from milkyway_stacker.rawio import decode_image
+from tests.test_core import known_similarity, render_stars, to_u16
+
+
+def save(path, arr):
+    tifffile.imwrite(path, to_u16(arr), photometric="rgb")
+
+
+def make_dataset(root: str):
+    base = render_stars(600, 800, seed=31, n=220)
+    h, w = base.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    r2 = ((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2
+    vignette = (1.0 - 0.35 * np.clip(r2, 0, 1.5))[..., None]
+    paths = []
+    for i in range(6):
+        ang = (i - 2.5) * 1.1
+        frame = known_similarity(base, ang, (i - 2.5) * 9, (i - 2.5) * 5, 1.0, 60 + i)
+        frame = np.clip(frame * vignette, 0, 1)
+        p = os.path.join(root, f"star_{i:02d}.tif")
+        save(p, frame)
+        paths.append(p)
+
+    # dark frames with hot pixels and a little fixed noise
+    rng = np.random.default_rng(5)
+    darks = []
+    for i in range(4):
+        d = rng.normal(0, 0.0008, (h, w, 3)).astype(np.float32)
+        for _ in range(250):
+            x, y = rng.integers(0, w), rng.integers(0, h)
+            d[y, x] += rng.uniform(0.01, 0.06, 3)
+        p = os.path.join(root, f"dark_{i:02d}.tif")
+        save(p, np.clip(d, 0, 1))
+        darks.append(p)
+
+    # flat frames: pure vignetting with noise
+    flats = []
+    for i in range(3):
+        f = np.clip(vignette * 0.7 + rng.normal(0, 0.002, (h, w, 3)), 0.02, 1)
+        p = os.path.join(root, f"flat_{i:02d}.tif")
+        save(p, f)
+        flats.append(p)
+    return paths, darks, flats
+
+
+def main():
+    with tempfile.TemporaryDirectory() as root:
+        paths, darks, flats = make_dataset(root)
+        out = os.path.join(root, "stacked.tif")
+        mask = SkyMask(kind="gradient", line=0.72, gradient=0.08)
+        settings = StackSettings(
+            method="select",
+            auto_brightness=True,
+            hdr=True,
+            light_pollution="uneven",
+            light_pollution_strength=0.45,
+            enhance_stars=True,
+            enhance_strength=0.4,
+            reduce_dynamic_noise=True,
+            unify_exposure=True,
+            distortion="complex",
+        )
+        job = StackJob(
+            star_paths=paths,
+            base_index=2,
+            dark_paths=darks,
+            flat_paths=flats,
+            output_path=out,
+            settings=settings,
+            mask=mask,
+            keep_image=True,
+        )
+        logs = []
+        prog = []
+        res = run_job(job, progress=lambda f, m: prog.append(f), log=logs.append)
+        print("\n".join(logs))
+        print("preview", res.preview.shape, res.preview.dtype)
+        print("stats", {k: v for k, v in res.stats.items() if k != "stack"})
+        print("output", res.output_paths)
+        assert res.output_paths and os.path.isfile(out), "output file missing"
+        data = tifffile.imread(out)
+        print("output tiff", data.shape, data.dtype, int(data.min()), int(data.max()))
+        assert data.dtype == np.uint16
+        assert data.shape == (600, 800, 3)
+        assert data.max() > 20000, "output is unexpectedly dark"
+        assert 0.0 <= min(prog) and max(prog) <= 1.0
+
+        # preview run (must not write anything)
+        pjob = StackJob(
+            star_paths=paths,
+            base_index=2,
+            dark_paths=darks,
+            flat_paths=flats,
+            settings=settings,
+            mask=mask,
+            preview=True,
+        )
+        pres = run_job(pjob)
+        print("preview-only", pres.preview.shape, pres.output_paths)
+        assert pres.output_paths == []
+        assert pres.preview.shape[2] == 3
+
+        # ---------------------------------------------------------- PNG input
+        png_paths = []
+        for i, p in enumerate(paths):
+            frame = tifffile.imread(p)
+            pp = os.path.join(root, f"png_{i:02d}.png")
+            if i == 0:
+                # mix in an 8-bit PNG to cover both bit depths
+                frame = (frame / 257).astype(np.uint8)
+            cv2.imwrite(pp, cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+            png_paths.append(pp)
+        one, _ = decode_image(png_paths[0])
+        sixteen, _ = decode_image(png_paths[1])
+        assert one.dtype == np.uint16 and one.shape == (600, 800, 3)
+        assert sixteen.dtype == np.uint16 and sixteen.shape == (600, 800, 3)
+        assert np.unique(sixteen).size > 64, "16-bit PNG detail was truncated"
+
+        png_out = os.path.join(root, "png_stack.tif")
+        png_settings = StackSettings(method="accumulate",
+                                     auto_brightness=False, hdr=False)
+        png_job = StackJob(star_paths=png_paths, base_index=2,
+                           output_path=png_out, settings=png_settings, mask=mask)
+        run_job(png_job)
+        png_data = tifffile.imread(png_out)
+        assert png_data.shape == (600, 800, 3) and png_data.dtype == np.uint16
+        assert int(png_data.max()) > 1000
+        print("png stack", png_data.shape, png_data.dtype, int(png_data.max()))
+
+        # align-only export
+        adir = os.path.join(root, "aligned")
+        settings_a = StackSettings(method="align_only")
+        ajob = StackJob(star_paths=paths, base_index=2, output_path=adir,
+                        settings=settings_a, mask=mask)
+        ares = run_job(ajob)
+        print("align-only files", len(ares.output_paths))
+        assert len(ares.output_paths) == len(paths)
+        assert all(os.path.isfile(p) for p in ares.output_paths)
+
+        # time-lapse
+        tl_out = os.path.join(root, "tl.tif")
+        s_tl = StackSettings(method="select", timelapse=True, timelapse_frames=4,
+                             auto_brightness=False, hdr=False)
+        tjob = StackJob(star_paths=paths, base_index=2, output_path=tl_out,
+                        settings=s_tl, mask=mask)
+        tres = run_job(tjob)
+        print("timelapse files", [os.path.basename(p) for p in tres.output_paths])
+        assert len(tres.output_paths) == len(paths) - 4 + 1
+
+        # cancellation is reported as a clean CancelledError
+        from milkyway_stacker.pipeline import CancelledError
+        cjob = StackJob(star_paths=paths, base_index=2,
+                        output_path=os.path.join(root, "cancel.tif"),
+                        settings=StackSettings(), mask=mask)
+        try:
+            run_job(cjob, cancel=lambda: True)
+        except CancelledError:
+            pass
+        else:
+            raise AssertionError("cancelled job did not raise CancelledError")
+
+        # merge pixels halves the output
+        m_out = os.path.join(root, "merged.tif")
+        s_m = StackSettings(method="accumulate", merge_pixels=True,
+                            auto_brightness=False, hdr=False)
+        mjob = StackJob(star_paths=paths, base_index=2, output_path=m_out,
+                        settings=s_m, mask=mask)
+        run_job(mjob)
+        md = tifffile.imread(m_out)
+        print("merged", md.shape)
+        assert md.shape[0] == 300 and md.shape[1] == 400
+
+        print("\nALL PIPELINE TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.DS_Store
+
+# generated test output
+tests/_out/
+
+# built macOS app bundle (rebuild with tools/build_app.py)
+Nightscape Studio.app/
+
+# local exports and scratch files
+*.log

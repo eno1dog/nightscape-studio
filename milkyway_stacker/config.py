@@ -1,0 +1,402 @@
+"""Application-wide constants and the processing settings models."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+APP_NAME = "Nightscape Studio"
+APP_VERSION = "2.0.0"
+ORG_NAME = "NightscapeStudio"
+
+RAW_EXTENSIONS = {
+    ".nef", ".nrw", ".cr2", ".cr3", ".crw", ".arw", ".srf", ".sr2",
+    ".raf", ".orf", ".rw2", ".pef", ".dng", ".raw", ".rwl", ".3fr",
+    ".fff", ".iiq", ".mos", ".mrw", ".x3f", ".erf", ".kdc", ".dcr",
+    ".srw", ".rwz",
+}
+TIFF_EXTENSIONS = {".tif", ".tiff"}
+STILL_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp"}
+IMAGE_EXTENSIONS = RAW_EXTENSIONS | TIFF_EXTENSIONS | STILL_EXTENSIONS
+
+FILTER_IMAGES = (
+    "All supported images (*.nef *.nrw *.cr2 *.cr3 *.crw *.arw *.srf *.sr2 "
+    "*.raf *.orf *.rw2 *.pef *.dng *.raw *.rwl *.3fr *.fff *.iiq *.mos *.mrw "
+    "*.x3f *.erf *.kdc *.dcr *.srw *.tif *.tiff *.jpg *.jpeg *.png *.bmp);;"
+    "RAW images (*.nef *.nrw *.cr2 *.cr3 *.crw *.arw *.srf *.sr2 *.raf *.orf "
+    "*.rw2 *.pef *.dng *.raw *.rwl *.3fr *.fff *.iiq *.mos *.mrw *.x3f *.erf "
+    "*.kdc *.dcr *.srw);;"
+    "16-bit TIFF (*.tif *.tiff);;JPEG/PNG (*.jpg *.jpeg *.png *.bmp);;All files (*)"
+)
+
+MODES = {
+    "stars": "Deep sky",
+    "trails": "Star trails",
+}
+
+METHODS = {
+    "accumulate": "Accumulation (long-exposure look)",
+    "select": "Select best pixels",
+    "freeze": "Freeze ground",
+    "align_only": "Align only (export frames)",
+}
+
+METHOD_TIPS = {
+    "accumulate": "Average every frame into a long-exposure look. Simple and fast.",
+    "select": "Sigma-clipped stacking: rejects satellites, planes and hot pixels "
+              "(3 clipping passes). The best choice for most nightscapes.",
+    "freeze": "Keep the foreground from the base image sharp and stack only the "
+              "sky. Use the sky region to separate them.",
+    "align_only": "Do not stack — export aligned frames as 16-bit TIFFs for "
+                  "editing elsewhere.",
+}
+
+TRAIL_BLENDS = {
+    "lighten": "Lighten",
+    "darken": "Darken",
+    "average": "Average",
+    "add": "Add",
+    "multiply": "Multiply",
+    "subtract": "Subtract",
+}
+
+TRAIL_BLEND_TIPS = {
+    "lighten": "Keeps the brightest value of every pixel. The classic mode "
+               "for star trails and light painting.",
+    "darken": "Keeps the darkest value. Removes bright, short-lived objects.",
+    "average": "Averages all frames. Good for noise reduction when the scene "
+               "does not move.",
+    "add": "Adds the brightness of every frame. Bright areas clip quickly.",
+    "multiply": "Multiplies the frames; usually darker. For creative blends.",
+    "subtract": "Subtracts each frame from the previous one. A special-purpose "
+                "mode for experiments.",
+}
+
+TRAIL_FADES = {
+    "end": "Fade at end",
+    "start": "Fade at start",
+    "both": "Fade both ends",
+}
+
+TRAIL_FADE_TIPS = {
+    "end": "Classic comet look: the newest part of the trail is bright and the "
+           "older part fades away.",
+    "start": "The first frame is bright and later frames fade.",
+    "both": "Bright in the middle, fading toward both ends.",
+}
+
+LIGHT_POLLUTION = {
+    "off": "Off",
+    "deep": "Deep sky (linear)",
+    "uneven": "Uneven skyglow",
+}
+
+LIGHT_POLLUTION_TIPS = {
+    "off": "No light-pollution removal.",
+    "deep": "Subtracts a linear skyglow gradient. Best for telescopes and "
+            "dark-sky frames.",
+    "uneven": "Removes a non-linear gradient and local skyglow. Best for wide "
+              "lenses and suburban skies.",
+}
+
+DISTORTION = {
+    "off": "Off",
+    "lens": "Lens (radial)",
+    "complex": "Complex (ultra-wide)",
+}
+
+DISTORTION_TIPS = {
+    "off": "Frames were shot at the same focal length — plain rotation, scale "
+           "and translation are enough.",
+    "lens": "Corrects simple barrel/pincushion distortion with a radial model.",
+    "complex": "Full projective warp for very wide or irregularly distorted "
+               "lenses. Slower and needs more stars.",
+}
+
+COLOR_SPACES = {
+    "srgb": "sRGB",
+    "adobe": "Adobe RGB",
+    "linear": "Linear (no tone curve)",
+}
+
+OUTPUT_FORMATS = {
+    "tiff": "16-bit TIFF",
+    "tiff8": "8-bit TIFF",
+    "jpeg": "JPEG",
+    "png": "PNG",
+}
+
+OUTPUT_FORMAT_TIPS = {
+    "tiff": "16-bit TIFF keeps the full tonality for further editing. "
+            "Recommended for finished work.",
+    "tiff8": "8-bit TIFF is smaller but loses fine gradients. Use it only when "
+             "a program cannot read 16-bit files.",
+    "jpeg": "JPEG is small and universal. Quality 95 with no chroma "
+            "subsampling keeps stars clean.",
+    "png": "PNG is lossless 8-bit and smaller than TIFF. Good for sharing.",
+}
+
+PART_NAMES = {
+    "whole": "Whole image",
+    "sky": "Sky",
+    "foreground": "Foreground",
+}
+
+PRESET_NAMES = ("Neutral", "Milky Way", "Star Trails", "Deep Sky")
+
+
+@dataclass
+class StackSettings:
+    """All stacking options exposed in the UI."""
+
+    # ---- workflow
+    mode: str = "stars"                 # stars | trails
+    method: str = "select"              # accumulate | select | freeze | align_only
+
+    # ---- star-trail blending
+    trail_blend: str = "lighten"
+    trail_comet: bool = False
+    trail_tail: float = 25.0            # percent of the sequence
+    trail_fade: str = "end"             # end | start | both
+    trail_align: bool = False           # align frames (creative motion effect)
+    gap_fill: bool = False
+    gap_auto: bool = True
+    gap_length: int = 12
+    gap_sensitivity: float = 50.0       # 0..100, higher = brighter trails only
+    gap_amount: float = 100.0           # 0..100 blend with the plain stack
+    auto_segment: bool = True
+    show_mask: bool = False
+
+    # ---- calibration / alignment
+    auto_brightness: bool = True
+    hdr: bool = True
+    reduce_dynamic_noise: bool = False
+    unify_exposure: bool = False
+    homogenize_flats: bool = True
+    distortion: str = "off"             # off | lens | complex
+    light_pollution: str = "off"        # off | deep | uneven
+    light_pollution_strength: float = 0.5
+    iaa: bool = False
+
+    # ---- enhancements
+    enhance_stars: bool = False
+    enhance_strength: float = 0.5
+    merge_pixels: bool = False
+
+    # ---- output
+    color_space: str = "srgb"           # srgb | adobe | linear
+    output_format: str = "tiff"         # tiff | tiff8 | jpeg | png
+    jpeg_quality: int = 95
+
+    # ---- performance
+    low_memory: bool = False
+    timelapse: bool = False
+    timelapse_frames: int = 10
+    sigma: float = 2.5
+    preview_max_images: int = 8
+
+    def validate(self) -> list[str]:
+        problems: list[str] = []
+        if self.mode not in MODES:
+            problems.append("Unknown stacking mode.")
+        if self.method not in METHODS:
+            problems.append("Unknown stacking method.")
+        if self.trail_blend not in TRAIL_BLENDS:
+            problems.append("Unknown trail blend mode.")
+        if self.trail_fade not in TRAIL_FADES:
+            problems.append("Unknown comet fade direction.")
+        if self.mode == "trails" and self.method == "align_only":
+            problems.append("Align only is not available for star trails.")
+        if self.timelapse and self.mode != "stars":
+            problems.append("Time-lapse is only available for deep-sky stacking.")
+        if self.timelapse and self.method == "align_only":
+            problems.append("Time-lapse is not available in Align only mode.")
+        if self.output_format not in OUTPUT_FORMATS:
+            problems.append("Unknown output format.")
+        return problems
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "StackSettings":
+        known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+        return cls(**{k: v for k, v in data.items() if k in known})
+
+    def describe(self) -> str:
+        if self.mode == "trails":
+            bits = [
+                "mode=trails",
+                f"blend={self.trail_blend}",
+                f"comet={self.trail_comet}",
+                f"gap_fill={self.gap_fill}",
+            ]
+        else:
+            method = METHODS.get(self.method, self.method).split(" (")[0]
+            bits = ["mode=stars", f"method={method}"]
+            bits += [
+                f"auto_brightness={self.auto_brightness}",
+                f"hdr={self.hdr}",
+                f"distortion={self.distortion}",
+                f"light_pollution={self.light_pollution}",
+                f"enhance_stars={self.enhance_stars}",
+            ]
+        bits.append(f"color_space={self.color_space}")
+        return ", ".join(bits)
+
+
+@dataclass
+class Adjustments:
+    """One set of non-destructive develop controls."""
+
+    exposure: float = 0.0               # EV, -5..+5
+    contrast: float = 0.0               # -100..100
+    highlights: float = 0.0             # -100..100
+    shadows: float = 0.0                # -100..100
+    whites: float = 0.0                 # -100..100
+    blacks: float = 0.0                 # -100..100
+    wb_r: float = 1.0                   # channel gains, 0.5..2
+    wb_g: float = 1.0
+    wb_b: float = 1.0
+    saturation: float = 0.0             # -100..100
+    vibrance: float = 0.0               # -100..100
+    clarity: float = 0.0                # -100..100
+    denoise: float = 0.0                # 0..100
+    sharpen: float = 0.0                # 0..100
+    vignette: float = 0.0               # -100..100
+    grain: float = 0.0                  # 0..100
+    black_point: float = 0.0            # 0..0.25
+    white_point: float = 1.0            # 0.5..1
+    midtone: float = 1.0                # 0.2..3 gamma
+    curve_points: list[list[float]] = field(
+        default_factory=lambda: [[0.0, 0.0], [1.0, 1.0]]
+    )
+
+    def is_neutral(self) -> bool:
+        base = Adjustments()
+        return self._key() == base._key()
+
+    def _key(self) -> tuple:
+        return (
+            self.exposure, self.contrast, self.highlights, self.shadows,
+            self.whites, self.blacks, self.wb_r, self.wb_g, self.wb_b,
+            self.saturation, self.vibrance, self.clarity, self.denoise,
+            self.sharpen, self.vignette, self.grain, self.black_point,
+            self.white_point, self.midtone, tuple(map(tuple, self.curve_points)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "Adjustments":
+        data = data or {}
+        known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+        values = {k: v for k, v in data.items() if k in known}
+        if "curve_points" in values:
+            values["curve_points"] = [list(map(float, p)) for p in values["curve_points"]]
+        return cls(**values)
+
+
+@dataclass
+class DevelopSettings:
+    """Non-destructive develop state for the stacked result or a single image."""
+
+    whole: Adjustments = field(default_factory=Adjustments)
+    sky: Adjustments = field(default_factory=Adjustments)
+    foreground: Adjustments = field(default_factory=Adjustments)
+    part: str = "whole"                 # whole | sky | foreground
+    edge: float = 25.0                  # 0..100 feather
+    segmentation: bool = True
+    auto_stretch: bool = False
+    rotation: float = 0.0               # degrees, -45..45
+    crop: list[float] | None = None     # normalized [x0, y0, x1, y1]
+    horizon: list[float] | None = None  # optional manual boundary [line, gradient]
+    preset: str = "Neutral"
+
+    def adjustments(self, part: str | None = None) -> Adjustments:
+        part = part or self.part
+        if part == "sky":
+            return self.sky
+        if part == "foreground":
+            return self.foreground
+        return self.whole
+
+    def set_adjustments(self, part: str, adj: Adjustments) -> None:
+        if part == "sky":
+            self.sky = adj
+        elif part == "foreground":
+            self.foreground = adj
+        else:
+            self.whole = adj
+
+    def is_neutral(self) -> bool:
+        return (
+            self.whole.is_neutral()
+            and self.sky.is_neutral()
+            and self.foreground.is_neutral()
+            and not self.auto_stretch
+            and self.rotation == 0.0
+            and self.crop is None
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "whole": self.whole.to_dict(),
+            "sky": self.sky.to_dict(),
+            "foreground": self.foreground.to_dict(),
+            "part": self.part,
+            "edge": self.edge,
+            "segmentation": self.segmentation,
+            "auto_stretch": self.auto_stretch,
+            "rotation": self.rotation,
+            "crop": self.crop,
+            "horizon": self.horizon,
+            "preset": self.preset,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "DevelopSettings":
+        data = data or {}
+        crop = data.get("crop")
+        horizon = data.get("horizon")
+        return cls(
+            whole=Adjustments.from_dict(data.get("whole")),
+            sky=Adjustments.from_dict(data.get("sky")),
+            foreground=Adjustments.from_dict(data.get("foreground")),
+            part=data.get("part", "whole"),
+            edge=float(data.get("edge", 25.0)),
+            segmentation=bool(data.get("segmentation", True)),
+            auto_stretch=bool(data.get("auto_stretch", False)),
+            rotation=float(data.get("rotation", 0.0)),
+            crop=list(map(float, crop)) if crop else None,
+            horizon=list(map(float, horizon)) if horizon else None,
+            preset=data.get("preset", "Neutral"),
+        )
+
+
+@dataclass
+class ExportSettings:
+    kind: str = "image"                 # image | sequence | video
+    format: str = "tiff"                # tiff | tiff8 | jpeg | png
+    quality: int = 95
+    resize: int = 100                   # percent
+    color_space: str = "srgb"
+    video_codec: str = "h264"           # h264 | hevc | prores
+    fps: int = 30
+    resolution: str = "original"        # original | 4k | 1080p | 720p
+    apply_develop: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "ExportSettings":
+        data = data or {}
+        known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+        return cls(**{k: v for k, v in data.items() if k in known})
+
+
+def dumps_settings(settings: StackSettings) -> str:
+    return json.dumps(settings.to_dict(), indent=2)

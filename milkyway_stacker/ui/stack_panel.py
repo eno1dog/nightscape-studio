@@ -1,0 +1,430 @@
+"""The Stack inspector: every processing option, with explanations."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..config import (
+    COLOR_SPACES,
+    DISTORTION,
+    DISTORTION_TIPS,
+    LIGHT_POLLUTION,
+    LIGHT_POLLUTION_TIPS,
+    METHOD_TIPS,
+    METHODS,
+    OUTPUT_FORMAT_TIPS,
+    OUTPUT_FORMATS,
+    TRAIL_BLEND_TIPS,
+    TRAIL_BLENDS,
+    TRAIL_FADE_TIPS,
+    TRAIL_FADES,
+    StackSettings,
+)
+from ..mask import SkyMask
+from .help import HelpButton
+from .theme import ACCENT_SOFT, MUTED, TEXT_DIM
+from .widgets import (
+    ComboField,
+    Section,
+    SegmentedControl,
+    SliderField,
+    ToggleField,
+    small_button,
+)
+
+MODES = {"stars": "Deep sky", "trails": "Star trails"}
+
+
+class StackPanel(QScrollArea):
+    changed = Signal()
+    edit_mask_requested = Signal()
+    clear_streaks_requested = Signal()
+
+    def __init__(self, settings: StackSettings | None = None, parent=None):
+        super().__init__(parent)
+        self.settings = settings or StackSettings()
+        self._loading = False
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        inner = QWidget()
+        self.setWidget(inner)
+        layout = QVBoxLayout(inner)
+        layout.setContentsMargins(12, 4, 10, 12)
+        layout.setSpacing(2)
+
+        layout.addWidget(self._build_stack())
+        layout.addWidget(self._build_align())
+        layout.addWidget(self._build_enhance())
+        layout.addWidget(self._build_output())
+        layout.addStretch(1)
+
+        self._connect()
+        self.set_settings(self.settings)
+
+    # ------------------------------------------------------------- building
+    def _build_stack(self) -> Section:
+        section = Section("Stack", "stack.mode")
+        self.mode = SegmentedControl(
+            [("stars", "Deep sky"), ("trails", "Star trails")], "stack.mode")
+        self.mode.set_key(self.settings.mode)
+        section.add(self.mode)
+
+        self.method = ComboField("Method", "stack.method", METHODS, METHOD_TIPS)
+        section.add(self.method)
+        self.sigma = SliderField(
+            "Sigma clip", "stack.sigma", 1.0, 5.0, self.settings.sigma,
+            step=0.1, decimals=1, default=2.5)
+        section.add(self.sigma)
+
+        self.trail_blend = ComboField(
+            "Blend", "trails.blend", TRAIL_BLENDS, TRAIL_BLEND_TIPS)
+        section.add(self.trail_blend)
+        self.trail_comet = ToggleField(
+            "Comet tails", "trails.comet", self.settings.trail_comet)
+        section.add(self.trail_comet)
+        self.trail_tail = SliderField(
+            "Tail length", "trails.tail", 1, 100, self.settings.trail_tail,
+            step=1, default=25)
+        section.add(self.trail_tail)
+        self.trail_fade = ComboField(
+            "Fade", "trails.fade", TRAIL_FADES, TRAIL_FADE_TIPS)
+        section.add(self.trail_fade)
+        self.trail_align = ToggleField(
+            "Align trail frames", "trails.align", self.settings.trail_align)
+        section.add(self.trail_align)
+
+        self.gap_fill = ToggleField(
+            "Fill gaps", "trails.gap", self.settings.gap_fill)
+        section.add(self.gap_fill)
+        self.gap_auto = ToggleField(
+            "Detect gap length", "trails.gap_auto", self.settings.gap_auto)
+        section.add(self.gap_auto)
+        self.gap_length = SliderField(
+            "Gap length", "trails.gap_length", 3, 201, self.settings.gap_length,
+            step=1, default=12, suffix=" px")
+        section.add(self.gap_length)
+        self.gap_sensitivity = SliderField(
+            "Gap sensitivity", "trails.gap_sensitivity", 0, 100,
+            self.settings.gap_sensitivity, step=1, default=50)
+        section.add(self.gap_sensitivity)
+        self.gap_amount = SliderField(
+            "Gap fill amount", "trails.gap_amount", 0, 100,
+            self.settings.gap_amount, step=1, default=100, suffix="%")
+        section.add(self.gap_amount)
+
+        self.auto_segment = ToggleField(
+            "Auto sky / foreground", "trails.segment", self.settings.auto_segment)
+        section.add(self.auto_segment)
+        self.show_mask = ToggleField(
+            "Show sky overlay", "trails.show_mask", self.settings.show_mask)
+        section.add(self.show_mask)
+
+        streak_row = QHBoxLayout()
+        streak_row.setSpacing(6)
+        self.streak_label = QLabel("No streak painted")
+        self.streak_label.setObjectName("hint")
+        self.streak_label.setWordWrap(True)
+        self.streak_clear = small_button(
+            "Clear", "Remove the painted streak mask")
+        self.streak_clear.clicked.connect(self.clear_streaks_requested.emit)
+        streak_row.addWidget(self.streak_label, 1)
+        streak_row.addWidget(self.streak_clear, 0)
+        section.add_layout(streak_row)
+        streak_hint = QLabel(
+            "Brush over an aircraft on the canvas; the next stack removes it.")
+        streak_hint.setObjectName("hint")
+        streak_hint.setWordWrap(True)
+        section.add(streak_hint)
+        return section
+
+    def _build_align(self) -> Section:
+        section = Section("Align + sky", "align.distortion")
+        self.distortion = ComboField(
+            "Distortion", "align.distortion", DISTORTION, DISTORTION_TIPS)
+        section.add(self.distortion)
+
+        mask_row = QHBoxLayout()
+        mask_row.setSpacing(6)
+        label = QLabel("Sky region")
+        label.setStyleSheet(f"color: {TEXT_DIM};")
+        mask_row.addWidget(label)
+        mask_row.addWidget(HelpButton("align.sky_region"))
+        mask_row.addStretch(1)
+        self.mask_label = QLabel("All sky")
+        self.mask_label.setObjectName("hint")
+        self.mask_label.setAlignment(Qt.AlignmentFlag.AlignRight
+                                     | Qt.AlignmentFlag.AlignVCenter)
+        mask_row.addWidget(self.mask_label)
+        self.mask_button = small_button("Edit…", "Draw the sky / horizon")
+        self.mask_button.clicked.connect(self.edit_mask_requested.emit)
+        mask_row.addWidget(self.mask_button)
+        section.add_layout(mask_row)
+
+        self.noise = ToggleField(
+            "Reduce dynamic noise", "align.noise", self.settings.reduce_dynamic_noise)
+        section.add(self.noise)
+        self.unify = ToggleField(
+            "Unify exposure", "align.unify", self.settings.unify_exposure)
+        section.add(self.unify)
+        self.homogenize = ToggleField(
+            "Homogenize flats", "align.homogenize", self.settings.homogenize_flats)
+        section.add(self.homogenize)
+        return section
+
+    def _build_enhance(self) -> Section:
+        section = Section("Enhance", "enhance.auto")
+        self.auto_brightness = ToggleField(
+            "Auto brightness", "enhance.auto", self.settings.auto_brightness)
+        section.add(self.auto_brightness)
+        self.hdr = ToggleField("HDR tone mapping", "enhance.hdr", self.settings.hdr)
+        section.add(self.hdr)
+        self.lp = ComboField(
+            "Light pollution", "enhance.lp", LIGHT_POLLUTION, LIGHT_POLLUTION_TIPS)
+        section.add(self.lp)
+        self.lp_strength = SliderField(
+            "Strength", "enhance.lp_strength", 0, 100,
+            self.settings.light_pollution_strength * 100, step=1, default=50,
+            suffix="%")
+        section.add(self.lp_strength)
+        self.iaa = ToggleField("Adaptive flat field (IAA)", "enhance.iaa",
+                               self.settings.iaa)
+        section.add(self.iaa)
+        self.enhance_stars = ToggleField(
+            "Enhance star light", "enhance.stars", self.settings.enhance_stars)
+        section.add(self.enhance_stars)
+        self.enhance_amount = SliderField(
+            "Star amount", "enhance.stars_amount", 0, 100,
+            self.settings.enhance_strength * 100, step=1, default=50, suffix="%")
+        section.add(self.enhance_amount)
+        self.merge_pixels = ToggleField(
+            "Merge pixels (half resolution)", "enhance.merge",
+            self.settings.merge_pixels)
+        section.add(self.merge_pixels)
+        return section
+
+    def _build_output(self) -> Section:
+        section = Section("Output", "output.format")
+        self.format = ComboField(
+            "Format", "output.format", OUTPUT_FORMATS, OUTPUT_FORMAT_TIPS)
+        section.add(self.format)
+        self.color = ComboField("Colour", "output.color", COLOR_SPACES)
+        section.add(self.color)
+        self.timelapse = ToggleField(
+            "Time-lapse sequence", "output.timelapse", self.settings.timelapse)
+        section.add(self.timelapse)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        label = QLabel("Frames / step")
+        label.setStyleSheet(f"color: {TEXT_DIM};")
+        row.addWidget(label)
+        row.addWidget(HelpButton("output.tl_frames"))
+        row.addStretch(1)
+        self.tl_frames = QSpinBox()
+        self.tl_frames.setRange(2, 500)
+        self.tl_frames.setValue(int(self.settings.timelapse_frames))
+        self.tl_frames.setFixedWidth(78)
+        row.addWidget(self.tl_frames)
+        section.add_layout(row)
+        return section
+
+    # ------------------------------------------------------------- wiring
+    def _connect(self):
+        for widget in (
+            self.sigma, self.trail_tail, self.gap_length, self.gap_sensitivity,
+            self.gap_amount, self.lp_strength, self.enhance_amount,
+        ):
+            widget.changed.connect(self._changed)
+        for combo in (self.method, self.trail_blend, self.trail_fade,
+                      self.distortion, self.lp, self.format, self.color):
+            combo.changed.connect(self._changed)
+        for toggle in (
+            self.trail_comet, self.trail_align, self.gap_fill, self.gap_auto,
+            self.auto_segment, self.show_mask, self.noise, self.unify,
+            self.homogenize, self.auto_brightness, self.hdr, self.iaa,
+            self.enhance_stars, self.merge_pixels, self.timelapse,
+        ):
+            toggle.changed.connect(self._changed)
+        self.mode.changed.connect(self._mode_changed)
+        self.tl_frames.valueChanged.connect(self._changed)
+        self.gap_fill.changed.connect(self._update_enabled)
+        self.gap_auto.changed.connect(self._update_enabled)
+        self.trail_align.changed.connect(self._update_enabled)
+        self.trail_comet.changed.connect(self._update_enabled)
+        self.trail_blend.changed.connect(self._update_enabled)
+        self.lp.changed.connect(self._update_enabled)
+        self.enhance_stars.changed.connect(self._update_enabled)
+        self.timelapse.changed.connect(self._update_enabled)
+        self.method.changed.connect(self._update_enabled)
+        self.mode.changed.connect(self._update_enabled)
+
+    def _changed(self, *_):
+        if self._loading:
+            return
+        self.settings = self.collect()
+        self._update_enabled()
+        self.changed.emit()
+
+    def _mode_changed(self, mode: str):
+        if mode == "trails":
+            self.method.set_key("select")
+        self.settings = self.collect()
+        self._update_enabled()
+        self.changed.emit()
+
+    def _update_enabled(self, *_):
+        mode = self.mode.key() or "stars"
+        trails = mode == "trails"
+        method = self.method.key() or "select"
+        align_only = method == "align_only"
+
+        self.method.setVisible(not trails)
+        self.sigma.setVisible(not trails)
+        for widget in (
+            self.trail_blend, self.trail_comet, self.trail_fade,
+            self.trail_align, self.gap_fill, self.gap_auto, self.gap_length,
+            self.gap_sensitivity, self.gap_amount, self.auto_segment,
+            self.show_mask,
+        ):
+            widget.setVisible(trails)
+        self.trail_tail.setVisible(trails and self.trail_comet.isChecked()
+                                   and (self.trail_blend.key() == "lighten"))
+        self.trail_fade.setVisible(trails and self.trail_comet.isChecked()
+                                   and (self.trail_blend.key() == "lighten"))
+        self.trail_comet.setEnabled(trails and self.trail_blend.key() == "lighten")
+        gap_on = trails and self.gap_fill.isChecked()
+        self.gap_auto.setVisible(gap_on)
+        self.gap_length.setVisible(gap_on)
+        self.gap_sensitivity.setVisible(gap_on)
+        self.gap_amount.setVisible(gap_on)
+        self.gap_length.setEnabled(trails and self.gap_fill.isChecked()
+                                   and not self.gap_auto.isChecked())
+        self.gap_sensitivity.setEnabled(trails and self.gap_fill.isChecked())
+        self.gap_amount.setEnabled(trails and self.gap_fill.isChecked())
+        self.sigma.setEnabled(not trails and method in ("select", "freeze"))
+        self.distortion.setEnabled((not trails) or self.trail_align.isChecked())
+
+        stars = not trails
+        star_ops = stars and not align_only
+        lp_on = self.lp.key() not in ("", "off")
+        self.lp.setEnabled(star_ops)
+        self.lp_strength.setEnabled(star_ops and lp_on)
+        self.iaa.setEnabled(star_ops and lp_on)
+        self.auto_brightness.setEnabled(not align_only)
+        self.hdr.setEnabled(not align_only)
+        self.enhance_stars.setEnabled(star_ops)
+        self.enhance_amount.setEnabled(star_ops and self.enhance_stars.isChecked())
+        self.merge_pixels.setEnabled(not align_only)
+        self.timelapse.setEnabled(star_ops)
+        self.tl_frames.setEnabled(star_ops and self.timelapse.isChecked())
+
+        # Keep irrelevant controls out of sight so the inspector stays calm.
+        self.distortion.setVisible(stars or self.trail_align.isChecked())
+        for widget in (self.lp, self.enhance_stars, self.merge_pixels,
+                       self.timelapse):
+            widget.setVisible(stars)
+        self.lp_strength.setVisible(stars and lp_on)
+        self.iaa.setVisible(stars and lp_on)
+        self.enhance_amount.setVisible(stars and self.enhance_stars.isChecked())
+        self.tl_frames.setVisible(stars and self.timelapse.isChecked())
+
+    # --------------------------------------------------------------- state
+    def set_settings(self, settings: StackSettings):
+        self._loading = True
+        self.settings = settings
+        self.mode.set_key(settings.mode)
+        self.method.set_key(settings.method)
+        self.sigma.set_value(settings.sigma)
+        self.trail_blend.set_key(settings.trail_blend)
+        self.trail_comet.setChecked(settings.trail_comet)
+        self.trail_tail.set_value(settings.trail_tail)
+        self.trail_fade.set_key(settings.trail_fade)
+        self.trail_align.setChecked(settings.trail_align)
+        self.gap_fill.setChecked(settings.gap_fill)
+        self.gap_auto.setChecked(settings.gap_auto)
+        self.gap_length.set_value(settings.gap_length)
+        self.gap_sensitivity.set_value(settings.gap_sensitivity)
+        self.gap_amount.set_value(settings.gap_amount)
+        self.auto_segment.setChecked(settings.auto_segment)
+        self.show_mask.setChecked(settings.show_mask)
+        self.distortion.set_key(settings.distortion)
+        self.noise.setChecked(settings.reduce_dynamic_noise)
+        self.unify.setChecked(settings.unify_exposure)
+        self.homogenize.setChecked(settings.homogenize_flats)
+        self.auto_brightness.setChecked(settings.auto_brightness)
+        self.hdr.setChecked(settings.hdr)
+        self.lp.set_key(settings.light_pollution)
+        self.lp_strength.set_value(settings.light_pollution_strength * 100)
+        self.iaa.setChecked(settings.iaa)
+        self.enhance_stars.setChecked(settings.enhance_stars)
+        self.enhance_amount.set_value(settings.enhance_strength * 100)
+        self.merge_pixels.setChecked(settings.merge_pixels)
+        self.format.set_key(settings.output_format)
+        self.color.set_key(settings.color_space)
+        self.timelapse.setChecked(settings.timelapse)
+        self.tl_frames.setValue(int(settings.timelapse_frames))
+        self._loading = False
+        self._update_enabled()
+
+    def collect(self) -> StackSettings:
+        mode = self.mode.key() or "stars"
+        method = self.method.key() or "select"
+        if mode == "trails":
+            method = "select"
+        return StackSettings(
+            mode=mode,
+            method=method,
+            trail_blend=self.trail_blend.key() or "lighten",
+            trail_comet=self.trail_comet.isChecked(),
+            trail_tail=self.trail_tail.value(),
+            trail_fade=self.trail_fade.key() or "end",
+            trail_align=self.trail_align.isChecked(),
+            gap_fill=self.gap_fill.isChecked(),
+            gap_auto=self.gap_auto.isChecked(),
+            gap_length=int(round(self.gap_length.value())),
+            gap_sensitivity=self.gap_sensitivity.value(),
+            gap_amount=self.gap_amount.value(),
+            auto_segment=self.auto_segment.isChecked(),
+            show_mask=self.show_mask.isChecked(),
+            auto_brightness=self.auto_brightness.isChecked(),
+            hdr=self.hdr.isChecked(),
+            reduce_dynamic_noise=self.noise.isChecked(),
+            unify_exposure=self.unify.isChecked(),
+            homogenize_flats=self.homogenize.isChecked(),
+            distortion=self.distortion.key() or "off",
+            light_pollution=self.lp.key() or "off",
+            light_pollution_strength=self.lp_strength.value() / 100.0,
+            iaa=self.iaa.isChecked(),
+            enhance_stars=self.enhance_stars.isChecked(),
+            enhance_strength=self.enhance_amount.value() / 100.0,
+            merge_pixels=self.merge_pixels.isChecked(),
+            color_space=self.color.key() or "srgb",
+            output_format=self.format.key() or "tiff",
+            timelapse=self.timelapse.isChecked(),
+            timelapse_frames=int(self.tl_frames.value()),
+            sigma=float(self.sigma.value()),
+        )
+
+    def set_mask_label(self, mask: SkyMask):
+        self.mask_label.setText(mask.label())
+
+    def set_streak_state(self, has_mask: bool):
+        if has_mask:
+            self.streak_label.setText("Streak mask ready")
+            self.streak_label.setStyleSheet(f"color: {ACCENT_SOFT}; font-size: 11px;")
+        else:
+            self.streak_label.setText("No streak painted")
+            self.streak_label.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        self.streak_clear.setEnabled(bool(has_mask))
+
+    def set_busy(self, busy: bool):
+        self.setEnabled(not busy)

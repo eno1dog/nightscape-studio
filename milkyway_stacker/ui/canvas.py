@@ -1,0 +1,827 @@
+"""The central image canvas: zoom, pan, compare, mask overlay and painting."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
+from PySide6.QtWidgets import QSizePolicy, QWidget
+
+from .theme import (
+    ACCENT,
+    ACCENT_SOFT,
+    CANVAS,
+    MUTED,
+    TEXT,
+    TEXT_DIM,
+)
+
+
+def _rgb_image(array: np.ndarray | None) -> QImage | None:
+    if array is None:
+        return None
+    arr = np.ascontiguousarray(array)
+    if arr.ndim == 2:
+        arr = np.repeat(arr[..., None], 3, axis=2)
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    arr = np.ascontiguousarray(arr[..., :3])
+    h, w = arr.shape[:2]
+    return QImage(arr.data, w, h, arr.strides[0], QImage.Format.Format_RGB888).copy()
+
+
+def _rgba_image(array: np.ndarray | None) -> QImage | None:
+    if array is None:
+        return None
+    arr = np.asarray(array)
+    if arr.ndim == 2:
+        arr = np.stack([
+            np.full_like(arr, 255, dtype=np.uint8),
+            arr,
+            arr,
+            np.full_like(arr, 255, dtype=np.uint8),
+        ], axis=2)
+    if arr.ndim != 3 or arr.shape[2] < 4:
+        return None
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    arr = np.ascontiguousarray(arr[..., :4])
+    h, w = arr.shape[:2]
+    return QImage(arr.data, w, h, arr.strides[0], QImage.Format.Format_RGBA8888).copy()
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return low if value < low else high if value > high else value
+
+
+class ImageCanvas(QWidget):
+    zoom_changed = Signal(float)
+    compare_changed = Signal(str)
+    streak_painted = Signal(object)      # uint8 mask or None
+    crop_changed = Signal(object)        # normalized [x0,y0,x1,y1] or None
+    point_picked = Signal(float, float)  # normalized image coordinates
+    cursor_info = Signal(int, int)
+    message = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("canvas")
+        self.setMinimumSize(520, 360)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        self._after: QImage | None = None
+        self._before: QImage | None = None
+        self._overlay: QImage | None = None
+        self._overlay_opacity = 0.55
+        self._show_overlay = True
+        self._message = "Add frames to begin"
+        self._detail = "Drop RAW or TIFF photos here — or open a sample project."
+        self._detail_short = ""
+
+        self._fit = True
+        self._zoom = 1.0
+        self._pan = QPointF(0.0, 0.0)
+
+        self._compare = "off"
+        self._show_before = False
+        self._split = 0.5
+        self._dragging_split = False
+
+        self._paint_mode = "none"       # none | streak | erase
+        self._brush = 26.0
+        self._strokes: list[list[tuple[float, float]]] = []
+        self._current: list[tuple[float, float]] | None = None
+        self._hover: QPointF | None = None
+
+        self._crop_mode = False
+        self._crop: list[float] | None = None
+        self._crop_start: QPointF | None = None
+        self._crop_current: QPointF | None = None
+
+        self._pick_mode = False
+        self._panning = False
+        self._pan_start = QPointF(0.0, 0.0)
+        self._pan_origin = QPointF(0.0, 0.0)
+        self._update_cursor()
+
+    # ------------------------------------------------------------------ data
+    def has_image(self) -> bool:
+        return self._after is not None
+
+    def image_size(self) -> QSize:
+        return self._after.size() if self._after is not None else QSize()
+
+    def set_images(self, after: np.ndarray | None, before: np.ndarray | None = None,
+                   detail: str = "", preserve_view: bool = True):
+        old_size = self._after.size() if self._after is not None else QSize()
+        self._after = _rgb_image(after)
+        self._before = _rgb_image(before)
+        if detail:
+            self._detail_short = detail
+        if self._after is None:
+            self._fit = True
+            self._pan = QPointF(0.0, 0.0)
+            self.update()
+            return
+        if not preserve_view or old_size != self._after.size():
+            self._fit = True
+            self._pan = QPointF(0.0, 0.0)
+        self._crop_start = None
+        self._crop_current = None
+        self.update()
+        self._emit_zoom()
+
+    def clear(self, message: str = "", detail: str = ""):
+        self._after = None
+        self._before = None
+        self._overlay = None
+        self._strokes.clear()
+        self._current = None
+        self._crop = None
+        self._pick_mode = False
+        self._paint_mode = "none"
+        self._crop_mode = False
+        if message:
+            self._message = message
+        if detail:
+            self._detail = detail
+        self._fit = True
+        self._pan = QPointF(0.0, 0.0)
+        self.update()
+
+    def set_message(self, message: str, detail: str = ""):
+        self._message = message
+        if detail:
+            self._detail = detail
+        if self._after is None:
+            self.update()
+
+    def set_detail(self, detail: str):
+        self._detail_short = detail
+        self.update()
+
+    def set_overlay(self, rgba: np.ndarray | None, opacity: float = 0.55):
+        self._overlay = _rgba_image(rgba)
+        self._overlay_opacity = float(max(0.0, min(1.0, opacity)))
+        self.update()
+
+    def set_show_overlay(self, flag: bool):
+        self._show_overlay = bool(flag)
+        self.update()
+
+    def show_overlay(self) -> bool:
+        return self._show_overlay
+
+    # ------------------------------------------------------------------ zoom
+    def _fit_scale(self) -> float:
+        if self._after is None:
+            return 1.0
+        margin = 28
+        available_w = max(40, self.width() - margin)
+        available_h = max(40, self.height() - margin)
+        iw = max(1, self._after.width())
+        ih = max(1, self._after.height())
+        return min(available_w / iw, available_h / ih)
+
+    def scale(self) -> float:
+        return self._fit_scale() if self._fit else self._zoom
+
+    def zoom_fit(self):
+        self._fit = True
+        self._pan = QPointF(0.0, 0.0)
+        self.update()
+        self._emit_zoom()
+
+    def zoom_actual(self):
+        if self._after is None:
+            return
+        self._fit = False
+        self._zoom = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        self.update()
+        self._emit_zoom()
+
+    def zoom_in(self):
+        self._zoom_to(self.scale() * 1.25)
+
+    def zoom_out(self):
+        self._zoom_to(self.scale() / 1.25)
+
+    def _zoom_to(self, target: float, anchor: QPointF | None = None):
+        if self._after is None:
+            return
+        target = _clamp(target, 0.02, 24.0)
+        if anchor is None:
+            anchor = QPointF(self.width() / 2.0, self.height() / 2.0)
+        old_scale = self.scale()
+        old_rect = self._image_rect()
+        if old_scale <= 0:
+            return
+        image_point = QPointF(
+            (anchor.x() - old_rect.left()) / old_scale,
+            (anchor.y() - old_rect.top()) / old_scale,
+        )
+        self._fit = False
+        self._zoom = target
+        center = QPointF(self.width() / 2.0, self.height() / 2.0)
+        iw = self._after.width()
+        ih = self._after.height()
+        pan_x = anchor.x() - center.x() + (iw * target / 2.0) - image_point.x() * target
+        pan_y = anchor.y() - center.y() + (ih * target / 2.0) - image_point.y() * target
+        self._pan = QPointF(pan_x, pan_y)
+        self.update()
+        self._emit_zoom()
+
+    def _emit_zoom(self):
+        self.zoom_changed.emit(self.scale())
+
+    def _image_rect(self) -> QRectF:
+        if self._after is None:
+            return QRectF()
+        scale = self.scale()
+        iw = self._after.width() * scale
+        ih = self._after.height() * scale
+        cx = self.width() / 2.0 + self._pan.x()
+        cy = self.height() / 2.0 + self._pan.y()
+        return QRectF(cx - iw / 2.0, cy - ih / 2.0, iw, ih)
+
+    def _to_image(self, pos: QPointF) -> QPointF | None:
+        if self._after is None:
+            return None
+        rect = self._image_rect()
+        if not rect.contains(pos):
+            return None
+        scale = self.scale()
+        return QPointF((pos.x() - rect.left()) / scale,
+                       (pos.y() - rect.top()) / scale)
+
+    def _to_widget(self, x: float, y: float) -> QPointF:
+        rect = self._image_rect()
+        scale = self.scale()
+        return QPointF(rect.left() + x * scale, rect.top() + y * scale)
+
+    # -------------------------------------------------------------- compare
+    def set_compare(self, mode: str):
+        self._compare = mode if mode in ("off", "split", "toggle") else "off"
+        if self._compare != "toggle":
+            self._show_before = False
+        self.compare_changed.emit(self._compare)
+        self.update()
+
+    def compare_mode(self) -> str:
+        return self._compare
+
+    def set_show_before(self, flag: bool):
+        self._show_before = bool(flag)
+        self.update()
+
+    # --------------------------------------------------------------- painting
+    def set_paint_mode(self, mode: str, brush: float | None = None):
+        self._paint_mode = mode if mode in ("none", "streak", "erase") else "none"
+        if brush is not None:
+            self._brush = max(3.0, float(brush))
+        if self._paint_mode != "none":
+            self._crop_mode = False
+            self._pick_mode = False
+        self._update_cursor()
+        self.update()
+
+    def paint_mode(self) -> str:
+        return self._paint_mode
+
+    def set_brush_size(self, size: float):
+        self._brush = max(3.0, float(size))
+        self.update()
+
+    def clear_strokes(self):
+        self._strokes.clear()
+        self._current = None
+        self.streak_painted.emit(None)
+        self.update()
+
+    def has_strokes(self) -> bool:
+        return bool(self._strokes)
+
+    def _begin_stroke(self, image_pos: QPointF):
+        if self._paint_mode == "erase":
+            self._erase_at(image_pos)
+            self._current = []
+            return
+        if self._paint_mode == "streak":
+            self._current = [(image_pos.x(), image_pos.y())]
+            self.update()
+
+    def _extend_stroke(self, image_pos: QPointF):
+        if self._current is None:
+            return
+        point = (image_pos.x(), image_pos.y())
+        if self._current:
+            last = self._current[-1]
+            if math.hypot(point[0] - last[0], point[1] - last[1]) < 0.8:
+                return
+        self._current.append(point)
+        self.update()
+
+    def _finish_stroke(self):
+        if self._paint_mode == "erase":
+            self._current = None
+            self.streak_painted.emit(self._stroke_mask())
+            return
+        if self._current:
+            if len(self._current) == 1:
+                x, y = self._current[0]
+                self._current = [(x, y), (x + 0.1, y + 0.1)]
+            self._strokes.append(self._current)
+        self._current = None
+        self.streak_painted.emit(self._stroke_mask())
+        self.update()
+
+    def _erase_at(self, image_pos: QPointF):
+        radius = self._brush * 0.5
+        changed = False
+        kept: list[list[tuple[float, float]]] = []
+        for stroke in self._strokes:
+            segments: list[list[tuple[float, float]]] = []
+            current: list[tuple[float, float]] = []
+            for x, y in stroke:
+                if math.hypot(x - image_pos.x(), y - image_pos.y()) <= radius:
+                    changed = True
+                    if len(current) > 1:
+                        segments.append(current)
+                    current = []
+                else:
+                    current.append((x, y))
+            if len(current) > 1:
+                segments.append(current)
+            kept.extend(segments)
+        if changed:
+            self._strokes = kept
+            self.update()
+
+    def _stroke_mask(self) -> np.ndarray | None:
+        if self._after is None or not self._strokes:
+            return None
+        width, height = self._after.width(), self._after.height()
+        mask = QImage(width, height, QImage.Format.Format_Grayscale8)
+        mask.fill(0)
+        painter = QPainter(mask)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(255, 255, 255), self._brush,
+                   Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                   Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(QColor(255, 255, 255))
+        for stroke in self._strokes:
+            if len(stroke) < 2:
+                continue
+            path = QPainterPath(QPointF(*stroke[0]))
+            for x, y in stroke[1:]:
+                path.lineTo(QPointF(x, y))
+            painter.drawPath(path)
+        painter.end()
+        stride = mask.bytesPerLine()
+        data = np.frombuffer(mask.constBits(), dtype=np.uint8)
+        usable = data[:stride * height].reshape(height, stride)[:, :width]
+        out = (usable > 0).astype(np.uint8) * 255
+        return out if out.any() else None
+
+    # ------------------------------------------------------------------ crop
+    def set_crop_mode(self, flag: bool):
+        self._crop_mode = bool(flag)
+        if self._crop_mode:
+            self._paint_mode = "none"
+            self._pick_mode = False
+        self._update_cursor()
+        self.update()
+
+    def crop_mode(self) -> bool:
+        return self._crop_mode
+
+    def set_crop(self, crop: list[float] | None):
+        self._crop = list(map(float, crop)) if crop else None
+        self.update()
+
+    def clear_crop(self):
+        self._crop = None
+        self._crop_start = None
+        self._crop_current = None
+        self.crop_changed.emit(None)
+        self.update()
+
+    def _crop_display_rect(self) -> QRectF | None:
+        crop = self._display_crop()
+        if crop is None:
+            return None
+        rect = self._image_rect()
+        x0, y0, x1, y1 = crop
+        return QRectF(rect.left() + x0 * rect.width(),
+                      rect.top() + y0 * rect.height(),
+                      max(1.0, (x1 - x0) * rect.width()),
+                      max(1.0, (y1 - y0) * rect.height()))
+
+    def _display_crop(self) -> list[float] | None:
+        if self._crop_start is not None and self._crop_current is not None:
+            a = self._crop_start
+            b = self._crop_current
+            x0, x1 = sorted((a.x(), b.x()))
+            y0, y1 = sorted((a.y(), b.y()))
+            return [x0, y0, x1, y1]
+        return self._crop
+
+    # ------------------------------------------------------------------ pick
+    def set_pick_mode(self, flag: bool):
+        self._pick_mode = bool(flag)
+        if self._pick_mode:
+            self._paint_mode = "none"
+            self._crop_mode = False
+        self._update_cursor()
+        self.update()
+
+    def pick_mode(self) -> bool:
+        return self._pick_mode
+
+    # ---------------------------------------------------------------- events
+    def _update_cursor(self):
+        if self._after is None:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        elif self._paint_mode in ("streak", "erase") or self._crop_mode \
+                or self._pick_mode:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        elif self._panning:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._emit_zoom()
+
+    def wheelEvent(self, event):  # noqa: N802 - Qt API
+        if self._after is None:
+            event.ignore()
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            event.ignore()
+            return
+        factor = 1.0016 ** float(delta)
+        self._zoom_to(self.scale() * factor, event.position())
+        event.accept()
+
+    def mousePressEvent(self, event):  # noqa: N802 - Qt API
+        if self._after is None:
+            return
+        pos = event.position()
+        button = event.button()
+        if self._compare == "split" and button == Qt.MouseButton.LeftButton:
+            rect = self._image_rect()
+            split_x = rect.left() + rect.width() * self._split
+            if (rect.top() <= pos.y() <= rect.bottom()
+                    and abs(pos.x() - split_x) <= 9.0):
+                self._dragging_split = True
+                return
+        image_pos = self._to_image(pos)
+        if image_pos is None:
+            return
+        if button == Qt.MouseButton.LeftButton and self._pick_mode:
+            fx = image_pos.x() / max(1, self._after.width())
+            fy = image_pos.y() / max(1, self._after.height())
+            self._pick_mode = False
+            self._update_cursor()
+            self.point_picked.emit(fx, fy)
+            return
+        if button == Qt.MouseButton.LeftButton and self._crop_mode:
+            self._crop_start = QPointF(
+                image_pos.x() / max(1, self._after.width()),
+                image_pos.y() / max(1, self._after.height()))
+            self._crop_current = self._crop_start
+            self.update()
+            return
+        if button in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton) \
+                and self._paint_mode != "none":
+            if button == Qt.MouseButton.RightButton:
+                if self._paint_mode == "streak":
+                    self.set_paint_mode("erase")
+                self._erase_at(image_pos)
+                self._current = []
+            else:
+                self._begin_stroke(image_pos)
+            return
+        if button in (Qt.MouseButton.MiddleButton, Qt.MouseButton.LeftButton):
+            self._panning = True
+            self._pan_start = pos
+            self._pan_origin = QPointF(self._pan)
+            self._update_cursor()
+
+    def mouseMoveEvent(self, event):  # noqa: N802 - Qt API
+        pos = event.position()
+        if self._after is not None:
+            image_pos = self._to_image(pos)
+            if image_pos is not None:
+                self._hover = image_pos
+                self.cursor_info.emit(int(image_pos.x()), int(image_pos.y()))
+            else:
+                self._hover = None
+        if self._dragging_split:
+            rect = self._image_rect()
+            if rect.width() > 0:
+                self._split = _clamp((pos.x() - rect.left()) / rect.width(),
+                                     0.02, 0.98)
+                self.update()
+            return
+        if self._panning:
+            delta = pos - self._pan_start
+            self._pan = self._pan_origin + delta
+            self.update()
+            return
+        if self._crop_start is not None and self._after is not None:
+            image_pos = self._to_image(pos)
+            if image_pos is not None:
+                x = image_pos.x() / max(1, self._after.width())
+                y = image_pos.y() / max(1, self._after.height())
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                    start = self._crop_start
+                    side = min(abs(x - start.x()), abs(y - start.y()))
+                    x = start.x() + math.copysign(side, x - start.x())
+                    y = start.y() + math.copysign(side, y - start.y())
+                self._crop_current = QPointF(_clamp(x, 0, 1), _clamp(y, 0, 1))
+                self.update()
+            return
+        if self._paint_mode != "none":
+            image_pos = self._to_image(pos)
+            if image_pos is not None:
+                if self._paint_mode == "erase" and self._current is not None:
+                    self._erase_at(image_pos)
+                elif self._current is not None:
+                    self._extend_stroke(image_pos)
+        if self._paint_mode != "none" or self._crop_mode or self._pick_mode:
+            self.update()
+        elif self._hover is not None:
+            self.update()
+
+    def mouseReleaseEvent(self, event):  # noqa: N802 - Qt API
+        if self._dragging_split:
+            self._dragging_split = False
+            return
+        if self._panning:
+            self._panning = False
+            self._update_cursor()
+            return
+        if self._crop_start is not None:
+            crop = self._display_crop()
+            self._crop_start = None
+            self._crop_current = None
+            if crop is not None and (crop[2] - crop[0]) > 0.01 \
+                    and (crop[3] - crop[1]) > 0.01:
+                self._crop = crop
+                self.crop_changed.emit(list(crop))
+            else:
+                self._crop = None
+                self.crop_changed.emit(None)
+            self.update()
+            return
+        if self._paint_mode != "none" and self._current is not None:
+            self._finish_stroke()
+            return
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802 - Qt API
+        if self._after is None:
+            return
+        if self._pick_mode:
+            return
+        if self._fit:
+            self.zoom_actual()
+        else:
+            self.zoom_fit()
+
+    def leaveEvent(self, event):  # noqa: N802 - Qt API
+        self._hover = None
+        self.update()
+
+    def keyPressEvent(self, event):  # noqa: N802 - Qt API
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            self._paint_mode = "none"
+            self._crop_mode = False
+            self._pick_mode = False
+            self._crop_start = None
+            self._crop_current = None
+            self._update_cursor()
+            self.update()
+            return
+        if key == Qt.Key.Key_F:
+            self.zoom_fit()
+            return
+        if key in (Qt.Key.Key_1, Qt.Key.Key_0):
+            self.zoom_actual()
+            return
+        super().keyPressEvent(event)
+
+    # ---------------------------------------------------------------- paint
+    def paintEvent(self, event):  # noqa: N802 - Qt API
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        gradient = QLinearGradient(0, 0, 0, self.height())
+        gradient.setColorAt(0.0, QColor("#0a0f16"))
+        gradient.setColorAt(1.0, QColor(CANVAS))
+        painter.fillRect(self.rect(), gradient)
+
+        if self._after is None:
+            self._paint_placeholder(painter)
+            painter.end()
+            return
+
+        rect = self._image_rect()
+        painter.save()
+        painter.setClipRect(rect)
+        if self._show_before and self._before is not None and self._compare == "toggle":
+            painter.drawImage(rect, self._before)
+        elif self._compare == "split" and self._before is not None:
+            painter.drawImage(rect, self._after)
+            split_x = rect.left() + rect.width() * self._split
+            painter.save()
+            painter.setClipRect(QRectF(rect.left(), rect.top(),
+                                       split_x - rect.left(), rect.height()))
+            painter.drawImage(rect, self._before)
+            painter.restore()
+        else:
+            painter.drawImage(rect, self._after)
+
+        if self._overlay is not None and self._show_overlay:
+            painter.setOpacity(self._overlay_opacity)
+            painter.drawImage(rect, self._overlay)
+            painter.setOpacity(1.0)
+        painter.restore()
+
+        self._paint_strokes(painter, rect)
+        self._paint_crop(painter, rect)
+        if self._compare == "split" and self._before is not None:
+            self._paint_compare_divider(painter, rect)
+
+        if self._paint_mode != "none" and self._hover is not None:
+            self._paint_brush_cursor(painter)
+        if self._pick_mode:
+            self._paint_pick_hint(painter)
+
+        self._paint_hud(painter, rect)
+        painter.end()
+
+    def _paint_placeholder(self, painter: QPainter):
+        center = QPointF(self.width() / 2.0, self.height() / 2.0 - 18)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(240, 180, 92, 16))
+        painter.drawEllipse(center, 36, 36)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(240, 180, 92, 90), 1.2))
+        painter.drawEllipse(center, 36, 36)
+        font = QFont(self.font())
+        font.setPointSize(22)
+        painter.setFont(font)
+        painter.setPen(QColor(ACCENT_SOFT))
+        painter.drawText(QRectF(center.x() - 22, center.y() - 24, 44, 44),
+                         Qt.AlignmentFlag.AlignCenter, "✦")
+        font.setPointSize(15)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        painter.setPen(QColor(TEXT))
+        painter.drawText(QRectF(0, center.y() + 54, self.width(), 26),
+                         Qt.AlignmentFlag.AlignCenter, self._message)
+        font.setPointSize(11)
+        font.setWeight(QFont.Weight.Normal)
+        painter.setFont(font)
+        painter.setPen(QColor(MUTED))
+        painter.drawText(QRectF(40, center.y() + 82, self.width() - 80, 40),
+                         Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+                         self._detail)
+
+    def _paint_strokes(self, painter: QPainter, rect: QRectF):
+        strokes = self._strokes + ([self._current] if self._current else [])
+        if not strokes:
+            return
+        scale = self.scale()
+        painter.save()
+        painter.setClipRect(rect)
+        pen = QPen(QColor(255, 96, 96, 175), max(2.0, self._brush * scale),
+                   Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                   Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for stroke in strokes:
+            if not stroke:
+                continue
+            if len(stroke) == 1:
+                point = self._to_widget(*stroke[0])
+                painter.drawPoint(point)
+                continue
+            path = QPainterPath(self._to_widget(*stroke[0]))
+            for x, y in stroke[1:]:
+                path.lineTo(self._to_widget(x, y))
+            painter.drawPath(path)
+        painter.restore()
+
+    def _paint_crop(self, painter: QPainter, rect: QRectF):
+        crop_rect = self._crop_display_rect()
+        if crop_rect is None:
+            return
+        if self._crop_mode or self._crop is not None:
+            shade = QColor(0, 0, 0, 120)
+            painter.fillRect(QRectF(rect.left(), rect.top(),
+                                    rect.width(), crop_rect.top() - rect.top()), shade)
+            painter.fillRect(QRectF(rect.left(), crop_rect.bottom(),
+                                    rect.width(), rect.bottom() - crop_rect.bottom()), shade)
+            painter.fillRect(QRectF(rect.left(), crop_rect.top(),
+                                    crop_rect.left() - rect.left(),
+                                    crop_rect.height()), shade)
+            painter.fillRect(QRectF(crop_rect.right(), crop_rect.top(),
+                                    rect.right() - crop_rect.right(),
+                                    crop_rect.height()), shade)
+        painter.setPen(QPen(QColor(ACCENT), 1.3))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(crop_rect)
+        if self._crop_mode:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(ACCENT))
+            handle = 4.0
+            for point in (crop_rect.topLeft(), crop_rect.topRight(),
+                          crop_rect.bottomLeft(), crop_rect.bottomRight()):
+                painter.drawRect(QRectF(point.x() - handle, point.y() - handle,
+                                        handle * 2, handle * 2))
+
+    def _paint_compare_divider(self, painter: QPainter, rect: QRectF):
+        split_x = rect.left() + rect.width() * self._split
+        painter.setPen(QPen(QColor(255, 255, 255, 150), 1))
+        painter.drawLine(QPointF(split_x, rect.top()), QPointF(split_x, rect.bottom()))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 26, 34, 235))
+        painter.drawEllipse(QPointF(split_x, rect.center().y()), 11, 20)
+        painter.setBrush(QColor(ACCENT))
+        for dx in (-3.0, 3.0):
+            painter.drawEllipse(QPointF(split_x + dx, rect.center().y()), 1.7, 1.7)
+        font = QFont(self.font())
+        font.setPointSize(9)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        painter.setPen(QColor(255, 255, 255, 190))
+        painter.drawText(QRectF(rect.left() + 12, rect.top() + 10, 90, 20),
+                         Qt.AlignmentFlag.AlignLeft, "BEFORE")
+        painter.drawText(QRectF(rect.right() - 102, rect.top() + 10, 90, 20),
+                         Qt.AlignmentFlag.AlignRight, "AFTER")
+
+    def _paint_brush_cursor(self, painter: QPainter):
+        if self._hover is None:
+            return
+        point = self._to_widget(self._hover.x(), self._hover.y())
+        radius = max(3.0, self._brush * self.scale() / 2.0)
+        colour = QColor(255, 110, 110) if self._paint_mode == "erase" else QColor(240, 180, 92)
+        painter.setPen(QPen(QColor(0, 0, 0, 160), 2.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(point, radius + 1, radius + 1)
+        painter.setPen(QPen(colour, 1.2))
+        painter.drawEllipse(point, radius, radius)
+
+    def _paint_pick_hint(self, painter: QPainter):
+        font = QFont(self.font())
+        font.setPointSize(10)
+        painter.setFont(font)
+        text = "Click a neutral sky patch"
+        metrics = painter.fontMetrics()
+        width = metrics.horizontalAdvance(text) + 20
+        rect = QRectF(self.width() / 2.0 - width / 2.0, 14, width, 24)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(15, 20, 27, 230))
+        painter.drawRoundedRect(rect, 6, 6)
+        painter.setPen(QColor(ACCENT_SOFT))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_hud(self, painter: QPainter, rect: QRectF):
+        scale = self.scale()
+        text = f"{'Fit' if self._fit else 'Zoom'}  ·  {scale * 100:.0f}%"
+        font = QFont(self.font())
+        font.setPointSize(9)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        width = metrics.horizontalAdvance(text) + 16
+        box = QRectF(rect.left() + 8, rect.bottom() - 28, width, 20)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(8, 11, 16, 205))
+        painter.drawRoundedRect(box, 6, 6)
+        painter.setPen(QColor(TEXT_DIM))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+        if self._detail_short:
+            painter.setPen(QColor(MUTED))
+            painter.drawText(QRectF(rect.left() + 8, rect.top() + 8, rect.width() - 16, 20),
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
+                             self._detail_short)

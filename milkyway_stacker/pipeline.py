@@ -1,0 +1,562 @@
+"""Job orchestration: load, calibrate, align, stack, enhance, save."""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import shutil
+import tempfile
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+import numpy as np
+
+from .align import Alignment, estimate_alignment, identity_alignment
+from .calibration import (
+    CalibrationError,
+    apply_calibration,
+    build_master_dark,
+    build_master_flat,
+)
+from .config import StackSettings
+from .enhance import apply_enhancements
+from .imageops import (
+    hot_pixel_clean,
+    luma,
+    preview_from_linear,
+    resize,
+    to_float,
+)
+from .mask import SkyMask
+from .output import save_result
+from .rawio import ImageLoadError, decode_image
+from .segmentation import auto_sky_alpha
+from .stack import align_only_export, stack_images
+from .stars import detect_stars
+from .trails import estimate_gap_length, fill_gaps, remove_streaks
+
+ProgressFn = Callable[[float, str], None]
+LogFn = Callable[[str], None]
+CancelFn = Callable[[], bool]
+
+
+class PipelineError(RuntimeError):
+    pass
+
+
+class CancelledError(RuntimeError):
+    pass
+
+
+@dataclass
+class StackJob:
+    star_paths: list[str]
+    base_index: int = -1
+    dark_paths: list[str] = field(default_factory=list)
+    flat_paths: list[str] = field(default_factory=list)
+    output_path: str = ""
+    settings: StackSettings = field(default_factory=StackSettings)
+    mask: SkyMask = field(default_factory=SkyMask)
+    preview: bool = False
+    preview_max_dim: int = 1500
+    keep_image: bool = False
+    streak_mask: np.ndarray | None = None
+
+
+@dataclass
+class StackResult:
+    preview: np.ndarray
+    image: np.ndarray | None = None
+    valid: np.ndarray | None = None
+    sky_alpha: np.ndarray | None = None
+    stats: dict = field(default_factory=dict)
+    output_paths: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LoadedSet:
+    arrays: list
+    tempdir: str | None = None
+    memmap: bool = False
+
+    def cleanup(self):
+        if self.memmap:
+            for a in self.arrays:
+                try:
+                    del a
+                except Exception:
+                    pass
+        self.arrays.clear()
+        if self.tempdir:
+            shutil.rmtree(self.tempdir, ignore_errors=True)
+            self.tempdir = None
+
+
+def _check(cancel: CancelFn | None):
+    if cancel is not None and cancel():
+        raise CancelledError("Cancelled.")
+
+
+def _physical_memory() -> int:
+    try:
+        return int(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+    except Exception:
+        return 8 * 1024 ** 3
+
+
+def _median_sky(arr: np.ndarray, alpha: np.ndarray) -> float:
+    step = max(1, max(arr.shape[:2]) // 600)
+    small = to_float(arr[::step, ::step])
+    a = alpha[::step, ::step] > 0.5
+    vals = luma(small)
+    sample = vals[a] if np.any(a) else vals.ravel()
+    if sample.size == 0:
+        return 0.0
+    return float(np.median(sample))
+
+
+def _match_master(master: np.ndarray | None, shape: tuple[int, int],
+                  preview: bool) -> np.ndarray | None:
+    if master is None:
+        return None
+    if master.shape[:2] == shape:
+        return master
+    if preview:
+        return resize(master, shape[1], shape[0])
+    raise PipelineError(
+        "Calibration frames do not match the star images' resolution. "
+        "Use dark/flat frames from the same camera and resolution."
+    )
+
+
+def _scale_array(arr: np.ndarray, gain: float):
+    if abs(gain - 1.0) < 1e-4:
+        return
+    step = 512
+    for y0 in range(0, arr.shape[0], step):
+        block = arr[y0:y0 + step].astype(np.float32)
+        block *= gain
+        arr[y0:y0 + step] = np.clip(block + 0.5, 0, 65535).astype(np.uint16)
+
+
+def _load_arrays(
+    job: StackJob,
+    settings: StackSettings,
+    progress: ProgressFn,
+    log: LogFn,
+    cancel: CancelFn,
+):
+    preview = job.preview
+    max_dim = job.preview_max_dim if preview else None
+    half = True if preview else False
+
+    dark = flat = None
+    if job.dark_paths:
+        progress(0.01, "Building master dark…")
+        dark = build_master_dark(job.dark_paths, progress=lambda f, m: progress(0.01 + 0.045 * f, m),
+                                 cancel=cancel, max_dim=max_dim, half_size=half)
+        log(f"Master dark built from {len(job.dark_paths)} frames.")
+    if job.flat_paths:
+        progress(0.06, "Building master flat…")
+        flat = build_master_flat(job.flat_paths, homogenize=settings.homogenize_flats,
+                                 progress=lambda f, m: progress(0.06 + 0.045 * f, m),
+                                 cancel=cancel, max_dim=max_dim, half_size=half)
+        log(f"Master flat built from {len(job.flat_paths)} frames.")
+
+    n = len(job.star_paths)
+    first = True
+    h = w = 0
+    memmap = False
+    tempdir = None
+    arrays: list[np.ndarray] = []
+    medians: list[float] = []
+    alpha = None
+
+    total_bytes_est = 0
+    for i, path in enumerate(job.star_paths):
+        _check(cancel)
+        try:
+            arr, info = decode_image(path, half_size=half, max_dim=max_dim)
+        except ImageLoadError:
+            raise
+        except Exception as exc:
+            raise PipelineError(f"Could not load {os.path.basename(path)}:\n{exc}") from exc
+
+        if first:
+            h, w = arr.shape[:2]
+            alpha = job.mask.alpha(h, w)
+            total_bytes_est = h * w * 3 * 2 * n
+            budget = int(_physical_memory() * 0.40)
+            memmap = (not preview) and total_bytes_est > budget
+            if memmap:
+                tempdir = tempfile.mkdtemp(prefix="mws_cache_")
+                log(
+                    f"Images are large ({total_bytes_est / 1e9:.1f} GB total); "
+                    "using a temporary disk cache to keep memory low."
+                )
+            first = False
+        elif arr.shape[:2] != (h, w):
+            if preview:
+                arr = resize(arr, w, h)
+            else:
+                raise PipelineError(
+                    "Star images have different resolutions. All frames must come "
+                    f"from the same camera.\n\n{os.path.basename(path)} is "
+                    f"{arr.shape[1]}x{arr.shape[0]}, expected {w}x{h}."
+                )
+
+        dark_m = _match_master(dark, (h, w), preview)
+        flat_m = _match_master(flat, (h, w), preview)
+        if dark_m is not None or flat_m is not None:
+            arr = apply_calibration(arr, dark_m, flat_m)
+        if settings.reduce_dynamic_noise:
+            arr = hot_pixel_clean(arr)
+
+        medians.append(_median_sky(arr, alpha))
+        if memmap:
+            mm = np.memmap(
+                os.path.join(tempdir, f"frame_{i:04d}.dat"),
+                dtype=np.uint16, mode="w+", shape=(h, w, 3),
+            )
+            mm[:] = arr
+            mm.flush()
+            arrays.append(mm)
+        else:
+            arrays.append(arr)
+        progress(0.10 + 0.22 * (i + 1) / n,
+                 f"Loading frame {i + 1}/{n} · {os.path.basename(path)}")
+
+    if not arrays:
+        raise PipelineError("No star images were loaded.")
+
+    if settings.unify_exposure and len(arrays) > 1:
+        base_idx = job.base_index if 0 <= job.base_index < len(arrays) else len(arrays) // 2
+        base_med = medians[base_idx] if medians[base_idx] > 1e-7 else 1.0
+        adjusted = 0
+        for i, arr in enumerate(arrays):
+            if i == base_idx or medians[i] <= 1e-7:
+                continue
+            gain = float(np.clip(base_med / medians[i], 0.3, 4.0))
+            if abs(gain - 1.0) > 0.02:
+                _scale_array(arr, gain)
+                adjusted += 1
+        if adjusted:
+            log(f"Unified exposure on {adjusted} frames (background matched to base).")
+
+    return LoadedSet(arrays=arrays, tempdir=tempdir, memmap=memmap), alpha
+
+
+def _align_arrays(
+    arrays: list[np.ndarray],
+    alpha: np.ndarray,
+    base: int,
+    settings: StackSettings,
+    preview: bool,
+    progress: ProgressFn,
+    log: LogFn,
+    cancel: CancelFn,
+):
+    n = len(arrays)
+    max_dim = 1200 if preview else 2200
+    transforms: list[Alignment | None] = [None] * n
+
+    if settings.mode == "trails" and not settings.trail_align:
+        transforms = [identity_alignment() for _ in range(n)]
+        return transforms, list(range(n)), [], []
+
+    h, w = arrays[0].shape[:2]
+    progress(0.36, "Detecting stars in the base image…")
+    base_stars = detect_stars(arrays[base], alpha, max_stars=400, max_dim=max_dim)
+    log(f"Detected {len(base_stars)} stars in the base image.")
+    if len(base_stars) < 6:
+        raise PipelineError(
+            "Not enough stars were detected in the base image.\n\n"
+            "Tips:\n"
+            "• Use longer exposures / higher ISO so stars are clearly visible.\n"
+            "• If the frame has lots of landscape, set a Sky region mask so the "
+            "foreground is ignored.\n"
+            "• Make sure the base image is a star frame, not a dark/flat."
+        )
+
+    ok: list[int] = [base]
+    failed: list[int] = []
+    transforms[base] = identity_alignment()
+
+    for i in range(n):
+        _check(cancel)
+        if i == base:
+            continue
+        try:
+            stars = detect_stars(arrays[i], alpha, max_stars=400, max_dim=max_dim)
+            al = estimate_alignment(
+                base_stars, stars, (h, w), arrays[i].shape[:2],
+                mode=settings.distortion,
+            )
+        except Exception as exc:  # keep going, report the frame
+            al = Alignment(success=False, note=str(exc))
+        if al.success and al.inliers >= 6:
+            transforms[i] = al
+            ok.append(i)
+            log(f"Frame {i + 1}: {al.summary()}")
+        else:
+            failed.append(i)
+            log(
+                f"Frame {i + 1}: could not align ({al.note or 'too few matches'}) "
+                "— skipped."
+            )
+        progress(0.36 + 0.20 * (len(ok) + len(failed)) / max(1, n - 1),
+                 f"Aligning frame {len(ok) + len(failed)}/{n - 1}")
+
+    ok = sorted(set(ok))
+    if not ok:
+        raise PipelineError("No frames could be aligned.")
+    if failed:
+        log(
+            f"{len(failed)} of {n} frames could not be aligned and were skipped. "
+            "Try a larger sky mask or exclude foreground-heavy frames."
+        )
+    return transforms, ok, failed, base_stars
+
+
+def _map_progress(progress: ProgressFn, base: float, span: float) -> ProgressFn:
+    def fn(frac: float, msg: str):
+        progress(base + span * max(0.0, min(1.0, frac)), msg)
+    return fn
+
+
+def _derive_timelapse_path(path: str, index: int, settings: StackSettings) -> str:
+    root, ext = os.path.splitext(path)
+    ext = ".tif" if settings.output_format == "tiff" else ".jpg"
+    return f"{root}_{index:04d}{ext}"
+
+
+def _align_only_dir(path: str) -> str:
+    if not path:
+        raise PipelineError("Choose an output folder for Align only mode.")
+    if os.path.isdir(path) or path.endswith(os.sep):
+        return path
+    root, _ = os.path.splitext(path)
+    return root + "_aligned"
+
+
+def run_job(
+    job: StackJob,
+    progress: ProgressFn | None = None,
+    log: LogFn | None = None,
+    cancel: CancelFn | None = None,
+) -> StackResult:
+    progress = progress or (lambda f, m: None)
+    log = log or (lambda m: None)
+    cancel = cancel or (lambda: False)
+    settings = job.settings
+    settings.validate()
+
+    if not job.star_paths:
+        raise PipelineError("Add at least one star image.")
+
+    n_total = len(job.star_paths)
+    base = job.base_index if 0 <= job.base_index < n_total else n_total // 2
+    started = time.time()
+
+    loaded: LoadedSet | None = None
+    try:
+        progress(0.0, "Preparing…")
+        loaded, alpha = _load_arrays(job, settings, progress, log, cancel)
+        arrays = loaded.arrays
+        h, w = arrays[0].shape[:2]
+
+        # -------------------------------------------------------- segmentation
+        if settings.auto_segment and job.mask.is_all() and settings.mode == "trails":
+            progress(0.32, "Separating sky and foreground…")
+            alpha = auto_sky_alpha(
+                arrays, job.mask,
+                progress=_map_progress(progress, 0.32, 0.03),
+                cancel=cancel,
+            )
+            if np.all(alpha > 0.999):
+                log("Sky and foreground could not be separated automatically.")
+            else:
+                log("Sky and foreground separated automatically.")
+
+        # -------------------------------------------------- painted streak mask
+        if job.streak_mask is not None:
+            progress(0.34, "Removing painted streaks…")
+            changed = remove_streaks(
+                arrays, job.streak_mask, alpha,
+                progress=_map_progress(progress, 0.34, 0.02),
+                cancel=cancel,
+            )
+            if changed:
+                log(f"Removed a painted streak from {changed} frame(s).")
+            else:
+                log("The painted streak region did not need correction.")
+
+        progress(0.36, "Preparing alignment…")
+        transforms, ok_idx, failed_idx, _base_stars = _align_arrays(
+            arrays, alpha, base, settings, job.preview, progress, log, cancel
+        )
+
+        names = [os.path.basename(p) for p in job.star_paths]
+        failed_names = [names[i] for i in failed_idx if i < len(names)]
+
+        stack_settings = settings
+        if job.preview and settings.method == "align_only":
+            stack_settings = dataclasses.replace(settings, method="select")
+
+        # ---------------------------------------------------------- align only
+        if settings.method == "align_only" and not job.preview:
+            out_dir = _align_only_dir(job.output_path)
+            progress(0.56, "Warping and exporting aligned frames…")
+            paths = align_only_export(
+                [arrays[i] for i in ok_idx],
+                [transforms[i] for i in ok_idx],
+                out_dir,
+                [names[i] for i in ok_idx],
+                progress=_map_progress(progress, 0.56, 0.36),
+                cancel=cancel,
+            )
+            log(f"Wrote {len(paths)} aligned linear TIFF frames to {out_dir}")
+            prev = preview_from_linear(
+                to_float(arrays[base]), max_dim=1400
+            )
+            stats = {
+                "frames_total": n_total,
+                "frames_used": len(ok_idx),
+                "failed": failed_names,
+                "base": names[base],
+                "output_dir": out_dir,
+                "elapsed": time.time() - started,
+                "align_only": True,
+                "preview": job.preview,
+            }
+            return StackResult(preview=prev, image=None, sky_alpha=alpha,
+                               stats=stats, output_paths=paths)
+
+        # ------------------------------------------------------------- stacking
+        n_used = len(ok_idx)
+        method = stack_settings.method
+        if settings.mode == "stars" and method in ("select", "freeze") and n_used < 4:
+            log(
+                f"{method} needs 4 or more aligned images ({n_used} available); "
+                "using accumulation instead."
+            )
+            stack_settings = dataclasses.replace(stack_settings, method="accumulate")
+
+        progress(0.56, "Stacking…")
+        try:
+            if settings.timelapse and not job.preview and settings.mode == "stars" \
+                    and settings.method != "align_only":
+                frames = int(max(2, settings.timelapse_frames))
+                if n_used < frames:
+                    raise PipelineError(
+                        f"Time-lapse needs at least {frames} aligned frames; "
+                        f"only {n_used} are available."
+                    )
+                if not job.output_path:
+                    raise PipelineError("Choose an output file for the time-lapse.")
+                groups = n_used - frames + 1
+                out_paths = []
+                last_out = None
+                for g in range(groups):
+                    _check(cancel)
+                    subset = ok_idx[g:g + frames]
+                    sub_arrays = [arrays[i] for i in subset]
+                    sub_T = [transforms[i] for i in subset]
+                    out, valid, _st = stack_images(
+                        sub_arrays, sub_T, stack_settings, alpha,
+                        progress=_map_progress(
+                            progress, 0.56 + 0.26 * g / groups, 0.26 / groups),
+                        cancel=cancel, log=None,
+                    )
+                    out = apply_enhancements(out, valid, alpha, settings, log=None)
+                    path = _derive_timelapse_path(job.output_path, g + 1, settings)
+                    save_result(out, path, settings)
+                    out_paths.append(path)
+                    last_out = out
+                    log(f"Time-lapse frame {g + 1}/{groups} → {os.path.basename(path)}")
+                image = last_out
+                valid = np.ones(image.shape[:2], bool)
+                stack_stats = {"method": "timelapse", "frames": frames,
+                               "groups": groups}
+                progress(0.84, "Time-lapse complete.")
+            else:
+                out, valid, stack_stats = stack_images(
+                    [arrays[i] for i in ok_idx],
+                    [transforms[i] for i in ok_idx],
+                    stack_settings,
+                    alpha,
+                    progress=_map_progress(progress, 0.56, 0.26),
+                    cancel=cancel,
+                    log=log,
+                )
+                if settings.mode == "trails" and settings.gap_fill:
+                    gap_length = int(settings.gap_length)
+                    if settings.gap_auto:
+                        progress(0.82, "Measuring the gap between stars…")
+                        gap_length = estimate_gap_length(
+                            [arrays[i] for i in ok_idx[: min(4, len(ok_idx))]],
+                            alpha,
+                        )
+                        stats_gap = gap_length
+                    else:
+                        stats_gap = gap_length
+                    progress(0.83, "Filling gaps between star positions…")
+                    out, trail_mask = fill_gaps(
+                        out, alpha,
+                        gap_length,
+                        float(settings.gap_sensitivity),
+                        float(settings.gap_amount),
+                        progress=_map_progress(progress, 0.82, 0.02),
+                        cancel=cancel,
+                    )
+                    stack_stats["gap_length"] = int(stats_gap)
+                    stack_stats["gap_pixels"] = int(np.count_nonzero(trail_mask))
+                    log(f"Filled trail gaps {gap_length}px wide.")
+                progress(0.84, "Enhancing…")
+                out = apply_enhancements(out, valid, alpha, settings, log=log)
+                image = out
+                out_paths = []
+                if not job.preview:
+                    if job.output_path:
+                        path = save_result(out, job.output_path, settings)
+                        out_paths = [path]
+                        log(f"Saved {path}")
+                    elif not job.keep_image:
+                        raise PipelineError(
+                            "Choose an output file, then press Stack & Save.")
+        except InterruptedError as exc:
+            raise CancelledError(str(exc)) from exc
+
+        preview = preview_from_linear(image, max_dim=1400)
+        sky_alpha = alpha
+        if sky_alpha is not None and sky_alpha.shape[:2] != image.shape[:2]:
+            sky_alpha = resize(sky_alpha, image.shape[1], image.shape[0])
+        stats = {
+            "frames_total": n_total,
+            "frames_used": n_used,
+            "failed": failed_names,
+            "base": names[base],
+            "stack": stack_stats,
+            "output_paths": out_paths,
+            "elapsed": time.time() - started,
+            "preview": job.preview,
+        }
+        progress(1.0, "Done.")
+        return StackResult(
+            preview=preview,
+            image=image if job.keep_image or job.preview else None,
+            valid=valid,
+            sky_alpha=sky_alpha,
+            stats=stats,
+            output_paths=out_paths,
+        )
+    except CalibrationError as exc:
+        if "cancel" in str(exc).lower():
+            raise CancelledError(str(exc)) from exc
+        raise PipelineError(str(exc)) from exc
+    except ImageLoadError as exc:
+        raise PipelineError(str(exc)) from exc
+    finally:
+        if loaded is not None:
+            loaded.cleanup()

@@ -1,0 +1,1846 @@
+"""Nightscape Studio main window: stack, develop and export."""
+
+from __future__ import annotations
+
+import os
+import time
+
+import numpy as np
+from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QSplitter,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..config import (
+    APP_NAME,
+    APP_VERSION,
+    FILTER_IMAGES,
+    DevelopSettings,
+    ExportSettings,
+    StackSettings,
+)
+from ..develop import (
+    histogram,
+    neutralize_sky,
+    pick_neutral,
+    render_develop,
+    render_preview,
+)
+from ..export import encode_video, save_image, save_sequence, video_available
+from ..imageops import preview_from_linear, resize, resize_to_max, to_float
+from ..mask import SkyMask
+from ..pipeline import StackJob, StackResult
+from ..rawio import decode_image
+from ..recipe import RECIPE_FILTER, Recipe, RecipeError, default_recipe_path
+from ..samples import ensure_samples
+from ..segmentation import segmentation_overlay
+from ..sequence import iter_sequence
+from .canvas import ImageCanvas
+from .develop_panel import DevelopPanel
+from .export_dialog import ExportDialog
+from .filelist import FileListPanel
+from .gallery import FrameGallery
+from .help import set_help_visible
+from .hints import Hint, collect_hints
+from .mask_editor import edit_mask
+from .stack_panel import StackPanel
+from .theme import ACCENT, MUTED, OK, WARN
+from .widgets import HelpButton, Pill, SegmentedControl, small_button
+from .worker import JobWorker, TaskWorker
+
+HINT_ACTIONS = {
+    "add_stars": "Add photos",
+    "edit_mask": "Edit sky",
+    "add_darks": "Add darks",
+    "add_flats": "Add flats",
+    "choose_output": "Export…",
+}
+HINT_COLORS = {"warn": WARN, "info": "#7fb4ff", "tip": OK}
+
+
+class HintBar(QFrame):
+    """One subtle, dismissible insight strip above the action bar."""
+
+    action_requested = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("hintBox")
+        self._hints: list[Hint] = []
+        self._index = 0
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(11, 7, 8, 7)
+        row.setSpacing(8)
+        self.dot = QLabel("●")
+        self.dot.setStyleSheet(
+            f"color: {MUTED}; font-size: 9px;")
+        self.dot.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        self.text = QLabel("")
+        self.text.setStyleSheet("font-size: 11px;")
+        self.text.setWordWrap(False)
+        self.action_button = QPushButton("Fix")
+        self.action_button.setProperty("flat", True)
+        self.action_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.action_button.clicked.connect(self._trigger_action)
+        self.more_button = QPushButton("")
+        self.more_button.setProperty("flat", True)
+        self.more_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.more_button.setToolTip("Show the next hint")
+        self.more_button.clicked.connect(self._next)
+        self.close_button = QPushButton("✕")
+        self.close_button.setProperty("flat", True)
+        self.close_button.setFixedSize(22, 22)
+        self.close_button.setStyleSheet("padding: 0px; font-size: 11px;")
+        self.close_button.setToolTip("Dismiss hints")
+        self.close_button.clicked.connect(self.hide)
+        row.addWidget(self.dot, 0)
+        row.addWidget(self.text, 1)
+        row.addWidget(self.action_button, 0)
+        row.addWidget(self.more_button, 0)
+        row.addWidget(self.close_button, 0)
+        self.hide()
+
+    def set_hints(self, hints: list[Hint]):
+        self._hints = list(hints)
+        self._index = 0
+        if not self._hints:
+            self.hide()
+            return
+        self._render()
+        self.show()
+
+    def _render(self):
+        hint = self._hints[self._index]
+        self.dot.setStyleSheet(
+            f"color: {HINT_COLORS.get(hint.level, MUTED)}; font-size: 9px;")
+        self.text.setText(hint.text)
+        if hint.action:
+            self.action_button.setText(HINT_ACTIONS.get(hint.action, "Fix"))
+            self.action_button.show()
+        else:
+            self.action_button.hide()
+        if len(self._hints) > 1:
+            self.more_button.setText(
+                f"{self._index + 1}/{len(self._hints)}  ›")
+            self.more_button.show()
+        else:
+            self.more_button.hide()
+
+    def _next(self):
+        if not self._hints:
+            return
+        self._index = (self._index + 1) % len(self._hints)
+        self._render()
+
+    def _trigger_action(self):
+        if not self._hints:
+            return
+        action = self._hints[self._index].action
+        if action:
+            self.action_requested.emit(action)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(APP_NAME)
+        self.resize(1420, 900)
+        self.setMinimumSize(1080, 700)
+
+        self.stack_settings = StackSettings()
+        self.develop_settings = DevelopSettings()
+        self.export_settings = ExportSettings()
+        self.mask = SkyMask()
+
+        self._worker: JobWorker | None = None
+        self._task: TaskWorker | None = None
+        self._task_kind = ""
+        self._busy = False
+        self._workspace = "stack"
+
+        self._result: StackResult | None = None
+        self._dev_linear: np.ndarray | None = None
+        self._dev_alpha: np.ndarray | None = None
+        self._dev_valid: np.ndarray | None = None
+        self._dev_source_id: int | None = None
+        self._before_display: np.ndarray | None = None
+        self._before_key = None
+
+        self._streak_mask: np.ndarray | None = None
+        self._base_preview: np.ndarray | None = None
+        self._base_preview_key = None
+
+        self._history: list[DevelopSettings] = []
+        self._history_index = -1
+        self._history_time = 0.0
+        self._history_lock = False
+
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(150)
+        self._render_timer.timeout.connect(self._render_develop)
+
+        self._base_timer = QTimer(self)
+        self._base_timer.setSingleShot(True)
+        self._base_timer.setInterval(120)
+        self._base_timer.timeout.connect(self._load_base_preview)
+
+        self._hint_timer = QTimer(self)
+        self._hint_timer.setSingleShot(True)
+        self._hint_timer.setInterval(180)
+        self._hint_timer.timeout.connect(self._refresh_hints)
+
+        self._build_ui()
+        self._build_menus()
+        self._connect()
+        self._show_workspace("stack")
+        self._refresh_hints()
+        self._update_buttons()
+
+    # ------------------------------------------------------------------- UI
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        root.addWidget(self._build_topbar())
+
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(14, 12, 14, 8)
+        body_layout.setSpacing(10)
+        body_layout.addWidget(self.splitter, 1)
+        root.addWidget(body, 1)
+
+        self.splitter.addWidget(self._build_left_column())
+        self.splitter.addWidget(self._build_center_column())
+        self.splitter.addWidget(self._build_right_column())
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setStretchFactor(2, 0)
+        self.splitter.setSizes([292, 780, 350])
+
+        root.addWidget(self._build_actionbar())
+        root.addWidget(self._build_log_drawer())
+
+
+    def _build_topbar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("topbar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(16, 9, 16, 9)
+        row.setSpacing(9)
+
+        brand = QWidget()
+        brand_row = QHBoxLayout(brand)
+        brand_row.setContentsMargins(0, 0, 0, 0)
+        brand_row.setSpacing(9)
+        mark = QLabel("✦")
+        mark.setObjectName("brandMark")
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setFixedSize(28, 28)
+        brand_row.addWidget(mark)
+        word = QLabel(
+            f"Nightscape <span style='color:{ACCENT}'>Studio</span>")
+        word.setObjectName("wordmark")
+        word.setTextFormat(Qt.TextFormat.RichText)
+        word.setToolTip(f"{APP_NAME} {APP_VERSION}")
+        brand_row.addWidget(word)
+        row.addWidget(brand)
+
+        row.addStretch(1)
+        self.workspace_toggle = SegmentedControl(
+            [("stack", "Stack"), ("develop", "Develop")], "")
+        self.workspace_toggle.setObjectName("workspaceToggle")
+        row.addWidget(self.workspace_toggle)
+        row.addStretch(1)
+
+        self.add_button = small_button("＋  Add frames", "Add light frames")
+        self.add_button.clicked.connect(self._pick_frames)
+        row.addWidget(self.add_button)
+
+        self.sample_button = small_button(
+            "Samples", "Open the built-in demo nightscape")
+        self.sample_button.clicked.connect(self._open_sample)
+        row.addWidget(self.sample_button)
+
+        self.help_button = QPushButton("?")
+        self.help_button.setProperty("flat", True)
+        self.help_button.setCheckable(True)
+        self.help_button.setChecked(True)
+        self.help_button.setFixedSize(28, 28)
+        self.help_button.setToolTip("Show or hide every ⓘ explanation button")
+        self.help_button.toggled.connect(set_help_visible)
+        row.addWidget(self.help_button)
+
+        row.addSpacing(3)
+        self.export_button = QPushButton("Export…")
+        self.export_button.setProperty("accent", True)
+        self.export_button.setToolTip("Export the finished image, a sequence or a movie")
+        self.export_button.clicked.connect(self._export)
+        row.addWidget(self.export_button)
+        return bar
+
+    def _build_left_column(self) -> QWidget:
+        column = QWidget()
+        layout = QVBoxLayout(column)
+        layout.setContentsMargins(0, 0, 4, 0)
+        layout.setSpacing(9)
+
+        self.gallery = FrameGallery()
+        layout.addWidget(self.gallery, 1)
+
+        self.dark_panel = FileListPanel("Dark frames", "(optional)")
+        self.dark_panel.setMaximumHeight(146)
+        layout.addWidget(self.dark_panel)
+        self.flat_panel = FileListPanel("Flat frames", "(optional)")
+        self.flat_panel.setMaximumHeight(146)
+        layout.addWidget(self.flat_panel)
+        return column
+
+    def _build_center_column(self) -> QWidget:
+        column = QWidget()
+        layout = QVBoxLayout(column)
+        layout.setContentsMargins(4, 0, 4, 0)
+        layout.setSpacing(8)
+
+        bar = QFrame()
+        bar.setObjectName("canvasBar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(9, 5, 9, 5)
+        row.setSpacing(3)
+
+        def group_rule() -> QFrame:
+            line = QFrame()
+            line.setObjectName("vSeparator")
+            line.setFixedWidth(1)
+            return line
+
+        self.fit_button = small_button("Fit", "Fit the whole frame on screen")
+        self.fit_button.clicked.connect(self._zoom_fit)
+        self.actual_button = small_button("1:1", "Show pixels at 100%")
+        self.actual_button.clicked.connect(self._zoom_actual)
+        self.zoom_out_button = small_button("−", "Zoom out")
+        self.zoom_out_button.clicked.connect(self._zoom_out)
+        self.zoom_in_button = small_button("＋", "Zoom in")
+        self.zoom_in_button.clicked.connect(self._zoom_in)
+        for widget in (self.fit_button, self.actual_button,
+                       self.zoom_out_button, self.zoom_in_button):
+            row.addWidget(widget)
+        self.zoom_label = QLabel("100%")
+        self.zoom_label.setObjectName("zoomReadout")
+        self.zoom_label.setMinimumWidth(38)
+        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        row.addWidget(self.zoom_label)
+        row.addWidget(HelpButton("canvas.zoom"))
+        row.addWidget(group_rule())
+
+        self.compare = SegmentedControl(
+            [("off", "After"), ("split", "Split"), ("toggle", "Before")],
+            "canvas.compare")
+        row.addWidget(self.compare)
+        row.addWidget(group_rule())
+
+        self.overlay_button = QPushButton("Sky")
+        self.overlay_button.setProperty("flat", True)
+        self.overlay_button.setCheckable(True)
+        self.overlay_button.setToolTip("Show the sky / foreground overlay")
+        self.overlay_button.clicked.connect(self._toggle_overlay)
+        row.addWidget(self.overlay_button)
+        self.overlay_help = HelpButton("canvas.mask")
+        row.addWidget(self.overlay_help)
+
+        self.brush_button = QPushButton("Streaks")
+        self.brush_button.setProperty("flat", True)
+        self.brush_button.setCheckable(True)
+        self.brush_button.setToolTip("Paint an aircraft or satellite streak to remove")
+        self.brush_button.clicked.connect(self._toggle_brush)
+        row.addWidget(self.brush_button)
+        self.brush_help = HelpButton("canvas.streaks")
+        row.addWidget(self.brush_help)
+
+        self.brush_slider = QSlider(Qt.Orientation.Horizontal)
+        self.brush_slider.setRange(6, 140)
+        self.brush_slider.setValue(28)
+        self.brush_slider.setFixedWidth(62)
+        self.brush_slider.setToolTip("Streak brush size")
+        self.brush_slider.valueChanged.connect(self._brush_size_changed)
+        row.addWidget(self.brush_slider)
+
+        self.crop_button = QPushButton("Crop")
+        self.crop_button.setProperty("flat", True)
+        self.crop_button.setCheckable(True)
+        self.crop_button.setToolTip("Drag a crop rectangle on the canvas")
+        self.crop_button.clicked.connect(self._toggle_crop)
+        row.addWidget(self.crop_button)
+        self.crop_help = HelpButton("canvas.crop")
+        row.addWidget(self.crop_help)
+
+        self.pick_button = QPushButton("Pick")
+        self.pick_button.setProperty("flat", True)
+        self.pick_button.setCheckable(True)
+        self.pick_button.setToolTip("Click a neutral sky patch for white balance")
+        self.pick_button.clicked.connect(self._start_pick)
+        row.addWidget(self.pick_button)
+        self.pick_help = HelpButton("canvas.pick")
+        row.addWidget(self.pick_help)
+
+        row.addStretch(1)
+        self.cursor_label = QLabel("")
+        self.cursor_label.setObjectName("hint")
+        row.addWidget(self.cursor_label)
+        layout.addWidget(bar)
+
+        shell = QFrame()
+        shell.setObjectName("canvasShell")
+        shell_layout = QVBoxLayout(shell)
+        shell_layout.setContentsMargins(7, 7, 7, 7)
+        self.canvas = ImageCanvas()
+        shell_layout.addWidget(self.canvas)
+        layout.addWidget(shell, 1)
+
+        self.hint_bar = HintBar()
+        layout.addWidget(self.hint_bar)
+        return column
+
+    def _build_right_column(self) -> QWidget:
+        wrapper = QWidget()
+        wrapper.setMinimumWidth(304)
+        wrapper.setMaximumWidth(446)
+        outer = QVBoxLayout(wrapper)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        rail = QFrame()
+        rail.setObjectName("rail")
+        layout = QVBoxLayout(rail)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        head = QWidget()
+        head_layout = QVBoxLayout(head)
+        head_layout.setContentsMargins(15, 13, 13, 10)
+        head_layout.setSpacing(3)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+        self.inspector_title = QLabel("Stack")
+        self.inspector_title.setObjectName("inspectorTitle")
+        title_row.addWidget(self.inspector_title)
+        title_row.addStretch(1)
+        title_row.addWidget(Pill(f"v{APP_VERSION}"))
+        head_layout.addLayout(title_row)
+        self.inspector_subtitle = QLabel("Alignment, calibration & star trails")
+        self.inspector_subtitle.setObjectName("subtitle")
+        head_layout.addWidget(self.inspector_subtitle)
+        layout.addWidget(head)
+
+        divider = QFrame()
+        divider.setObjectName("separator")
+        layout.addWidget(divider)
+
+        self.stack_panel = StackPanel(self.stack_settings)
+        self.develop_panel = DevelopPanel(self.develop_settings)
+        self.develop_panel.setEnabled(False)
+        self.inspector = QStackedWidget()
+        self.inspector.addWidget(self.stack_panel)
+        self.inspector.addWidget(self.develop_panel)
+        layout.addWidget(self.inspector, 1)
+
+        self.history_bar = QWidget()
+        self.history_bar.setObjectName("historyBar")
+        self.history_bar.setAttribute(
+            Qt.WidgetAttribute.WA_StyledBackground, True)
+        hist = QHBoxLayout(self.history_bar)
+        hist.setContentsMargins(12, 6, 12, 8)
+        hist.setSpacing(3)
+        self.undo_button = small_button("↶ Undo", "Undo the last develop change")
+        self.undo_button.clicked.connect(self._undo_develop)
+        self.redo_button = small_button("↷ Redo", "Redo the next develop change")
+        self.redo_button.clicked.connect(self._redo_develop)
+        self.history_label = QLabel("History")
+        self.history_label.setObjectName("hint")
+        hist.addWidget(self.undo_button)
+        hist.addWidget(self.redo_button)
+        hist.addStretch(1)
+        hist.addWidget(self.history_label)
+        layout.addWidget(self.history_bar)
+
+        self.history_bar.hide()
+        outer.addWidget(rail, 1)
+        return wrapper
+
+    def _build_actionbar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("actionBar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(16, 8, 16, 8)
+        row.setSpacing(7)
+
+        self.stack_actions = QWidget()
+        stack_row = QHBoxLayout(self.stack_actions)
+        stack_row.setContentsMargins(0, 0, 0, 0)
+        stack_row.setSpacing(6)
+        self.preview_button = QPushButton("Preview")
+        self.preview_button.setProperty("flat", True)
+        self.preview_button.setToolTip(
+            "Fast stack of a few frames (no files written)")
+        self.stack_button = QPushButton("Stack")
+        self.stack_button.setProperty("accent", True)
+        self.stack_button.setToolTip(
+            "Run the full-resolution stack, then develop and export")
+        self.preview_button.clicked.connect(lambda: self._start(preview=True))
+        self.stack_button.clicked.connect(lambda: self._start(preview=False))
+        stack_row.addWidget(self.preview_button)
+        stack_row.addWidget(self.stack_button)
+        row.addWidget(self.stack_actions)
+
+        self.develop_actions = QWidget()
+        dev_row = QHBoxLayout(self.develop_actions)
+        dev_row.setContentsMargins(0, 0, 0, 0)
+        dev_row.setSpacing(6)
+        self.back_button = small_button(
+            "↩  Back to Stack", "Go back to the stack workspace")
+        self.back_button.clicked.connect(lambda: self._show_workspace("stack"))
+        self.develop_export_button = QPushButton("Export…")
+        self.develop_export_button.setProperty("accent", True)
+        self.develop_export_button.clicked.connect(self._export)
+        self.develop_export_button.hide()
+        dev_row.addWidget(self.back_button)
+        row.addWidget(self.develop_actions)
+
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setProperty("flat", True)
+        self.cancel_button.hide()
+        self.cancel_button.clicked.connect(self._cancel)
+        row.addWidget(self.cancel_button)
+
+        row.addStretch(1)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        self.progress.setMinimumWidth(150)
+        self.progress.setMaximumWidth(280)
+        self.progress.setVisible(False)
+        row.addWidget(self.progress)
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("subtitle")
+        self.status_label.setMinimumWidth(190)
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight
+                                       | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.status_label)
+
+        self.details_button = QPushButton("Details")
+        self.details_button.setProperty("flat", True)
+        self.details_button.setCheckable(True)
+        self.details_button.setToolTip("Show the processing log")
+        self.details_button.toggled.connect(self._toggle_details)
+        row.addWidget(self.details_button)
+        return bar
+
+    def _build_log_drawer(self) -> QFrame:
+        self.log_drawer = QFrame()
+        self.log_drawer.setObjectName("logDrawer")
+        layout = QVBoxLayout(self.log_drawer)
+        layout.setContentsMargins(16, 5, 16, 10)
+        layout.setSpacing(4)
+        head = QHBoxLayout()
+        title = QLabel("DETAILS")
+        title.setObjectName("sectionTitle")
+        head.addWidget(title)
+        head.addStretch(1)
+        clear = small_button("Clear", "Clear the log")
+        clear.clicked.connect(lambda: self.log_view.clear())
+        head.addWidget(clear)
+        layout.addLayout(head)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setPlaceholderText("Processing messages appear here…")
+        self.log_view.setMaximumHeight(128)
+        layout.addWidget(self.log_view)
+        self.log_drawer.hide()
+        return self.log_drawer
+
+    def _build_menus(self):
+        bar = self.menuBar()
+        bar.setNativeMenuBar(True)
+
+        file_menu = bar.addMenu("&File")
+        add = QAction("Add Light Frames…", self)
+        add.setShortcut(QKeySequence.StandardKey.Open)
+        add.triggered.connect(self._pick_frames)
+        file_menu.addAction(add)
+        darks = QAction("Add Dark Frames…", self)
+        darks.triggered.connect(self._pick_darks)
+        file_menu.addAction(darks)
+        flats = QAction("Add Flat Frames…", self)
+        flats.triggered.connect(self._pick_flats)
+        file_menu.addAction(flats)
+        file_menu.addSeparator()
+
+        open_recipe = QAction("Open Recipe…", self)
+        open_recipe.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        open_recipe.triggered.connect(self._open_recipe)
+        file_menu.addAction(open_recipe)
+        save_recipe = QAction("Save Recipe…", self)
+        save_recipe.setShortcut(QKeySequence.StandardKey.Save)
+        save_recipe.triggered.connect(self._save_recipe)
+        file_menu.addAction(save_recipe)
+        file_menu.addSeparator()
+
+        export = QAction("Export…", self)
+        export.setShortcut(QKeySequence("Ctrl+E"))
+        export.triggered.connect(self._export)
+        file_menu.addAction(export)
+        file_menu.addSeparator()
+
+        quit_action = QAction("Quit", self)
+        quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        quit_action.triggered.connect(self.close)
+        file_menu.addAction(quit_action)
+
+        edit_menu = bar.addMenu("&Edit")
+        clear_all = QAction("Clear All", self)
+        clear_all.triggered.connect(self._clear_all)
+        edit_menu.addAction(clear_all)
+        undo = QAction("Undo Develop", self)
+        undo.setShortcut(QKeySequence.StandardKey.Undo)
+        undo.triggered.connect(self._undo_develop)
+        edit_menu.addAction(undo)
+        redo = QAction("Redo Develop", self)
+        redo.setShortcut(QKeySequence.StandardKey.Redo)
+        redo.triggered.connect(self._redo_develop)
+        edit_menu.addAction(redo)
+
+        view_menu = bar.addMenu("&View")
+        fit = QAction("Zoom to Fit", self)
+        fit.setShortcut(QKeySequence("Ctrl+0"))
+        fit.triggered.connect(self._zoom_fit)
+        view_menu.addAction(fit)
+        actual = QAction("Actual Size", self)
+        actual.setShortcut(QKeySequence("Ctrl+1"))
+        actual.triggered.connect(self._zoom_actual)
+        view_menu.addAction(actual)
+        stack_ws = QAction("Stack Workspace", self)
+        stack_ws.setShortcut(QKeySequence("Ctrl+2"))
+        stack_ws.triggered.connect(lambda: self._show_workspace("stack"))
+        view_menu.addAction(stack_ws)
+        dev_ws = QAction("Develop Workspace", self)
+        dev_ws.setShortcut(QKeySequence("Ctrl+3"))
+        dev_ws.triggered.connect(lambda: self._show_workspace("develop"))
+        view_menu.addAction(dev_ws)
+        view_menu.addSeparator()
+        details = QAction("Show Details", self)
+        details.setCheckable(True)
+        details.toggled.connect(self.details_button.setChecked)
+        view_menu.addAction(details)
+        help_action = QAction("Show Help Buttons", self)
+        help_action.setCheckable(True)
+        help_action.setChecked(True)
+        help_action.toggled.connect(self._set_help)
+        view_menu.addAction(help_action)
+        self.help_action = help_action
+
+        help_menu = bar.addMenu("&Help")
+        quick = QAction("Quick Start", self)
+        quick.triggered.connect(self._quick_start)
+        help_menu.addAction(quick)
+        sample = QAction("Open Sample Project", self)
+        sample.triggered.connect(self._open_sample)
+        help_menu.addAction(sample)
+        about = QAction(f"About {APP_NAME}", self)
+        about.triggered.connect(self._about)
+        help_menu.addAction(about)
+        self.help_button.toggled.connect(help_action.setChecked)
+
+    # -------------------------------------------------------------- signals
+    def _connect(self):
+        self.workspace_toggle.changed.connect(self._show_workspace)
+        self.gallery.changed.connect(self._on_gallery_changed)
+        self.gallery.selection_changed.connect(self._on_gallery_selection)
+        self.gallery.base_changed.connect(self._on_base_changed)
+        self.dark_panel.changed.connect(self._schedule_hints)
+        self.flat_panel.changed.connect(self._schedule_hints)
+        self.dark_panel.changed.connect(self._update_buttons)
+        self.flat_panel.changed.connect(self._update_buttons)
+
+        self.stack_panel.changed.connect(self._on_stack_changed)
+        self.stack_panel.edit_mask_requested.connect(self._edit_sky_mask)
+        self.stack_panel.clear_streaks_requested.connect(self._clear_streaks)
+
+        self.develop_panel.changed.connect(self._on_develop_changed)
+        self.develop_panel.preset_applied.connect(self._on_preset_applied)
+        self.develop_panel.neutralize_requested.connect(self._neutralize_sky)
+        self.develop_panel.pick_requested.connect(self._start_pick)
+        self.develop_panel.edit_mask_requested.connect(self._edit_sky_mask)
+        self.develop_panel.crop_requested.connect(self._start_crop)
+        self.develop_panel.crop_reset_requested.connect(self._reset_crop)
+        self.develop_panel.reset_requested.connect(self._reset_develop)
+
+        self.canvas.zoom_changed.connect(self._on_zoom_changed)
+        self.canvas.compare_changed.connect(self._on_compare_changed)
+        self.canvas.streak_painted.connect(self._on_streak_painted)
+        self.canvas.crop_changed.connect(self._on_crop_changed)
+        self.canvas.point_picked.connect(self._on_point_picked)
+        self.canvas.cursor_info.connect(self._on_cursor_info)
+        self.canvas.message.connect(self.log)
+        self.compare.changed.connect(self._canvas_compare)
+        self.hint_bar.action_requested.connect(self._hint_action)
+        self._zoom_buttons = (self.fit_button, self.actual_button,
+                              self.zoom_in_button, self.zoom_out_button)
+
+    # -------------------------------------------------------------- workspace
+    def _show_workspace(self, key: str):
+        self._workspace = key if key in ("stack", "develop") else "stack"
+        self.workspace_toggle.set_key(self._workspace)
+        develop = self._workspace == "develop"
+        self.inspector.setCurrentWidget(
+            self.develop_panel if develop else self.stack_panel)
+        self.inspector_title.setText("Develop" if develop else "Stack")
+        self.inspector_subtitle.setText(
+            "Non-destructive light & colour" if develop
+            else "Alignment, calibration & star trails")
+        self.stack_actions.setVisible(not develop)
+        self.develop_actions.setVisible(develop)
+        self.history_bar.setVisible(develop)
+        self.crop_button.setVisible(develop)
+        self.crop_help.setVisible(develop)
+        self.pick_button.setVisible(develop)
+        self.pick_help.setVisible(develop)
+        self.brush_button.setVisible(
+            not develop and (self.stack_panel.settings.mode == "trails"))
+        self.brush_help.setVisible(self.brush_button.isVisible())
+        self.brush_slider.setVisible(self.brush_button.isVisible())
+        self._update_tool_visibility()
+
+        if develop:
+            self.canvas.set_crop_mode(False)
+            self.canvas.set_pick_mode(False)
+            self.canvas.set_paint_mode("none")
+            self.brush_button.setChecked(False)
+            self.crop_button.setChecked(False)
+            self.pick_button.setChecked(False)
+            if not self._ensure_develop_source():
+                self.canvas.clear(
+                    "Stack your frames to start developing",
+                    "The Develop workspace appears as soon as a stack finishes.")
+                self.develop_panel.setEnabled(False)
+                self.develop_export_button.setEnabled(False)
+            else:
+                self.develop_panel.setEnabled(not self._busy)
+                self.develop_export_button.setEnabled(not self._busy)
+                if not self._history:
+                    self._seed_history()
+                self._render_develop()
+        else:
+            self.canvas.set_crop_mode(False)
+            self.canvas.set_pick_mode(False)
+            self.crop_button.setChecked(False)
+            self.pick_button.setChecked(False)
+            if self._result is not None and self._result.preview is not None:
+                self.canvas.set_images(self._result.preview, None,
+                                       detail=self._result_detail())
+            else:
+                self._load_base_preview()
+            if self.brush_button.isChecked():
+                self.canvas.set_paint_mode("streak", self.brush_slider.value())
+        self._update_buttons()
+
+    def _update_tool_visibility(self):
+        develop = self._workspace == "develop"
+        trails = self.stack_panel.settings.mode == "trails"
+        visible = self.brush_button.isVisible()
+        self.brush_slider.setVisible(visible)
+        self.brush_help.setVisible(visible)
+        if not develop:
+            self.crop_button.setVisible(False)
+            self.crop_help.setVisible(False)
+            self.pick_button.setVisible(False)
+            self.pick_help.setVisible(False)
+        if develop:
+            self.brush_button.setVisible(False)
+            self.brush_help.setVisible(False)
+            self.brush_slider.setVisible(False)
+        # The streak tool only makes sense while stacking trails.
+        self.brush_button.setEnabled(trails and not develop and not self._busy)
+
+    # ------------------------------------------------------------------ state
+    def _result_detail(self) -> str:
+        if self._result is None:
+            return ""
+        stats = self._result.stats or {}
+        bits = []
+        if stats.get("frames_used"):
+            bits.append(f"{stats['frames_used']} frames")
+        stack = stats.get("stack") or {}
+        blend = stack.get("blend")
+        if blend:
+            bits.append(str(blend))
+        if stats.get("output_paths"):
+            bits.append(os.path.basename(stats["output_paths"][0]))
+        return " · ".join(bits)
+
+    def _on_gallery_changed(self):
+        self._invalidate_result()
+        self._schedule_hints()
+        self._update_buttons()
+        self._base_timer.start()
+
+    def _on_gallery_selection(self, _row: int):
+        pass
+
+    def _on_base_changed(self, _index: int):
+        self._invalidate_result()
+        self._base_timer.start()
+
+    def _invalidate_result(self):
+        self._result = None
+        self._dev_linear = None
+        self._dev_alpha = None
+        self._dev_valid = None
+        self._dev_source_id = None
+        self._before_display = None
+        self._before_key = None
+        self._history = []
+        self._history_index = -1
+        self._history_time = 0.0
+        self._base_preview = None
+        self._base_preview_key = None
+        self._update_overlay()
+        self._update_history_ui()
+        self.develop_panel.setEnabled(False)
+        self.develop_export_button.setEnabled(False)
+        self._update_buttons()
+
+    def _on_stack_changed(self):
+        self.stack_settings = self.stack_panel.collect()
+        self._schedule_hints()
+        self._update_buttons()
+        trails = self.stack_settings.mode == "trails"
+        self.brush_button.setVisible(trails and self._workspace == "stack")
+        self.brush_help.setVisible(self.brush_button.isVisible())
+        self.brush_slider.setVisible(self.brush_button.isVisible())
+        self.brush_button.setEnabled(trails and not self._busy)
+        if not trails and self.brush_button.isChecked():
+            self.brush_button.setChecked(False)
+            self.canvas.set_paint_mode("none")
+        self.stack_settings.show_mask = self.stack_panel.show_mask.isChecked()
+        if self.overlay_button.isChecked() != self.stack_settings.show_mask:
+            self.overlay_button.blockSignals(True)
+            self.overlay_button.setChecked(self.stack_settings.show_mask)
+            self.overlay_button.blockSignals(False)
+        self._update_overlay()
+
+    def _update_buttons(self):
+        n = self.gallery.count()
+        busy = self._busy
+        has_result = self._result is not None
+        self.preview_button.setEnabled(n > 0 and not busy)
+        self.stack_button.setEnabled(n > 0 and not busy)
+        self.add_button.setEnabled(not busy)
+        self.sample_button.setEnabled(not busy)
+        self.export_button.setEnabled(n > 0 and not busy)
+        self.develop_export_button.setEnabled(has_result and not busy)
+        self.workspace_toggle.setEnabled(not busy)
+        self.brush_button.setEnabled(
+            not busy and self._workspace == "stack"
+            and self.stack_settings.mode == "trails")
+
+    # ------------------------------------------------------------------ hints
+    def _schedule_hints(self):
+        self._hint_timer.start()
+
+    def _refresh_hints(self):
+        hints = collect_hints(
+            self.stack_settings,
+            self.gallery.count(),
+            self.dark_panel.count(),
+            self.flat_panel.count(),
+            self.mask,
+            "",
+        )
+        self.hint_bar.set_hints(hints)
+        self.stack_panel.set_mask_label(self.mask)
+
+    def _hint_action(self, action: str):
+        if action == "add_stars":
+            self._pick_frames()
+        elif action == "add_darks":
+            self._pick_darks()
+        elif action == "add_flats":
+            self._pick_flats()
+        elif action == "edit_mask":
+            self._edit_sky_mask()
+        elif action == "choose_output":
+            self._export()
+
+    # ------------------------------------------------------------------ picks
+    def _pick_frames(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add light frames", "", FILTER_IMAGES)
+        if not paths:
+            return
+        added = self.gallery.add_paths(paths)
+        if not added:
+            QMessageBox.information(
+                self, APP_NAME,
+                "No new supported images were added (duplicates are skipped).")
+
+    def _pick_darks(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add dark frames", "", FILTER_IMAGES)
+        if paths:
+            self.dark_panel.add_paths(paths)
+
+    def _pick_flats(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add flat frames", "", FILTER_IMAGES)
+        if paths:
+            self.flat_panel.add_paths(paths)
+
+    # ------------------------------------------------------------------ sample
+    def _open_sample(self):
+        if self._busy:
+            return
+
+        def task(worker):
+            lights, darks, folder = ensure_samples(
+                progress=worker.report, cancel=worker.is_cancelled)
+            worker.note(f"Sample project: {folder}")
+            return lights, darks
+
+        self._start_task("sample", task, "Preparing the sample nightscape…")
+
+    def _on_sample_ready(self, payload):
+        lights, darks = payload
+        self.gallery.set_paths(lights)
+        self.dark_panel.set_paths(darks)
+        self.flat_panel.set_paths([])
+        self.stack_settings.mode = "stars"
+        self.stack_panel.set_settings(self.stack_settings)
+        self._show_workspace("stack")
+        self.status_label.setText(f"Sample loaded · {len(lights)} frames")
+        self._status("Sample project loaded", 5000)
+        self.log(f"Sample loaded: {len(lights)} lights, {len(darks)} darks.")
+
+    # --------------------------------------------------------------- sky mask
+    def _edit_sky_mask(self):
+        if self._busy:
+            return
+        image = None
+        if self._workspace == "develop" and self._dev_linear is not None:
+            image = render_preview(
+                self._dev_linear,
+                DevelopSettings(segmentation=False, auto_stretch=False),
+                max_dim=1200)
+        if image is None and self._result is not None:
+            image = self._result.preview
+        if image is None:
+            image = self._base_preview_display()
+        if image is None:
+            QMessageBox.information(
+                self, "No image", "Add light frames before editing the sky region.")
+            return
+        new_mask = edit_mask(image, self.mask, self)
+        if new_mask is not None:
+            self.mask = new_mask
+            self.stack_panel.set_mask_label(new_mask)
+            self._refresh_hints()
+            self._update_overlay()
+            self.log(f"Sky region: {new_mask.label()}")
+            if self._result is not None:
+                self.log("Stack again to apply the new sky region.")
+
+    def _update_overlay(self):
+        if not self.overlay_button.isChecked():
+            self.canvas.set_show_overlay(False)
+            return
+        alpha = None
+        if self._result is not None and self._result.sky_alpha is not None:
+            alpha = self._result.sky_alpha
+        elif self._base_preview is not None:
+            h, w = self._base_preview.shape[:2]
+            alpha = self.mask.alpha(h, w)
+        if alpha is None or (float(alpha.min()) > 0.999 and self.mask.is_all()):
+            self.canvas.set_show_overlay(False)
+            return
+        overlay = segmentation_overlay(alpha, 0.45)
+        self.canvas.set_overlay(overlay, 0.55)
+        self.canvas.set_show_overlay(True)
+
+    def _toggle_overlay(self, checked: bool):
+        self.stack_settings.show_mask = bool(checked)
+        if self.stack_panel.show_mask.isChecked() != bool(checked):
+            self.stack_panel.show_mask.check.blockSignals(True)
+            self.stack_panel.show_mask.setChecked(bool(checked))
+            self.stack_panel.show_mask.check.blockSignals(False)
+        self._update_overlay()
+
+    # --------------------------------------------------------------- previews
+    def _base_preview_display(self):
+        if self._base_preview is None:
+            self._load_base_preview(force=True)
+        return self._base_preview
+
+    def _load_base_preview(self, force: bool = False):
+        paths = self.gallery.paths()
+        if not paths or self._result is not None:
+            return
+        base = self.gallery.base_index()
+        if not (0 <= base < len(paths)):
+            base = len(paths) // 2
+        path = paths[base]
+        try:
+            key = (path, os.path.getmtime(path))
+        except OSError:
+            key = (path, 0)
+        if not force and key == self._base_preview_key and self._base_preview is not None:
+            display = self._base_preview
+        else:
+            try:
+                arr, _ = decode_image(path, half_size=True, max_dim=1500)
+                display = preview_from_linear(to_float(arr), max_dim=1500)
+            except Exception as exc:
+                self.canvas.clear("Could not load the base frame", str(exc))
+                return
+            self._base_preview = display
+            self._base_preview_key = key
+            if self._workspace == "stack" and self._result is None:
+                self.canvas.set_images(
+                    display, None, detail=os.path.basename(path))
+        if self._workspace == "stack" and self._result is None:
+            self.canvas.set_images(display, None, detail=os.path.basename(path))
+            self._update_overlay()
+
+    # ------------------------------------------------------------------- run
+    def _source_paths(self) -> list[str]:
+        return self.gallery.paths()
+
+    def _base_index(self) -> int:
+        return self.gallery.base_index()
+
+    def _start(self, preview: bool):
+        if self._busy:
+            return
+        paths = self._source_paths()
+        if not paths:
+            QMessageBox.information(
+                self, APP_NAME, "Add at least one light frame first.")
+            return
+        self.stack_settings = self.stack_panel.collect()
+        self.stack_settings.show_mask = self.overlay_button.isChecked()
+        problems = self.stack_settings.validate()
+        if problems:
+            QMessageBox.warning(self, APP_NAME, "\n".join(problems))
+            return
+
+        base = self._base_index()
+        if not (0 <= base < len(paths)):
+            base = len(paths) // 2
+        if preview:
+            limit = max(2, int(self.stack_settings.preview_max_images))
+            if len(paths) > limit:
+                idx = sorted({int(round(v))
+                              for v in np.linspace(0, len(paths) - 1, limit)})
+                if base not in idx:
+                    idx = sorted(set(idx) | {base})
+                base = idx.index(base)
+                paths = [paths[i] for i in idx]
+
+        # Align-only and time-lapse write files directly, so they need a folder.
+        output_path = ""
+        if not preview:
+            start_dir = os.path.dirname(paths[0]) if paths else os.path.expanduser("~")
+            if self.stack_settings.method == "align_only":
+                folder = QFileDialog.getExistingDirectory(
+                    self, "Choose a folder for the aligned frames", start_dir)
+                if not folder:
+                    return
+                output_path = folder
+            elif self.stack_settings.timelapse:
+                folder = QFileDialog.getExistingDirectory(
+                    self, "Choose a folder for the time-lapse frames", start_dir)
+                if not folder:
+                    return
+                stem = os.path.splitext(os.path.basename(paths[0]))[0]
+                ext = ".tif" if self.stack_settings.output_format in (
+                    "tiff", "tiff8") else ".jpg"
+                output_path = os.path.join(folder, f"{stem}_timelapse{ext}")
+
+        job = StackJob(
+            star_paths=paths,
+            base_index=base,
+            dark_paths=self.dark_panel.paths(),
+            flat_paths=self.flat_panel.paths(),
+            output_path=output_path,
+            settings=self.stack_settings,
+            mask=self.mask,
+            preview=preview,
+            preview_max_dim=1500,
+            keep_image=True,
+            streak_mask=self._streak_mask,
+        )
+        self.log_view.clear()
+        self.progress.setValue(0)
+        self.status_label.setText("Starting…")
+        self.canvas.set_message(
+            "Previewing…" if preview else "Stacking…",
+            "This can take a while for many large RAW frames.")
+        self._set_running(True)
+
+        worker = JobWorker(job, self)
+        worker.progress.connect(self._on_progress)
+        worker.log.connect(self.log)
+        worker.done.connect(lambda result, p=preview: self._on_done(result, p))
+        worker.failed.connect(self._on_failed)
+        worker.canceled.connect(self._on_canceled)
+        worker.finished.connect(worker.deleteLater)
+        self._worker = worker
+        worker.start()
+
+    def _on_done(self, result: StackResult, preview: bool):
+        self._finish_worker()
+        self._result = result
+        self.progress.setValue(1000)
+        stats = result.stats or {}
+        used = stats.get("frames_used", 0)
+        total = stats.get("frames_total", used)
+        elapsed = float(stats.get("elapsed", 0.0))
+        if preview:
+            self.status_label.setText(f"Preview · {used}/{total} frames")
+            self.canvas.set_images(result.preview, None,
+                                   detail=self._result_detail())
+            self.log(f"Preview finished in {elapsed:.1f}s — {used}/{total} frames.")
+        elif stats.get("align_only"):
+            out_dir = stats.get("output_dir", "")
+            self.status_label.setText(f"Aligned · {used}/{total} frames")
+            self.canvas.set_images(result.preview, None,
+                                   detail=self._result_detail())
+            self.log(
+                f"Aligned {used} frame(s) in {elapsed:.1f}s → {out_dir}")
+            self._show_workspace("stack")
+        else:
+            self.status_label.setText(f"Stack ready · {used}/{total} frames")
+            self.log(f"Stack finished in {elapsed:.1f}s — {used}/{total} frames.")
+            self._ensure_develop_source()
+            self._history = []
+            self._history_index = -1
+            self._seed_history()
+            self._show_workspace("develop")
+        if stats.get("failed"):
+            self.log("Skipped: " + ", ".join(stats["failed"]))
+        self._refresh_hints()
+        self._update_buttons()
+
+    def _on_failed(self, message: str):
+        trace = self._worker.error_trace if self._worker is not None else ""
+        self._finish_worker()
+        self.progress.setValue(0)
+        self.status_label.setText("Failed")
+        self._status("Failed")
+        self.canvas.set_message("Something went wrong", message)
+        self.log("ERROR: " + message)
+        if trace:
+            self.log(trace)
+        QMessageBox.critical(self, APP_NAME, message)
+
+    def _on_canceled(self):
+        self._finish_worker()
+        self.progress.setValue(0)
+        self.status_label.setText("Cancelled")
+        self._status("Cancelled")
+        self.canvas.set_message("Cancelled", "No files were written.")
+        self.log("Cancelled.")
+
+    def _set_running(self, running: bool):
+        self._busy = running
+        for widget in (self.gallery, self.dark_panel, self.flat_panel,
+                       self.stack_panel):
+            widget.setEnabled(not running)
+        self.develop_panel.setEnabled(not running and self._result is not None)
+        self.preview_button.setEnabled(not running and self.gallery.count() > 0)
+        self.stack_button.setEnabled(not running and self.gallery.count() > 0)
+        self.cancel_button.setVisible(running)
+        self.cancel_button.setEnabled(running)
+        self.progress.setVisible(running)
+        self.workspace_toggle.setEnabled(not running)
+        self.add_button.setEnabled(not running)
+        self.sample_button.setEnabled(not running)
+        self.export_button.setEnabled(not running and self.gallery.count() > 0)
+        self.develop_export_button.setEnabled(
+            not running and self._result is not None)
+        self._update_tool_visibility()
+        self._update_buttons()
+
+    def _finish_worker(self):
+        self._worker = None
+        self._set_running(False)
+
+    def _cancel(self):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
+        if self._task is not None and self._task.isRunning():
+            self._task.cancel()
+        self.cancel_button.setEnabled(False)
+        self.status_label.setText("Cancelling…")
+        self.log("Cancelling — finishing the current step…")
+
+    def _on_progress(self, frac: float, message: str):
+        self.progress.setValue(int(round(np.clip(frac, 0.0, 1.0) * 1000)))
+        self.status_label.setText(message)
+
+    def _status(self, message: str, timeout: int = 0):
+        """Show a short status message in the action bar."""
+        if message:
+            self.status_label.setText(message)
+
+    def log(self, message: str):
+        if not message:
+            return
+        self.log_view.appendPlainText(message)
+        bar = self.log_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _toggle_details(self, checked: bool):
+        self.log_drawer.setVisible(bool(checked))
+
+    def _set_help(self, checked: bool):
+        set_help_visible(bool(checked))
+        self.help_button.setChecked(bool(checked))
+
+    # --------------------------------------------------------------- develop
+    def _ensure_develop_source(self) -> bool:
+        if self._result is None or self._result.image is None:
+            return False
+        if self._dev_source_id == id(self._result) and self._dev_linear is not None:
+            return True
+        image = self._result.image
+        proxy, _ = resize_to_max(image, 1500, area=True)
+        if proxy.ndim == 2:
+            proxy = np.repeat(proxy[..., None], 3, axis=2)
+        h, w = proxy.shape[:2]
+        alpha = None
+        if self._result.sky_alpha is not None:
+            alpha = self._result.sky_alpha
+            if alpha.shape[:2] != (h, w):
+                alpha = resize(alpha, w, h)
+        valid = None
+        if self._result.valid is not None:
+            valid = self._result.valid
+            if valid.shape[:2] != (h, w):
+                valid = resize(valid.astype(np.float32), w, h) > 0.5
+        sky_ok = alpha is not None and not bool(np.all(alpha > 0.999))
+        self._dev_linear = np.ascontiguousarray(proxy.astype(np.float32))
+        self._dev_alpha = alpha if sky_ok else None
+        self._dev_valid = valid
+        self._dev_source_id = id(self._result)
+        self._before_display = None
+        self._before_key = None
+        self.develop_panel.set_parts_available(
+            sky_ok, sky_ok)
+        return True
+
+    def _on_develop_changed(self):
+        self.develop_settings = self.develop_panel.collect()
+        self._render_timer.start()
+
+    def _on_preset_applied(self, _name: str):
+        self.develop_settings = self.develop_panel.collect()
+        self._render_timer.start(10)
+
+    def _render_develop(self):
+        if self._dev_linear is None:
+            return
+        settings = self.develop_panel.collect()
+        self.develop_settings = settings
+        alpha = self._dev_alpha if settings.segmentation else None
+        try:
+            display = render_preview(
+                self._dev_linear, settings, sky_alpha=alpha,
+                valid=self._dev_valid, max_dim=1400)
+        except Exception as exc:
+            self.log(f"Develop preview failed: {exc}")
+            return
+        key = (round(float(settings.rotation), 3),
+               tuple(settings.crop) if settings.crop else None)
+        if self._before_display is None or key != self._before_key:
+            neutral = DevelopSettings(
+                segmentation=False, auto_stretch=False,
+                rotation=settings.rotation, crop=settings.crop)
+            try:
+                self._before_display = render_preview(
+                    self._dev_linear, neutral, max_dim=1400)
+                self._before_key = key
+            except Exception:
+                self._before_display = None
+        self.canvas.set_images(display, self._before_display,
+                               detail=self._result_detail())
+        self.develop_panel.set_histogram(histogram(display))
+        self._record_history(settings)
+
+    # --------------------------------------------------------------- history
+    def _seed_history(self):
+        settings = self.develop_panel.collect()
+        self._history = [DevelopSettings.from_dict(settings.to_dict())]
+        self._history_index = 0
+        # The next edit always starts a new history step instead of merging
+        # into the freshly seeded baseline.
+        self._history_time = 0.0
+        self._update_history_ui()
+
+    def _record_history(self, settings: DevelopSettings):
+        if self._history_lock:
+            return
+        snapshot = DevelopSettings.from_dict(settings.to_dict())
+        if 0 <= self._history_index < len(self._history):
+            if self._history[self._history_index].to_dict() == snapshot.to_dict():
+                return
+        now = time.time()
+        if (self._history
+                and self._history_index == len(self._history) - 1
+                and now - self._history_time < 0.9):
+            self._history[self._history_index] = snapshot
+        else:
+            del self._history[self._history_index + 1:]
+            self._history.append(snapshot)
+            self._history_index = len(self._history) - 1
+        self._history_time = now
+        self._update_history_ui()
+
+    def _apply_history(self, settings: DevelopSettings):
+        self._history_lock = True
+        try:
+            self.develop_panel.set_develop(
+                DevelopSettings.from_dict(settings.to_dict()))
+            self.develop_settings = self.develop_panel.collect()
+            self._render_develop()
+        finally:
+            self._history_lock = False
+        self._history_time = 0.0
+        self._update_history_ui()
+
+    def _undo_develop(self):
+        if self._history_index > 0:
+            self._history_index -= 1
+            self._apply_history(self._history[self._history_index])
+
+    def _redo_develop(self):
+        if self._history_index + 1 < len(self._history):
+            self._history_index += 1
+            self._apply_history(self._history[self._history_index])
+
+    def _update_history_ui(self):
+        self.undo_button.setEnabled(self._history_index > 0)
+        self.redo_button.setEnabled(
+            0 <= self._history_index + 1 < len(self._history))
+        total = len(self._history)
+        if total:
+            self.history_label.setText(
+                f"History {self._history_index + 1}/{total}")
+        else:
+            self.history_label.setText("History")
+
+    def _reset_develop(self):
+        neutral = DevelopSettings(segmentation=True)
+        self._history_lock = True
+        try:
+            self.develop_panel.set_develop(neutral)
+            self.develop_settings = self.develop_panel.collect()
+            self._render_develop()
+        finally:
+            self._history_lock = False
+        self._history_time = 0.0
+        self._record_history(neutral)
+
+    def _neutralize_sky(self):
+        if self._dev_linear is None:
+            return
+        alpha = self._dev_alpha if self.develop_panel.collect().segmentation else None
+        try:
+            gains = neutralize_sky(self._dev_linear, alpha)
+        except Exception as exc:
+            self.log(f"Neutralize failed: {exc}")
+            return
+        self.develop_panel.set_white_balance(*gains)
+        self._render_timer.start(10)
+
+    def _start_pick(self):
+        if self._dev_linear is None:
+            return
+        if not self.pick_button.isChecked():
+            self.pick_button.setChecked(True)
+        self.canvas.set_pick_mode(True)
+        self.canvas.setFocus()
+        self.status_label.setText("Click a neutral sky patch")
+
+    def _on_point_picked(self, fx: float, fy: float):
+        self.pick_button.setChecked(False)
+        if self._dev_linear is None:
+            return
+        h, w = self._dev_linear.shape[:2]
+        x = int(round(float(fx) * (w - 1)))
+        y = int(round(float(fy) * (h - 1)))
+        radius = max(4, min(h, w) // 90)
+        try:
+            gains = pick_neutral(self._dev_linear, x, y, radius=radius)
+        except Exception as exc:
+            self.log(f"Pick failed: {exc}")
+            return
+        self.develop_panel.set_white_balance(*gains)
+        self._render_timer.start(10)
+
+    # ------------------------------------------------------------------ crop
+    def _start_crop(self):
+        if self._dev_linear is None:
+            return
+        self.crop_button.setChecked(True)
+        self.canvas.set_crop_mode(True)
+        self.canvas.setFocus()
+        self.status_label.setText("Drag a crop rectangle · Esc cancels")
+
+    def _toggle_crop(self, checked: bool):
+        if checked:
+            self._start_crop()
+        else:
+            self.canvas.set_crop_mode(False)
+
+    def _on_crop_changed(self, crop):
+        self.crop_button.setChecked(False)
+        self.canvas.set_crop_mode(False)
+        self.develop_panel.set_crop(crop)
+        self.develop_settings = self.develop_panel.collect()
+        self._render_timer.start(10)
+
+    def _reset_crop(self):
+        self.canvas.clear_crop()
+        self.develop_panel.set_crop(None)
+        self.develop_settings = self.develop_panel.collect()
+        self._render_timer.start(10)
+
+    # --------------------------------------------------------------- streaks
+    def _toggle_brush(self, checked: bool):
+        if checked:
+            if self._workspace == "develop":
+                self.brush_button.setChecked(False)
+                return
+            self.canvas.set_paint_mode("streak", self.brush_slider.value())
+            self.canvas.setFocus()
+            self.status_label.setText("Paint over the streak · right-drag erases")
+        else:
+            self.canvas.set_paint_mode("none")
+
+    def _brush_size_changed(self, value: int):
+        self.canvas.set_brush_size(float(value))
+
+    def _on_streak_painted(self, mask):
+        if mask is None or not np.any(mask):
+            self._streak_mask = None
+        else:
+            self._streak_mask = np.asarray(mask)
+        self.stack_panel.set_streak_state(self._streak_mask is not None)
+        if self._streak_mask is not None:
+            self.log("Streak mask painted — stack again to remove it.")
+        else:
+            self.log("Streak mask cleared.")
+
+    def _clear_streaks(self):
+        self.canvas.clear_strokes()
+        self._streak_mask = None
+        self.stack_panel.set_streak_state(False)
+
+    # ---------------------------------------------------------------- canvas
+    def _zoom_fit(self):
+        self.canvas.zoom_fit()
+
+    def _zoom_actual(self):
+        self.canvas.zoom_actual()
+
+    def _zoom_in(self):
+        self.canvas.zoom_in()
+
+    def _zoom_out(self):
+        self.canvas.zoom_out()
+
+    def _on_zoom_changed(self, scale: float):
+        self.zoom_label.setText(f"{scale * 100:.0f}%")
+
+    def _on_cursor_info(self, x: int, y: int):
+        self.cursor_label.setText(f"x {x}  y {y}")
+
+    def _canvas_compare(self, mode: str):
+        self.canvas.set_compare(mode)
+        if mode == "toggle":
+            self.canvas.set_show_before(True)
+        elif mode == "off":
+            self.canvas.set_show_before(False)
+
+    def _on_compare_changed(self, mode: str):
+        self.compare.set_key(mode)
+        if mode == "toggle":
+            self.canvas.set_show_before(True)
+
+    # ---------------------------------------------------------------- recipes
+    def _save_recipe(self):
+        start = default_recipe_path(self.gallery.paths())
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Nightscape recipe", start, RECIPE_FILTER)
+        if not path:
+            return
+        recipe = Recipe(
+            star_paths=self.gallery.paths(),
+            dark_paths=self.dark_panel.paths(),
+            flat_paths=self.flat_panel.paths(),
+            base_index=self.gallery.base_index(),
+            output_path="",
+            mask=self.mask,
+            stack=self.stack_panel.collect(),
+            develop=self.develop_panel.collect(),
+            export=self.export_settings,
+        )
+        try:
+            path = recipe.save(path)
+        except OSError as exc:
+            QMessageBox.critical(self, "Could not save the recipe", str(exc))
+            return
+        self._status(f"Recipe saved to {path}", 5000)
+        self.log(f"Recipe saved: {path}")
+
+    def _open_recipe(self):
+        if self._busy:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Nightscape recipe", "", RECIPE_FILTER)
+        if not path:
+            return
+        self.open_recipe(path)
+
+    def open_recipe(self, path: str):
+        try:
+            recipe = Recipe.load(path)
+        except RecipeError as exc:
+            QMessageBox.critical(self, "Could not open the recipe", str(exc))
+            return
+        self.gallery.set_paths(recipe.star_paths, base_index=recipe.base_index)
+        self.dark_panel.set_paths(recipe.dark_paths)
+        self.flat_panel.set_paths(recipe.flat_paths)
+        self.mask = recipe.mask
+        self.stack_settings = recipe.stack
+        self.develop_settings = recipe.develop
+        self.export_settings = recipe.export
+        self.stack_panel.set_settings(recipe.stack)
+        self.develop_panel.set_develop(recipe.develop)
+        self.stack_panel.set_mask_label(self.mask)
+        self.overlay_button.setChecked(bool(recipe.stack.show_mask))
+        self._refresh_hints()
+        self._update_overlay()
+        self._status(
+            f"Recipe opened: {os.path.basename(path)}", 5000)
+        self.log(f"Recipe opened: {path}")
+        missing = recipe.missing_files()
+        if missing:
+            QMessageBox.warning(
+                self, "Some files are missing",
+                f"{len(missing)} file(s) from this recipe could not be found. "
+                "Re-add them before stacking.")
+
+    # ---------------------------------------------------------------- export
+    def _default_export_path(self, kind: str) -> str:
+        paths = self.gallery.paths()
+        if paths:
+            folder = os.path.dirname(paths[0])
+            stem = os.path.splitext(os.path.basename(paths[0]))[0]
+        else:
+            folder = os.path.expanduser("~")
+            stem = "nightscape"
+        if kind == "sequence":
+            return os.path.join(folder, f"{stem}_sequence")
+        if kind == "video":
+            return os.path.join(folder, f"{stem}_nightscape.mp4")
+        ext = {"tiff": ".tif", "tiff8": ".tif", "jpeg": ".jpg",
+               "png": ".png"}.get(self.export_settings.format, ".tif")
+        return os.path.join(folder, f"{stem}_nightscape{ext}")
+
+    def _export(self):
+        if self._busy:
+            return
+        if not self.gallery.paths():
+            QMessageBox.information(
+                self, APP_NAME, "Add frames before exporting.")
+            return
+        dialog = ExportDialog(
+            self.export_settings,
+            self._default_export_path(self.export_settings.kind),
+            self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.export_settings = dialog.settings()
+        path = dialog.path()
+        kind = self.export_settings.kind
+        if kind == "image" and (self._result is None
+                                or self._result.image is None):
+            QMessageBox.information(
+                self, APP_NAME,
+                "Stack the frames before exporting a finished image.\n\n"
+                "You can still export the source frames as a sequence or movie.")
+            return
+        if (kind == "image" and self._result is not None
+                and self._result.stats.get("preview")):
+            QMessageBox.information(
+                self, APP_NAME,
+                "This is a preview stack. Press Stack for the full-resolution "
+                "result, then export the finished image.")
+            return
+        if kind == "video" and not video_available():
+            QMessageBox.warning(
+                self, APP_NAME,
+                "ffmpeg was not found. Install it with Homebrew to export video.")
+            return
+
+        settings = self.export_settings
+        develop = self.develop_panel.collect()
+        if not settings.apply_develop:
+            develop = DevelopSettings(
+                rotation=develop.rotation, crop=develop.crop,
+                segmentation=False, auto_stretch=False)
+        result = self._result
+        app_name = f"{APP_NAME} {APP_VERSION}"
+
+        def task(worker):
+            if kind == "image":
+                worker.report(0.05, "Rendering the full-resolution image…")
+                alpha = None
+                if result is not None and result.sky_alpha is not None:
+                    alpha = result.sky_alpha
+                display = render_develop(
+                    result.image, develop,
+                    sky_alpha=alpha if develop.segmentation else None,
+                    valid=result.valid,
+                )
+                worker.report(0.78, "Writing the image…")
+                return save_image(
+                    display, path,
+                    fmt=settings.format,
+                    quality=settings.quality,
+                    color_space=settings.color_space,
+                    metadata=app_name,
+                    resize_percent=settings.resize,
+                )
+
+            mask = self._export_mask()
+            stack = self.stack_panel.collect()
+            max_dim = 2560 if kind == "sequence" else 1920
+            frames = iter_sequence(
+                self.gallery.paths(), stack, mask, develop,
+                max_dim=max_dim,
+                progress=worker.report,
+                cancel=worker.is_cancelled,
+            )
+            if kind == "sequence":
+                return save_sequence(
+                    frames, path,
+                    fmt=settings.format,
+                    prefix="Nightscape",
+                    quality=settings.quality,
+                    color_space=settings.color_space,
+                    metadata=app_name,
+                    progress=worker.report,
+                    cancel=worker.is_cancelled,
+                )
+            return encode_video(
+                frames, path,
+                fps=settings.fps,
+                codec=settings.video_codec,
+                resolution=settings.resolution,
+                quality=settings.quality,
+                progress=worker.report,
+                cancel=worker.is_cancelled,
+            )
+
+        title = {
+            "image": "Rendering the image…",
+            "sequence": "Rendering the sequence…",
+            "video": "Rendering the movie…",
+        }.get(kind, "Exporting…")
+        self._start_task("export", task, title)
+
+    def _export_mask(self) -> SkyMask:
+        if self._result is not None and self._result.sky_alpha is not None:
+            alpha = self._result.sky_alpha
+            if not bool(np.all(alpha > 0.999)):
+                step = max(1, max(alpha.shape) // 1400)
+                small = np.clip(alpha[::step, ::step], 0.0, 1.0)
+                return SkyMask(kind="irregular",
+                               small=(small * 255.0 + 0.5).astype(np.uint8))
+        return self.mask
+
+    def _start_task(self, kind: str, fn, message: str):
+        if self._busy:
+            return
+        self._task_kind = kind
+        self.progress.setValue(0)
+        self.status_label.setText(message)
+        self._status(message)
+        self._set_running(True)
+        worker = TaskWorker(fn, self)
+        worker.progress.connect(self._on_progress)
+        worker.log.connect(self.log)
+        worker.done.connect(self._on_task_done)
+        worker.failed.connect(self._on_task_failed)
+        worker.canceled.connect(self._on_task_canceled)
+        worker.finished.connect(worker.deleteLater)
+        self._task = worker
+        worker.start()
+
+    def _finish_task(self):
+        self._task = None
+        self._set_running(False)
+
+    def _on_task_done(self, payload):
+        kind = self._task_kind
+        self._finish_task()
+        self.progress.setValue(1000)
+        if kind == "sample":
+            self._on_sample_ready(payload)
+            return
+        if isinstance(payload, list):
+            text = f"Exported {len(payload)} frames"
+            detail = payload[0] if payload else ""
+        else:
+            text = "Export complete"
+            detail = str(payload)
+        self.status_label.setText(text)
+        self._status(text, 6000)
+        self.log(f"{text}: {detail}")
+
+    def _on_task_failed(self, message: str):
+        trace = self._task.error_trace if self._task is not None else ""
+        kind = self._task_kind
+        self._finish_task()
+        self.progress.setValue(0)
+        self.status_label.setText("Failed")
+        self._status("Failed")
+        self.log("ERROR: " + message)
+        if trace:
+            self.log(trace)
+        if kind != "sample":
+            QMessageBox.critical(self, APP_NAME, message)
+
+    def _on_task_canceled(self):
+        self._finish_task()
+        self.progress.setValue(0)
+        self.status_label.setText("Cancelled")
+        self._status("Cancelled")
+        self.log("Cancelled.")
+
+    # ------------------------------------------------------------------ misc
+    def _clear_all(self):
+        if self._busy:
+            return
+        self.gallery.clear()
+        self.dark_panel.set_paths([])
+        self.flat_panel.set_paths([])
+        self.mask = SkyMask()
+        self._streak_mask = None
+        self.canvas.clear("Add frames to begin",
+                          "Drop RAW or TIFF photos here — or open a sample project.")
+        self._invalidate_result()
+        self._refresh_hints()
+
+    def _quick_start(self):
+        QMessageBox.information(
+            self, f"{APP_NAME} — quick start",
+            "<b>1. Add your photos</b><br>"
+            "Drop light frames onto the gallery or use <i>＋ Frames</i>. "
+            "RAW files from most cameras work.<br><br>"
+            "<b>2. Choose a mode</b><br>"
+            "Deep sky aligns and stacks stars; Star trails keeps the frames "
+            "as shot and blends them into long trails.<br><br>"
+            "<b>3. Optional calibration</b><br>"
+            "Add dark and flat frames for cleaner results.<br><br>"
+            "<b>4. Stack</b><br>"
+            "Press <i>Stack</i>. The Develop workspace opens with the result.<br><br>"
+            "<b>5. Develop and export</b><br>"
+            "Adjust the light, colour and detail, then press <i>Export…</i> for "
+            "a TIFF, JPEG, PNG, sequence or movie.",
+        )
+
+    def _about(self):
+        QMessageBox.about(
+            self, f"About {APP_NAME}",
+            f"<h3>{APP_NAME} {APP_VERSION}</h3>"
+            "<p>A Mac-native astrophotography stacker and non-destructive "
+            "developer for nightscapes.</p>"
+            "<p>Star and deep-sky stacking, dark/flat calibration, sigma "
+            "clipping, freeze ground, six trail blends, comet tails, gap "
+            "filling, streak removal, automatic sky segmentation, HDR tone "
+            "mapping, light-pollution removal and a full develop workspace.</p>"
+            "<p>Built with Python, NumPy, OpenCV, rawpy and PySide6.</p>",
+        )
+
+    def closeEvent(self, event):
+        running = (
+            (self._worker is not None and self._worker.isRunning())
+            or (self._task is not None and self._task.isRunning())
+        )
+        if running:
+            reply = QMessageBox.question(
+                self, APP_NAME,
+                "A job is still running. Cancel it and quit?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            if self._worker is not None:
+                self._worker.cancel()
+                if not self._worker.wait(8000):
+                    QMessageBox.information(
+                        self, APP_NAME,
+                        "The current step is still finishing. Please try closing "
+                        "again in a moment.")
+                    event.ignore()
+                    return
+            if self._task is not None:
+                self._task.cancel()
+                if not self._task.wait(8000):
+                    QMessageBox.information(
+                        self, APP_NAME,
+                        "The current step is still finishing. Please try closing "
+                        "again in a moment.")
+                    event.ignore()
+                    return
+        event.accept()
+
+
+def run_app(argv: list[str] | None = None) -> int:
+    """Create the Qt application and show the main window."""
+    from .theme import apply_theme
+
+    app = QApplication(argv if argv is not None else [])
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    apply_theme(app)
+    window = MainWindow()
+    window.show()
+    return app.exec()

@@ -1,0 +1,7 @@
+numpy==1.26.4
+scipy==1.17.1
+rawpy==0.28.0
+opencv-python-headless==4.11.0.86
+tifffile==2026.3.3
+pillow==13.0.0
+PySide6-Essentials==6.12.1
