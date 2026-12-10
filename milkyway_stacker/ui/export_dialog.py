@@ -69,10 +69,10 @@ class ExportDialog(QDialog):
             "Quality", "export.quality", 1, 100, self._settings.quality,
             step=1, default=95)
         body.addWidget(self.quality)
-        self.resize = SliderField(
+        self.resize_field = SliderField(
             "Resize", "export.resize", 10, 100, self._settings.resize,
             step=1, default=100, suffix="%")
-        body.addWidget(self.resize)
+        body.addWidget(self.resize_field)
         self.color = ComboField("Colour", "export.color", COLOR_SPACES)
         body.addWidget(self.color)
 
@@ -152,7 +152,7 @@ class ExportDialog(QDialog):
                           else "image")
         self.format.set_key(settings.format)
         self.quality.set_value(settings.quality)
-        self.resize.set_value(settings.resize)
+        self.resize_field.set_value(settings.resize)
         self.color.set_key(settings.color_space)
         self.codec.set_key(settings.video_codec)
         self.resolution.set_key(settings.resolution)
@@ -166,7 +166,7 @@ class ExportDialog(QDialog):
             kind=kind,
             format=self.format.key() or "tiff",
             quality=int(round(self.quality.value())),
-            resize=int(round(self.resize.value())),
+            resize=int(round(self.resize_field.value())),
             color_space=self.color.key() or "srgb",
             video_codec=codec,
             fps=int(self.fps.value()),
@@ -182,13 +182,13 @@ class ExportDialog(QDialog):
         kind = self.kind.key() or "image"
         video = kind == "video"
         sequence = kind == "sequence"
-        for widget in (self.format, self.resize, self.color):
+        for widget in (self.format, self.resize_field, self.color):
             widget.setVisible(not video)
         self.quality.setVisible(True)
         for widget in (self.codec, self.resolution, self.fps_widget):
             widget.setVisible(video)
         self.apply_develop.setVisible(True)
-        self.resize.setVisible(not video)
+        self.resize_field.setVisible(not video)
         self.browse.setText("Folder…" if sequence else "Browse…")
         if video:
             codec = self.codec.key() or "h264"

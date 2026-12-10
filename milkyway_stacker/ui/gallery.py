@@ -39,10 +39,10 @@ from .help import HelpButton
 from .theme import ACCENT, ACCENT_SOFT, BG, BORDER, MUTED, TEXT_DIM
 from .widgets import Pill, small_button
 
-THUMB_W = 118
-THUMB_H = 80
-ITEM_W = 130
-ITEM_H = 124
+THUMB_W = 226
+THUMB_H = 151
+ITEM_W = 232
+ITEM_H = 184
 
 
 def _is_image(path: str) -> bool:

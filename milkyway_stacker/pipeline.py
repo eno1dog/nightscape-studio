@@ -79,6 +79,7 @@ class LoadedSet:
     arrays: list
     tempdir: str | None = None
     memmap: bool = False
+    still_input: bool = False
 
     def cleanup(self):
         if self.memmap:
@@ -174,6 +175,7 @@ def _load_arrays(
     alpha = None
 
     total_bytes_est = 0
+    still_input = True
     for i, path in enumerate(job.star_paths):
         _check(cancel)
         try:
@@ -182,6 +184,8 @@ def _load_arrays(
             raise
         except Exception as exc:
             raise PipelineError(f"Could not load {os.path.basename(path)}:\n{exc}") from exc
+        if info.get("is_raw"):
+            still_input = False
 
         if first:
             h, w = arr.shape[:2]
@@ -244,7 +248,9 @@ def _load_arrays(
         if adjusted:
             log(f"Unified exposure on {adjusted} frames (background matched to base).")
 
-    return LoadedSet(arrays=arrays, tempdir=tempdir, memmap=memmap), alpha
+    return LoadedSet(
+        arrays=arrays, tempdir=tempdir, memmap=memmap, still_input=still_input
+    ), alpha
 
 
 def _align_arrays(
@@ -366,6 +372,15 @@ def run_job(
         arrays = loaded.arrays
         h, w = arrays[0].shape[:2]
 
+        # Already-developed stills (JPEG/PNG) carry their own tone curve; the
+        # RAW-only tone mapping would double-process them and wash them out.
+        still_input = loaded.still_input
+        tone_settings = settings
+        if still_input and (settings.hdr or settings.auto_brightness):
+            tone_settings = dataclasses.replace(
+                settings, hdr=False, auto_brightness=False)
+            log("Tone mapping skipped for already-developed still frames.")
+
         # -------------------------------------------------------- segmentation
         if settings.auto_segment and job.mask.is_all() and settings.mode == "trails":
             progress(0.32, "Separating sky and foreground…")
@@ -418,7 +433,7 @@ def run_job(
             )
             log(f"Wrote {len(paths)} aligned linear TIFF frames to {out_dir}")
             prev = preview_from_linear(
-                to_float(arrays[base]), max_dim=1400
+                to_float(arrays[base]), max_dim=1400, stretch=not still_input
             )
             stats = {
                 "frames_total": n_total,
@@ -469,7 +484,7 @@ def run_job(
                             progress, 0.56 + 0.26 * g / groups, 0.26 / groups),
                         cancel=cancel, log=None,
                     )
-                    out = apply_enhancements(out, valid, alpha, settings, log=None)
+                    out = apply_enhancements(out, valid, alpha, tone_settings, log=None)
                     path = _derive_timelapse_path(job.output_path, g + 1, settings)
                     save_result(out, path, settings)
                     out_paths.append(path)
@@ -514,7 +529,7 @@ def run_job(
                     stack_stats["gap_pixels"] = int(np.count_nonzero(trail_mask))
                     log(f"Filled trail gaps {gap_length}px wide.")
                 progress(0.84, "Enhancing…")
-                out = apply_enhancements(out, valid, alpha, settings, log=log)
+                out = apply_enhancements(out, valid, alpha, tone_settings, log=log)
                 image = out
                 out_paths = []
                 if not job.preview:
@@ -528,7 +543,8 @@ def run_job(
         except InterruptedError as exc:
             raise CancelledError(str(exc)) from exc
 
-        preview = preview_from_linear(image, max_dim=1400)
+        preview = preview_from_linear(
+            image, max_dim=1400, stretch=not still_input)
         sky_alpha = alpha
         if sky_alpha is not None and sky_alpha.shape[:2] != image.shape[:2]:
             sky_alpha = resize(sky_alpha, image.shape[1], image.shape[0])
@@ -541,6 +557,7 @@ def run_job(
             "output_paths": out_paths,
             "elapsed": time.time() - started,
             "preview": job.preview,
+            "source": "still" if still_input else "raw",
         }
         progress(1.0, "Done.")
         return StackResult(

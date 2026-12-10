@@ -296,7 +296,7 @@ class MainWindow(QMainWindow):
 
         row.addSpacing(3)
         self.export_button = QPushButton("Export…")
-        self.export_button.setProperty("accent", True)
+        self.export_button.setProperty("secondary", True)
         self.export_button.setToolTip("Export the finished image, a sequence or a movie")
         self.export_button.clicked.connect(self._export)
         row.addWidget(self.export_button)
@@ -1019,8 +1019,10 @@ class MainWindow(QMainWindow):
             display = self._base_preview
         else:
             try:
-                arr, _ = decode_image(path, half_size=True, max_dim=1500)
-                display = preview_from_linear(to_float(arr), max_dim=1500)
+                arr, info = decode_image(path, half_size=True, max_dim=1500)
+                display = preview_from_linear(
+                    to_float(arr), max_dim=1500,
+                    stretch=bool(info.get("is_raw")))
             except Exception as exc:
                 self.canvas.clear("Could not load the base frame", str(exc))
                 return

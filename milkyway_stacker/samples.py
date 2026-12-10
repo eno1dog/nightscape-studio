@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 
 from .config import APP_NAME
+from .imageops import apply_color_space
 
 
 ProgressFn = Callable[[float, str], None]
@@ -31,7 +32,7 @@ HEIGHT = 800
 LIGHT_FRAMES = 36
 DARK_FRAMES = 3
 
-SAMPLE_VERSION = "v1"
+SAMPLE_VERSION = "v2"
 MARKER_NAME = ".complete"
 
 _SEED = 20240607
@@ -342,7 +343,9 @@ def _render_dark(index: int, hot_pixels: list) -> np.ndarray:
 
 
 def _write_png(path: str, rgb: np.ndarray) -> None:
-    data = np.clip(rgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    # Frames are rendered in linear light; store them sRGB-encoded like any
+    # other photo on disk so the decoder's transfer curve round-trips.
+    data = np.clip(apply_color_space(rgb, "srgb") * 255.0 + 0.5, 0, 255).astype(np.uint8)
     bgr = cv2.cvtColor(data, cv2.COLOR_RGB2BGR)
     if not cv2.imwrite(path, bgr):
         raise OSError(f"Could not write sample frame: {path}")

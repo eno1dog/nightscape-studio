@@ -98,27 +98,70 @@ def _normalise_still(arr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(arr[..., :3])
 
 
+def _exif_orientation(path: str) -> int:
+    """Return the EXIF orientation tag (1..8), defaulting to 1."""
+    try:
+        with Image.open(path) as im:
+            return int(im.getexif().get(274, 1) or 1)
+    except Exception:
+        return 1
+
+
+def _apply_orientation(arr: np.ndarray, orientation: int) -> np.ndarray:
+    """Rotate/flip a decoded array so it matches the camera orientation."""
+    if orientation == 2:
+        arr = arr[:, ::-1]
+    elif orientation == 3:
+        arr = arr[::-1, ::-1]
+    elif orientation == 4:
+        arr = arr[::-1]
+    elif orientation == 5:
+        arr = np.swapaxes(arr, 0, 1)
+    elif orientation == 6:
+        arr = np.rot90(arr, k=-1)
+    elif orientation == 7:
+        arr = np.swapaxes(arr, 0, 1)[::-1, ::-1]
+    elif orientation == 8:
+        arr = np.rot90(arr, k=1)
+    return np.ascontiguousarray(arr)
+
+
+def _srgb_to_linear16(arr: np.ndarray) -> np.ndarray:
+    """sRGB-encoded uint16 still -> linear-light uint16."""
+    x = arr.astype(np.float32) * (1.0 / 65535.0)
+    lin = np.where(
+        x <= 0.04045,
+        x / 12.92,
+        np.power((x + 0.055) / 1.055, 2.4),
+    )
+    return np.clip(lin * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
+
+
 def _read_still(path: str) -> np.ndarray:
-    """Read JPEG/PNG/BMP, preserving 16-bit PNG data when OpenCV supports it."""
+    """Read JPEG/PNG/BMP, preserving 16-bit PNG data and EXIF rotation."""
+    orientation = _exif_orientation(path)
     if cv2 is not None:
         try:
             buf = np.fromfile(path, dtype=np.uint8)
-            decoded = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED) if buf.size else None
+            flags = cv2.IMREAD_UNCHANGED | getattr(
+                cv2, "IMREAD_IGNORE_ORIENTATION", 128)
+            decoded = cv2.imdecode(buf, flags) if buf.size else None
         except Exception:
             decoded = None
         if decoded is not None:
-            return _normalise_still(decoded)
+            return _apply_orientation(_normalise_still(decoded), orientation)
 
     # Pillow fallback. `I;16` keeps 16-bit grayscale PNG precision.
     with Image.open(path) as im:
         if im.mode in ("I;16", "I;16B", "I;16L"):
             arr = np.repeat(np.array(im)[..., None], 3, axis=2)
-            return np.ascontiguousarray(arr.astype(np.uint16))
+            return _apply_orientation(arr.astype(np.uint16), orientation)
         if im.mode == "I":
             arr = np.clip(np.array(im), 0, 65535).astype(np.uint16)
-            return np.ascontiguousarray(np.repeat(arr[..., None], 3, axis=2))
+            arr = np.repeat(arr[..., None], 3, axis=2)
+            return _apply_orientation(arr, orientation)
         arr = np.array(im.convert("RGB"))
-    return np.ascontiguousarray(arr.astype(np.uint16) * 257)
+    return _apply_orientation(arr.astype(np.uint16) * 257, orientation)
 
 
 def _read_raw(path: str, half_size: bool = False) -> np.ndarray:
@@ -177,6 +220,9 @@ def decode_image(
         israw = False
     else:
         arr = _read_still(path)
+        # JPEG/PNG stills are sRGB-encoded; stacking and develop math work in
+        # linear light, so remove the transfer curve once, at the door.
+        arr = _srgb_to_linear16(arr)
         israw = False
 
     scale = 1.0

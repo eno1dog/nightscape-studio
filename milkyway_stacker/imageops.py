@@ -97,8 +97,14 @@ def resize_to_max(arr: np.ndarray, max_dim: int, area: bool = True) -> tuple[np.
     return resize(arr, int(round(w * scale)), int(round(h * scale)), area=area), scale
 
 
-def preview_from_linear(img: np.ndarray, max_dim: int = 1400) -> np.ndarray:
-    """Linear float image -> 8-bit sRGB preview, auto-stretched a little."""
+def preview_from_linear(
+    img: np.ndarray, max_dim: int = 1400, stretch: bool = True
+) -> np.ndarray:
+    """Linear float image -> 8-bit sRGB preview.
+
+    ``stretch`` auto-expands the histogram, which is what dark RAW frames need.
+    Already-developed stills keep their own tonality instead.
+    """
     small, _ = resize_to_max(img, max_dim, area=True)
     if small.ndim == 2:
         rgb = np.repeat(small[..., None], 3, axis=2)
@@ -106,12 +112,15 @@ def preview_from_linear(img: np.ndarray, max_dim: int = 1400) -> np.ndarray:
         rgb = small
     if rgb.size == 0:
         return np.zeros((2, 2, 3), np.uint8)
-    # robust display stretch so the preview is never a black rectangle
-    sample = rgb[:: max(1, rgb.shape[0] // 200), :: max(1, rgb.shape[1] // 200)]
-    vals = sample.reshape(-1)
-    lo, hi = np.percentile(vals, [0.5, 99.85])
-    if hi - lo > 1e-6:
-        rgb = (rgb - lo) / (hi - lo)
+    # robust display stretch so a dark RAW preview is never a black rectangle
+    if stretch:
+        sample = rgb[
+            :: max(1, rgb.shape[0] // 200), :: max(1, rgb.shape[1] // 200)
+        ]
+        vals = sample.reshape(-1)
+        lo, hi = np.percentile(vals, [0.5, 99.85])
+        if hi - lo > 1e-6:
+            rgb = (rgb - lo) / (hi - lo)
     rgb = np.clip(rgb, 0.0, 1.0)
     srgb = apply_color_space(rgb, "srgb")
     return (np.clip(srgb, 0, 1) * 255.0 + 0.5).astype(np.uint8)

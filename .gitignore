@@ -13,3 +13,6 @@ Nightscape Studio.app/
 
 # local exports and scratch files
 *.log
+
+# local run outputs
+_runs/

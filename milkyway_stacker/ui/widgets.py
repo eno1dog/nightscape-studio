@@ -5,13 +5,15 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QIcon,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -30,17 +32,127 @@ from PySide6.QtWidgets import (
 )
 
 from .help import HelpButton
-from .theme import ACCENT, ACCENT_DARK, BG, BORDER, BORDER_SOFT, MUTED, PANEL, PANEL_ALT, TEXT, TEXT_DIM
+from .theme import ACCENT, ACCENT_DARK, ACCENT_SOFT, BG, BORDER, BORDER_SOFT, MUTED, PANEL, PANEL_ALT, TEXT, TEXT_DIM
 
 
 class _NoWheelSlider(QSlider):
-    """Slider that only reacts to the wheel when it has keyboard focus."""
+    """Hairline slider that only reacts to the wheel when it has focus.
+
+    The track, fill and handle are painted by hand so that bipolar controls
+    (exposure, contrast, …) grow their accent from the neutral centre instead
+    of from the left edge, which reads much more like a photo editor.
+    """
+
+    def __init__(self, orientation=Qt.Orientation.Horizontal, parent=None):
+        super().__init__(orientation, parent)
+        self._bipolar = False
+        self._neutral = 0.5
+        self._hover = False
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_bipolar(self, bipolar: bool, neutral: float = 0.5) -> None:
+        self._bipolar = bool(bipolar)
+        self._neutral = max(0.0, min(1.0, float(neutral)))
+        self.update()
+
+    def is_bipolar(self) -> bool:
+        return self._bipolar
 
     def wheelEvent(self, event):  # noqa: N802 - Qt API
         if self.hasFocus():
             super().wheelEvent(event)
         else:
             event.ignore()
+
+    def enterEvent(self, event):  # noqa: N802 - Qt API
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802 - Qt API
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):  # noqa: N802 - Qt API
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        width = float(self.width())
+        height = float(self.height())
+        handle_radius = 5.0
+        left = handle_radius + 2.0
+        right = width - handle_radius - 2.0
+        if right <= left:
+            return
+
+        span = max(1, self.maximum() - self.minimum())
+        frac = (self.value() - self.minimum()) / float(span)
+        handle_x = left + (right - left) * frac
+        centre_y = height / 2.0
+        enabled = self.isEnabled()
+
+        track = QColor("#2b2c33") if enabled else QColor("#222327")
+        active = QColor(ACCENT) if enabled else QColor("#3b3c43")
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(track)
+        painter.drawRoundedRect(
+            QRectF(left, centre_y - 1.5, right - left, 3.0), 1.5, 1.5)
+
+        bipolar = self._bipolar
+        origin = left
+        if bipolar:
+            origin = left + (right - left) * self._neutral
+        if abs(handle_x - origin) > 0.5:
+            painter.setBrush(active)
+            painter.drawRoundedRect(
+                QRectF(min(origin, handle_x), centre_y - 1.5,
+                       abs(handle_x - origin), 3.0), 1.5, 1.5)
+
+        if bipolar:
+            painter.setPen(
+                QPen(QColor("#4a4c55" if enabled else "#303138"), 1.0))
+            painter.drawLine(
+                QPointF(origin, centre_y - 5.0),
+                QPointF(origin, centre_y + 5.0))
+
+        if self.isSliderDown():
+            handle = QColor(ACCENT_SOFT)
+            border = QColor(ACCENT_DARK)
+        elif self._hover:
+            handle = QColor("#ffffff")
+            border = QColor(ACCENT_DARK)
+        else:
+            handle = QColor("#f4f4f6" if enabled else "#585b64")
+            border = QColor("#0d0e10" if enabled else "#15161a")
+
+        painter.setPen(QPen(border, 2.0))
+        painter.setBrush(handle)
+        painter.drawEllipse(
+            QPointF(handle_x, centre_y), handle_radius, handle_radius)
+
+
+def _chevron_icon(expanded: bool) -> QIcon:
+    """Small high-DPI chevron for collapsible section headers."""
+    size = 18
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor("#7c7f89"), 2.0)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    if expanded:
+        points = [QPointF(4.5, 6.5), QPointF(9.0, 11.0), QPointF(13.5, 6.5)]
+    else:
+        points = [QPointF(6.5, 4.5), QPointF(11.0, 9.0), QPointF(6.5, 13.5)]
+    painter.drawPolyline(points)
+    painter.end()
+    pix.setDevicePixelRatio(2.0)
+    return QIcon(pix)
 
 
 class Divider(QFrame):
@@ -77,10 +189,11 @@ class Section(QFrame):
         self.header.setCheckable(True)
         self.header.setChecked(expanded)
         self.header.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.header.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.header.setIconSize(QSize(9, 9))
         self.header.setSizePolicy(QSizePolicy.Policy.Expanding,
                                   QSizePolicy.Policy.Fixed)
-        self.header.setStyleSheet("text-align: left;")
         self._title = title.upper()
         self.header.clicked.connect(self._toggle)
         head.addWidget(self.header, 1)
@@ -100,8 +213,8 @@ class Section(QFrame):
         self.body.setVisible(expanded)
 
     def _update_header(self):
-        arrow = "▾" if self._expanded else "▸"
-        self.header.setText(f"{arrow}   {self._title}")
+        self.header.setText(self._title)
+        self.header.setIcon(_chevron_icon(self._expanded))
 
     def _toggle(self):
         self.set_expanded(self.header.isChecked())
@@ -235,6 +348,10 @@ class SliderField(QWidget):
 
         self.slider = _NoWheelSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 1000)
+        bipolar = self.minimum < 0.0 < self.maximum
+        neutral = ((0.0 - self.minimum) / (self.maximum - self.minimum)
+                   if self.maximum > self.minimum else 0.5)
+        self.slider.set_bipolar(bipolar, neutral)
         self.slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.slider.valueChanged.connect(self._from_slider)
         outer.addWidget(self.slider)
