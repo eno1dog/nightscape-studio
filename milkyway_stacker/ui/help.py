@@ -856,7 +856,6 @@ def help_label(text: str, topic: str, parent: QWidget | None = None) -> QWidget:
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(5)
     label = QLabel(text)
-    label.setStyleSheet("color: inherit;")
     layout.addWidget(label)
     layout.addWidget(HelpButton(topic), 0, Qt.AlignmentFlag.AlignVCenter)
     layout.addStretch(1)

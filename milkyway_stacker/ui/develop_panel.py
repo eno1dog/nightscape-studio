@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -118,11 +119,12 @@ class DevelopPanel(QScrollArea):
         head.addStretch(1)
         outer.addLayout(head)
 
-        grid = QHBoxLayout()
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(4)
         group = QButtonGroup(frame)
         group.setExclusive(True)
-        for name in PRESET_NAMES:
+        for index, name in enumerate(PRESET_NAMES):
             button = QPushButton(PRESET_LABELS.get(name, name))
             button.setCheckable(True)
             button.setProperty("preset", True)
@@ -130,7 +132,7 @@ class DevelopPanel(QScrollArea):
             button.clicked.connect(lambda _=False, n=name: self.apply_preset(n))
             group.addButton(button)
             self._preset_buttons[name] = button
-            grid.addWidget(button, 1)
+            grid.addWidget(button, index // 2, index % 2)
         outer.addLayout(grid)
         return frame
 
@@ -257,7 +259,7 @@ class DevelopPanel(QScrollArea):
         return section
 
     def _build_effects(self) -> Section:
-        section = Section("Effects", "develop.vignette")
+        section = Section("Effects", "develop.vignette", expanded=False)
         for key in ("vignette", "grain"):
             section.add(self._make_slider(key))
         return section

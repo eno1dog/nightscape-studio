@@ -307,7 +307,55 @@ shows.
 
 ---
 
-## 7. Reproducing the numbers
+## 7. One-surface pass (third December 2026)
+
+The second pass made the app correct and calm; this pass made it feel like one
+instrument instead of a stack of panels. The canvas now owns its toolbar, the
+window owns one commit dock, and every idle moment says something useful.
+
+### One surface
+
+- **Toolbar inside the image shell.** Fit / 1:1 / − / ＋, After/Split/Before,
+  1:1 Detail, Sky, Streaks, Crop and Pick now share the top of the framed canvas
+  rather than floating in a separate strip above it. The picture and its tools
+  read as one object.
+- **Single commit dock.** Status, progress, Cancel, Frame report, Details and
+  the primary Stack/Export action live on one row. The status label expands, so
+  a phase message is never elided, and the topbar Export button is gone; the
+  File menu and the Develop dock carry export now.
+- **Responsive toolbar.** At narrow widths the help buttons drop out first,
+  then the three-way compare control folds into a single **Before** toggle, then
+  the cursor read-out hides. The toolbar never overflows its frame: measured
+  minimum hint falls from 792 px to 415 px for the narrow Develop bar.
+- **Idle dock.** When no job is running the dock names the scene and the next
+  action (“Add light frames to begin”, “Milky Way · 6 frames · 800×600 ·
+  ≈ 0.1 GB · ~36s left”, “Editing · 3 history steps”). Tool prompts such as
+  “Click a neutral sky patch” are preserved.
+- **Live inspector chrome.** The rail header tracks the session: scene, frame
+  count and dimensions in Stack; preset and history depth in Develop.
+- **Empty state.** The canvas paints a lifted card with a moon mark, a title, a
+  wrapped explanation and numbered steps, and only shows the steps when the
+  message is about adding frames.
+- **Gallery and calibration lists.** Pluralised count pills, a painted drop
+  zone, consistent `＋ Add` primary buttons, middle-elided names and matching
+  padding between the two lists.
+
+### Measured after the third pass
+
+- `minimumSizeHint` is **1034 × 521** at the 1080 × 700 minimum; the canvas is
+  472 px wide and the toolbar 35 px tall.
+- **Zero** missing tooltips, **zero** missing accessible names, **zero** clipped
+  labels and **zero** widgets larger than their box at the advertised minimum
+  size. The Develop inspector scrolls neither way; the Stack inspector scrolls
+  vertically only (by design, for its long section list).
+- A new regression guard walks every visible `QPushButton`, `QToolButton` and
+  menu `QAction` and fails if one has no click, toggle or trigger slot, so a
+  layout change cannot leave a decorative control behind.
+- All 15 test files pass, plus `pyflakes`, `compileall` and `git diff --check`.
+
+---
+
+## 8. Reproducing the numbers
 
 ```bash
 # structural audit (tooltips, names, clipping, scrollbars)

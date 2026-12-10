@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QSplitter,
     QStackedWidget,
@@ -36,6 +37,7 @@ from ..config import (
     APP_VERSION,
     FILTER_IMAGES,
     IMAGE_EXTENSIONS,
+    MODES,
     DevelopSettings,
     ExportSettings,
     StackSettings,
@@ -277,6 +279,8 @@ class MainWindow(QMainWindow):
 
         self._job_started = 0.0
         self._job_eta: float | None = None
+        self._last_idle_status = ""
+        self._preflight_text = ""
 
         self._build_ui()
         self._build_menus()
@@ -378,10 +382,16 @@ class MainWindow(QMainWindow):
         self.workspace_toggle = SegmentedControl(
             [("stack", "Stack"), ("develop", "Develop")], "")
         self.workspace_toggle.setObjectName("workspaceToggle")
+        self.workspace_toggle._buttons["stack"].setToolTip(
+            "Stack workspace: choose the scene, align and combine frames")
+        self.workspace_toggle._buttons["develop"].setToolTip(
+            "Develop workspace: stretch, colour and detail, non-destructively")
         row.addWidget(self.workspace_toggle)
         row.addStretch(1)
 
         self.add_button = small_button("＋  Add frames", "Add light frames")
+        self.add_button.setProperty("flat", False)
+        self.add_button.setProperty("secondary", True)
         self.add_button.clicked.connect(self._pick_frames)
         row.addWidget(self.add_button)
 
@@ -399,19 +409,14 @@ class MainWindow(QMainWindow):
         self.help_button.setAccessibleName("Show help buttons")
         self.help_button.toggled.connect(set_help_visible)
         row.addWidget(self.help_button)
-
-        row.addSpacing(3)
-        self.export_button = QPushButton("Export…")
-        self.export_button.setProperty("secondary", True)
-        self.export_button.setToolTip("Export the finished image, a sequence or a movie")
-        self.export_button.setAccessibleName("Export")
-        self.export_button.clicked.connect(self._export)
-        row.addWidget(self.export_button)
         return bar
 
     def _build_left_column(self) -> QWidget:
         column = QWidget()
         column.setMinimumWidth(236)
+        # The thumbnail grid is a fixed width; letting the rail grow past that
+        # only adds dead space beside the frames.
+        column.setMaximumWidth(320)
         layout = QVBoxLayout(column)
         layout.setContentsMargins(0, 0, 4, 0)
         layout.setSpacing(9)
@@ -469,8 +474,8 @@ class MainWindow(QMainWindow):
         bar.setObjectName("canvasBar")
         self.canvas_bar = bar
         row = QHBoxLayout(bar)
-        row.setContentsMargins(9, 5, 9, 5)
-        row.setSpacing(3)
+        row.setContentsMargins(8, 4, 8, 4)
+        row.setSpacing(2)
 
         def group_rule() -> QFrame:
             line = QFrame()
@@ -489,11 +494,6 @@ class MainWindow(QMainWindow):
         for widget in (self.fit_button, self.actual_button,
                        self.zoom_out_button, self.zoom_in_button):
             row.addWidget(widget)
-        self.zoom_label = QLabel("100%")
-        self.zoom_label.setObjectName("zoomReadout")
-        self.zoom_label.setMinimumWidth(58)
-        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        row.addWidget(self.zoom_label)
         self.zoom_help = HelpButton("canvas.zoom")
         row.addWidget(self.zoom_help)
         self.zoom_rule = group_rule()
@@ -505,6 +505,29 @@ class MainWindow(QMainWindow):
         row.addWidget(self.compare)
         self.compare_rule = group_rule()
         row.addWidget(self.compare_rule)
+
+        # When the toolbar is short the three-way control costs too much room,
+        # so it collapses to one Before/After toggle.  Same behaviour, less
+        # width; the full control comes back as soon as there is space.
+        self.compare_compact = QPushButton("Before")
+        self.compare_compact.setProperty("flat", True)
+        self.compare_compact.setCheckable(True)
+        self.compare_compact.setToolTip(
+            "Toggle the original frame against the processed one")
+        self.compare_compact.setAccessibleName("Compare before and after")
+        self.compare_compact.toggled.connect(self._compact_compare)
+        self.compare_compact.setVisible(False)
+        row.addWidget(self.compare_compact)
+
+        self.detail_button = QPushButton("1:1 Detail")
+        self.detail_button.setProperty("flat", True)
+        self.detail_button.setCheckable(True)
+        self.detail_button.setToolTip(
+            "Render the region under the pointer at full resolution")
+        self.detail_button.setAccessibleName("Full-resolution detail preview")
+        self.detail_button.toggled.connect(self._toggle_detail)
+        self.detail_button.setVisible(False)
+        row.addWidget(self.detail_button)
 
         self.overlay_button = QPushButton("Sky")
         self.overlay_button.setProperty("flat", True)
@@ -562,14 +585,22 @@ class MainWindow(QMainWindow):
         self.cursor_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(self.cursor_label)
-        layout.addWidget(bar)
 
+        # The toolbar lives inside the image shell now: one framed surface
+        # instead of two stacked boxes, which makes the picture feel like the
+        # workspace rather than a panel dropped between rails.
         shell = QFrame()
         shell.setObjectName("canvasShell")
         shell_layout = QVBoxLayout(shell)
-        shell_layout.setContentsMargins(7, 7, 7, 7)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
+        shell_layout.addWidget(bar)
+        host = QWidget()
+        host_layout = QVBoxLayout(host)
+        host_layout.setContentsMargins(8, 8, 8, 8)
         self.canvas = ImageCanvas()
-        shell_layout.addWidget(self.canvas)
+        host_layout.addWidget(self.canvas)
+        shell_layout.addWidget(host, 1)
         layout.addWidget(shell, 1)
 
         self.hint_bar = HintBar()
@@ -648,14 +679,57 @@ class MainWindow(QMainWindow):
         return wrapper
 
     def _build_actionbar(self) -> QFrame:
+        """One calm commit dock: status on the left, actions on the right."""
         bar = QFrame()
         bar.setObjectName("actionBar")
-        outer = QVBoxLayout(bar)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        row = QHBoxLayout()
-        row.setContentsMargins(16, 7, 16, 3)
-        row.setSpacing(7)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(16, 8, 14, 8)
+        row.setSpacing(8)
+
+        self.status_label = ElidedLabel("")
+        self.status_label.setObjectName("statusLine")
+        self.status_label.setAccessibleName("Status")
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        row.addWidget(self.status_label, 1)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedWidth(150)
+        self.progress.setVisible(False)
+        self.progress.setAccessibleName("Job progress")
+        row.addWidget(self.progress)
+
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setProperty("flat", True)
+        self.cancel_button.setToolTip("Stop the job after the current step")
+        self.cancel_button.setAccessibleName("Cancel job")
+        self.cancel_button.hide()
+        self.cancel_button.clicked.connect(self._cancel)
+        row.addWidget(self.cancel_button)
+
+        self.details_button = QPushButton("Details")
+        self.details_button.setProperty("flat", True)
+        self.details_button.setCheckable(True)
+        self.details_button.setToolTip("Show the processing log")
+        self.details_button.setAccessibleName("Processing log")
+        self.details_button.toggled.connect(self._toggle_details)
+        self.report_button = small_button(
+            "Frame report",
+            "Per-frame stars, sky noise, integration weight and status")
+        self.report_button.setEnabled(False)
+        self.report_button.clicked.connect(self._show_frame_report)
+        row.addWidget(self.report_button)
+        row.addWidget(self.details_button)
+
+        rule = QFrame()
+        rule.setObjectName("vSeparator")
+        rule.setFixedWidth(1)
+        self.dock_rule = rule
+        row.addWidget(rule)
 
         self.stack_actions = QWidget()
         stack_row = QHBoxLayout(self.stack_actions)
@@ -682,15 +756,8 @@ class MainWindow(QMainWindow):
         dev_row.setContentsMargins(0, 0, 0, 0)
         dev_row.setSpacing(6)
         self.back_button = small_button(
-            "↩  Back to Stack", "Go back to the stack workspace")
+            "Stack workspace", "Go back to the stack workspace")
         self.back_button.clicked.connect(lambda: self._show_workspace("stack"))
-        self.detail_button = QPushButton("1:1 Detail")
-        self.detail_button.setProperty("flat", True)
-        self.detail_button.setCheckable(True)
-        self.detail_button.setToolTip(
-            "Render the region under the pointer at full resolution")
-        self.detail_button.setAccessibleName("Full-resolution detail preview")
-        self.detail_button.toggled.connect(self._toggle_detail)
         self.develop_export_button = QPushButton("Export…")
         self.develop_export_button.setProperty("accent", True)
         self.develop_export_button.setToolTip(
@@ -698,56 +765,8 @@ class MainWindow(QMainWindow):
         self.develop_export_button.setAccessibleName("Export developed image")
         self.develop_export_button.clicked.connect(self._export)
         dev_row.addWidget(self.back_button)
-        dev_row.addWidget(self.detail_button)
         dev_row.addWidget(self.develop_export_button)
         row.addWidget(self.develop_actions)
-
-        row.addStretch(1)
-
-        self.details_button = QPushButton("Details")
-        self.details_button.setProperty("flat", True)
-        self.details_button.setCheckable(True)
-        self.details_button.setToolTip("Show the processing log")
-        self.details_button.setAccessibleName("Processing log")
-        self.details_button.toggled.connect(self._toggle_details)
-        self.report_button = small_button(
-            "Frame report",
-            "Per-frame stars, sky noise, integration weight and status")
-        self.report_button.setEnabled(False)
-        self.report_button.clicked.connect(self._show_frame_report)
-        row.addWidget(self.report_button)
-        row.addWidget(self.details_button)
-        outer.addLayout(row)
-
-        # The status gets its own full-width line so a long processing message
-        # is always readable instead of being elided next to the buttons.
-        status = QHBoxLayout()
-        status.setContentsMargins(16, 0, 16, 7)
-        status.setSpacing(8)
-        self.status_label = QLabel("")
-        self.status_label.setObjectName("statusLine")
-        self.status_label.setAccessibleName("Status")
-        self.status_label.setMinimumWidth(0)
-        self.status_label.setToolTip("")
-        status.addWidget(self.status_label, 1)
-
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 1000)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(False)
-        self.progress.setFixedWidth(170)
-        self.progress.setVisible(False)
-        self.progress.setAccessibleName("Job progress")
-        status.addWidget(self.progress)
-
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.setProperty("flat", True)
-        self.cancel_button.setToolTip("Stop the job after the current step")
-        self.cancel_button.setAccessibleName("Cancel job")
-        self.cancel_button.hide()
-        self.cancel_button.clicked.connect(self._cancel)
-        status.addWidget(self.cancel_button)
-        outer.addLayout(status)
         return bar
 
     def _build_log_drawer(self) -> QFrame:
@@ -942,7 +961,6 @@ class MainWindow(QMainWindow):
         self.develop_panel.crop_reset_requested.connect(self._reset_crop)
         self.develop_panel.reset_requested.connect(self._reset_develop)
 
-        self.canvas.zoom_changed.connect(self._on_zoom_changed)
         self.canvas.compare_changed.connect(self._on_compare_changed)
         self.canvas.compare_toggle_requested.connect(self._toggle_quick_compare)
         self.canvas.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -976,6 +994,7 @@ class MainWindow(QMainWindow):
         self.inspector_subtitle.setText(
             "Non-destructive light & colour" if develop
             else "Scene, alignment & calibration")
+        self._refresh_inspector_chrome()
         self.stack_actions.setVisible(not develop)
         self.develop_actions.setVisible(develop)
         self.history_bar.setVisible(develop)
@@ -988,6 +1007,7 @@ class MainWindow(QMainWindow):
         self.brush_help.setVisible(self.brush_button.isVisible())
         self.brush_slider.setVisible(self.brush_button.isVisible())
         self._update_tool_visibility()
+        self._sync_compare_controls()
 
         if develop:
             self.canvas.set_crop_mode(False)
@@ -1022,6 +1042,8 @@ class MainWindow(QMainWindow):
                 self.canvas.set_paint_mode("streak", self.brush_slider.value())
         self._refresh_hints()
         self._update_buttons()
+        if not self._busy:
+            self.status_label.setText(self._idle_status_text())
 
     def _update_tool_visibility(self):
         develop = self._workspace == "develop"
@@ -1030,21 +1052,30 @@ class MainWindow(QMainWindow):
         width = self.canvas_bar.width()
         self._bar_width = width
         help_action = getattr(self, "help_action", None)
-        show_help = width >= 640 and (
+        show_help = width >= 700 and (
             help_action is None or help_action.isChecked())
+        narrow = width < 690
 
         # Crop, pick and before/after only mean something once a frame exists.
         show_compare = has_image and width >= 560
-        self.compare.setVisible(show_compare)
-        self.zoom_rule.setVisible(show_compare)
-        self.compare_rule.setVisible(has_image)
+        self.compare.setVisible(show_compare and not narrow)
+        self.compare_rule.setVisible(has_image and not narrow)
+        self.compare_compact.setVisible(show_compare and narrow)
+        if show_compare and narrow:
+            self.compare_compact.blockSignals(True)
+            self.compare_compact.setChecked(
+                self.canvas.compare_mode() != "off")
+            self.compare_compact.blockSignals(False)
+        self.zoom_rule.setVisible(show_compare and not narrow)
         self.overlay_button.setVisible(has_image)
         self.overlay_help.setVisible(has_image and show_help)
+        self.cursor_label.setVisible(width >= 620)
         crop = develop and has_image
         self.crop_button.setVisible(crop)
         self.crop_help.setVisible(crop and show_help)
         self.pick_button.setVisible(crop)
         self.pick_help.setVisible(crop and show_help)
+        self.detail_button.setVisible(crop)
         self.zoom_help.setVisible(show_help)
 
         brush = trails and not develop
@@ -1089,6 +1120,8 @@ class MainWindow(QMainWindow):
         self._schedule_hints()
         self._update_buttons()
         self._base_timer.start()
+        if self._result is None and not self._busy:
+            self.status_label.setText(self._idle_status_text())
 
     def _on_gallery_selection(self, _row: int):
         pass
@@ -1097,6 +1130,8 @@ class MainWindow(QMainWindow):
         self._invalidate_result()
         self._mark_dirty()
         self._base_timer.start()
+        if not self._busy:
+            self.status_label.setText(self._idle_status_text())
 
     def _invalidate_result(self):
         self._result = None
@@ -1175,7 +1210,6 @@ class MainWindow(QMainWindow):
         self.stack_button.setEnabled(n > 0 and not busy)
         self.add_button.setEnabled(not busy)
         self.sample_button.setEnabled(not busy)
-        self.export_button.setEnabled(n > 0 and not busy)
         self.develop_export_button.setEnabled(has_result and not busy)
         self.detail_button.setEnabled(has_result and not busy)
         self.report_button.setEnabled(
@@ -1195,6 +1229,50 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ hints
     def _schedule_hints(self):
         self._hint_timer.start()
+
+    def _idle_status_text(self) -> str:
+        """A useful one-liner for the dock whenever no job is running."""
+        if self._workspace == "develop":
+            if self._result is None or self._result.image is None:
+                text = "Stack your frames to start developing"
+            else:
+                steps = max(1, len(self._history))
+                text = (f"Editing · {steps} history step"
+                        f"{'' if steps == 1 else 's'}")
+            self._last_idle_status = text
+            return text
+        frames = self.gallery.count()
+        if frames <= 0:
+            text = "Add light frames to begin"
+        else:
+            scene = MODES.get(self.stack_settings.mode, "Stack")
+            cost = self._preflight_text
+            if cost:
+                text = f"{scene} · {cost}"
+            else:
+                text = (f"{scene} · {frames} frame"
+                        f"{'' if frames == 1 else 's'}")
+        self._last_idle_status = text
+        return text
+
+    def _refresh_inspector_chrome(self):
+        """Keep the rail header in step with the scene and the session."""
+        if self._workspace == "develop":
+            steps = max(1, len(self._history))
+            preset = (self.develop_settings.preset or "Custom").strip()
+            self.inspector_subtitle.setText(
+                f"{preset} · {steps} history step"
+                f"{'' if steps == 1 else 's'}")
+            return
+        scene = MODES.get(self.stack_settings.mode, "Stack")
+        bits = [scene]
+        frames = self.gallery.count()
+        if frames:
+            bits.append(f"{frames} frame{'' if frames == 1 else 's'}")
+        if self._base_dims:
+            width, height = self._base_dims
+            bits.append(f"{width}×{height}")
+        self.inspector_subtitle.setText(" · ".join(bits))
 
     def _refresh_hints(self):
         stats = (self._result.stats or {}) if self._result is not None else {}
@@ -1227,22 +1305,44 @@ class MainWindow(QMainWindow):
         self.hint_bar.set_hints(hints)
         self.stack_panel.set_mask_label(self.mask)
         self._refresh_preflight()
+        self._refresh_inspector_chrome()
+        self._maybe_refresh_idle_status()
+
+    def _maybe_refresh_idle_status(self):
+        """Fill the dock with live readiness text, never over a real message."""
+        if self._busy:
+            return
+        text = self.status_label.text()
+        idle = (not text or text == getattr(self, "_last_idle_status", "")
+                or text.startswith("Add light")
+                or text.startswith("Editing") or text.startswith("Stack your")
+                or text[:1].isdigit())
+        if idle:
+            replacement = self._idle_status_text()
+            if replacement != text:
+                self.status_label.setText(replacement)
 
     def _refresh_preflight(self):
         """Show the approximate price of the next stack before it starts."""
         if self._workspace != "stack" or self._base_dims is None:
+            self._preflight_text = ""
             self.stack_panel.cost_label.setText("")
             return
         frames = self.gallery.count()
         if frames <= 0:
+            self._preflight_text = ""
             self.stack_panel.cost_label.setText("")
             return
         width, height = self._base_dims
         gb, seconds = estimate_stack(frames, width, height,
                                      self.stack_panel.collect())
         eta = format_eta(seconds)
-        self.stack_panel.cost_label.setText(
+        # The rail keeps the short form (the inspector header already carries
+        # the frame count and dimensions); the dock can afford the full line.
+        self._preflight_text = (
             f"{frames} frames · {width}×{height} · ≈ {gb:.1f} GB · {eta}")
+        self.stack_panel.cost_label.setText(
+            f"{gb:.1f} GB · {eta.replace(' left', '')}")
         self.stack_panel.cost_label.setToolTip(
             "Estimated peak memory and run time for the full-resolution stack. "
             "Actual figures depend on the machine and the frames.")
@@ -1705,7 +1805,6 @@ class MainWindow(QMainWindow):
         self.workspace_toggle.setEnabled(not running)
         self.add_button.setEnabled(not running)
         self.sample_button.setEnabled(not running)
-        self.export_button.setEnabled(not running and self.gallery.count() > 0)
         self.develop_export_button.setEnabled(
             not running and self._result is not None)
         self._update_tool_visibility()
@@ -2107,6 +2206,7 @@ class MainWindow(QMainWindow):
                 max(0, min(self._history_index, len(labels) - 1)))
         picker.blockSignals(False)
         picker.setEnabled(len(self._history) > 1)
+        self._refresh_inspector_chrome()
 
     @staticmethod
     def _describe_history_step(before: DevelopSettings,
@@ -2399,10 +2499,6 @@ class MainWindow(QMainWindow):
     def _zoom_out(self):
         self.canvas.zoom_out()
 
-    def _on_zoom_changed(self, scale: float):
-        prefix = "Fit " if self.canvas.is_fit() else ""
-        self.zoom_label.setText(f"{prefix}{scale * 100:.0f}%")
-
     def _on_cursor_info(self, x: int, y: int):
         if (x, y) == getattr(self, "_cursor_xy", None):
             return
@@ -2421,8 +2517,21 @@ class MainWindow(QMainWindow):
         if not self.canvas.has_image():
             return
         mode = "off" if self.canvas.compare_mode() != "off" else "toggle"
+        self._canvas_compare(mode)
+        self._sync_compare_controls()
+
+    def _compact_compare(self, checked: bool):
+        """The narrow-toolbar stand-in for the After/Split/Before control."""
+        mode = "toggle" if checked else "off"
         self.compare.set_key(mode)
         self._canvas_compare(mode)
+
+    def _sync_compare_controls(self):
+        mode = self.canvas.compare_mode()
+        self.compare.set_key(mode)
+        self.compare_compact.blockSignals(True)
+        self.compare_compact.setChecked(mode != "off")
+        self.compare_compact.blockSignals(False)
 
     def _canvas_menu(self, position):
         """Right-click menu for the gestures that have no visible button."""
@@ -2455,6 +2564,9 @@ class MainWindow(QMainWindow):
 
     def _on_compare_changed(self, mode: str):
         self.compare.set_key(mode)
+        self.compare_compact.blockSignals(True)
+        self.compare_compact.setChecked(mode != "off")
+        self.compare_compact.blockSignals(False)
         if mode == "toggle":
             self.canvas.set_show_before(True)
 

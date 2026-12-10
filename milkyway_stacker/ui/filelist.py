@@ -15,12 +15,12 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
-    QPushButton,
     QVBoxLayout,
 )
 
 from ..config import IMAGE_EXTENSIONS, FILTER_IMAGES
-from .theme import MUTED
+from .theme import ACCENT, MUTED
+from .widgets import small_button
 
 
 def _is_image(path: str) -> bool:
@@ -31,14 +31,18 @@ class _FileList(QListWidget):
     files_dropped = Signal(list)
     order_changed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, title: str = "", parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setAlternatingRowColors(False)
         self.setUniformItemSizes(True)
-        self.setToolTip("Drag & drop photos here, or use Add…")
+        self._empty_text = f"No {title.strip().lower() or 'files'} — optional"
+        self.setAccessibleName(f"{title} list" if title else "File list")
+        self.setAccessibleDescription(
+            "Drop files here or use the Add button.")
+        self.setToolTip("Drag & drop photos here, or use ＋ Add")
         self.model().rowsMoved.connect(lambda *_: self.order_changed.emit())
 
     def paintEvent(self, event):  # noqa: N802 - Qt API
@@ -49,10 +53,12 @@ class _FileList(QListWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(QColor(MUTED))
         font = QFont(self.font())
-        font.setPointSize(10)
+        font.setPixelSize(11)
         painter.setFont(font)
-        painter.drawText(self.viewport().rect(),
-                         Qt.AlignmentFlag.AlignCenter, "Drop files here")
+        painter.drawText(
+            self.viewport().rect().adjusted(8, 4, -8, -4),
+            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+            self._empty_text)
         painter.end()
 
     # --------------------------------------------------------------- drops
@@ -94,14 +100,17 @@ class FileListPanel(QFrame):
         self._show_title = bool(show_title)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(11, 9, 11, 10)
+        layout.setContentsMargins(11, 9, 11, 9)
         layout.setSpacing(7)
 
         self.count_label = QLabel("0")
         self.count_label.setObjectName("badge")
+        self.count_label.setAccessibleName(f"{title} count")
+        self.count_label.setToolTip(f"{title} in this list")
         if self._show_title:
             head = QHBoxLayout()
-            head.setSpacing(8)
+            head.setContentsMargins(1, 0, 1, 0)
+            head.setSpacing(6)
             title_label = QLabel(title.upper())
             title_label.setObjectName("sectionTitle")
             head.addWidget(title_label)
@@ -113,26 +122,24 @@ class FileListPanel(QFrame):
             head.addWidget(self.count_label)
             layout.addLayout(head)
 
-        self.list = _FileList()
+        self.list = _FileList(title)
         self.list.setObjectName("fileList")
         self.list.setMinimumHeight(64)
         layout.addWidget(self.list, 1)
 
         buttons = QHBoxLayout()
+        buttons.setContentsMargins(0, 0, 0, 0)
         buttons.setSpacing(4)
-        add_btn = QPushButton("Add…")
-        add_btn.setProperty("flat", True)
-        add_btn.setToolTip(f"Add {title.lower()} (or drop files onto the list)")
+        add_btn = small_button(
+            "＋ Add", f"Add {title.lower()} (or drop files onto the list)")
+        add_btn.setStyleSheet(f"color: {ACCENT};")
         add_btn.setAccessibleName(f"Add {title.lower()}")
         add_btn.clicked.connect(self._pick_files)
-        self.remove_btn = QPushButton("Remove")
-        self.remove_btn.setProperty("flat", True)
-        self.remove_btn.setToolTip("Remove the selected files from this list")
+        self.remove_btn = small_button(
+            "Remove", "Remove the selected files from this list")
         self.remove_btn.setAccessibleName("Remove selected files")
         self.remove_btn.clicked.connect(self.remove_selected)
-        self.clear_btn = QPushButton("Clear")
-        self.clear_btn.setProperty("flat", True)
-        self.clear_btn.setToolTip("Remove every file from this list")
+        self.clear_btn = small_button("Clear", "Remove every file from this list")
         self.clear_btn.setAccessibleName("Clear this list")
         self.clear_btn.clicked.connect(self.clear)
         buttons.addWidget(add_btn)
@@ -251,3 +258,4 @@ class FileListPanel(QFrame):
         self.count_label.setText(str(len(self._paths)))
         self.remove_btn.setEnabled(bool(self._paths))
         self.clear_btn.setEnabled(bool(self._paths))
+        self.list.viewport().update()

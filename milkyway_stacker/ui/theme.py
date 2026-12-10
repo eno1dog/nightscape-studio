@@ -24,25 +24,28 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication
 
 # ---------------------------------------------------------------- palette
-BG = "#0a0a0c"
-BG_DEEP = "#060608"
-PANEL = "#121215"
-PANEL_ALT = "#1a1b1f"
-PANEL_HOVER = "#232429"
-BORDER = "#2c2d33"
-BORDER_SOFT = "#1d1e22"
-TEXT = "#f3f3f5"
-TEXT_DIM = "#c4c6cd"
-MUTED = "#8a8d96"
-ACCENT = "#e0aa62"
-ACCENT_DARK = "#a87c3f"
-ACCENT_SOFT = "#f4dcb6"
+# A cool graphite shell around the photograph.  Surfaces step up in three
+# small increments (BG → RAIL → PANEL) so the hierarchy comes from light, not
+# from another outline around every box.
+BG = "#08090b"
+BG_DEEP = "#050506"
+PANEL = "#0f1013"
+PANEL_ALT = "#16171b"
+PANEL_HOVER = "#1f2026"
+BORDER = "#292a31"
+BORDER_SOFT = "#1b1c21"
+TEXT = "#f1f2f5"
+TEXT_DIM = "#b9bcc5"
+MUTED = "#80848f"
+ACCENT = "#e6ac63"
+ACCENT_DARK = "#a97c3d"
+ACCENT_SOFT = "#f7e2bd"
 BLUE = "#78a9ff"
 OK = "#66c9a0"
-WARN = "#e0aa62"
+WARN = "#e6ac63"
 DANGER = "#f07878"
-CANVAS = "#050506"
-RAIL = "#101013"
+CANVAS = "#040405"
+RAIL = "#0d0e10"
 
 # Backwards-compatible aliases used by the older widgets.
 PANEL_COLOR = PANEL
@@ -165,13 +168,13 @@ QToolTip {{
 
 /* ------------------------------------------------------------- containers */
 QFrame#topbar {{
-    background: #0b0b0d;
+    background: {BG_DEEP};
     border-bottom: 1px solid {BORDER_SOFT};
 }}
 QFrame#rail {{
     background: {RAIL};
     border: 1px solid {BORDER_SOFT};
-    border-radius: 14px;
+    border-radius: 13px;
 }}
 QFrame#card, QFrame#panel {{
     background: {PANEL};
@@ -185,19 +188,20 @@ QFrame#sideSection {{
     border-radius: 0px;
 }}
 QFrame#canvasBar {{
-    background: #0e0e11;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid {BORDER_SOFT};
+    border-radius: 0px;
+}}
+QFrame#hintBox {{
+    background: {PANEL};
     border: 1px solid {BORDER_SOFT};
     border-radius: 10px;
 }}
-QFrame#hintBox {{
-    background: #101013;
-    border: 1px solid {BORDER_SOFT};
-    border-radius: 9px;
-}}
 QFrame#canvasShell {{
     background: {CANVAS};
-    border: 1px solid #16171a;
-    border-radius: 12px;
+    border: 1px solid #17181c;
+    border-radius: 13px;
 }}
 QFrame#section {{
     background: transparent;
@@ -223,7 +227,7 @@ QFrame#vSeparator {{
     margin: 6px 6px;
 }}
 QFrame#actionBar {{
-    background: #09090b;
+    background: {BG_DEEP};
     border-top: 1px solid {BORDER_SOFT};
 }}
 QFrame#logDrawer {{
@@ -263,7 +267,7 @@ QLabel#wordmark {{
     color: {TEXT};
     font-size: 15px;
     font-weight: 600;
-    letter-spacing: 0.2px;
+    letter-spacing: 0.1px;
 }}
 QLabel#title {{
     font-size: 21px;
@@ -271,12 +275,18 @@ QLabel#title {{
 }}
 QLabel#subtitle {{
     color: {MUTED};
-    font-size: 12px;
+    font-size: 11px;
+    letter-spacing: 0.1px;
 }}
 QLabel#inspectorTitle {{
     color: {TEXT};
-    font-size: 17px;
+    font-size: 18px;
     font-weight: 700;
+    letter-spacing: 0.1px;
+}}
+QLabel#statusLine {{
+    color: {TEXT_DIM};
+    font-size: 12px;
     letter-spacing: 0.1px;
 }}
 QLabel#sectionTitle {{
@@ -293,12 +303,6 @@ QLabel#value {{
     color: {TEXT};
     font-family: "Menlo", monospace;
     font-size: 11px;
-}}
-QLabel#zoomReadout {{
-    color: {MUTED};
-    font-family: "Menlo", monospace;
-    font-size: 11px;
-    padding: 0px 5px;
 }}
 QLabel#badge {{
     background: #15161a;
@@ -386,7 +390,7 @@ QPushButton[flat="true"] {{
     background: transparent;
     border: 1px solid transparent;
     color: {TEXT_DIM};
-    padding: 5px 9px;
+    padding: 4px 7px;
     border-radius: 7px;
     font-weight: 500;
 }}
@@ -438,8 +442,9 @@ QPushButton[segment="true"] {{
     border: 1px solid transparent;
     border-radius: 7px;
     color: {MUTED};
-    padding: 5px 12px;
+    padding: 5px 8px;
     font-weight: 500;
+    font-size: 12px;
 }}
 QPushButton[segment="true"]:hover {{
     color: {TEXT};
@@ -517,12 +522,15 @@ QToolButton#helpButton:hover {{
     background: rgba(224, 170, 98, 14);
 }}
 QToolButton#sectionHeader {{
-    color: #91939c;
+    color: #8d909a;
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 1.3px;
     padding: 5px 0px;
     text-align: left;
+}}
+QToolButton#sectionHeader:checked {{
+    color: #a9acb6;
 }}
 QToolButton#sectionHeader:hover {{
     color: {TEXT};
@@ -608,7 +616,7 @@ QCheckBox::indicator:hover, QRadioButton::indicator:hover {{
 QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
     background: {ACCENT};
     border-color: {ACCENT};
-    image: url({_checkbox_icon()});
+    image: url("{_checkbox_icon()}");
 }}
 QCheckBox:disabled, QRadioButton:disabled {{
     color: #545761;

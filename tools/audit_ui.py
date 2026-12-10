@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from milkyway_stacker.ui.main_window import MainWindow
+from milkyway_stacker.ui.theme import apply_theme
 
 INTERACTIVE = (QAbstractButton, QComboBox, QSlider, QSpinBox, QLineEdit)
 
@@ -61,6 +62,8 @@ def control_text(widget: QWidget) -> str:
 
 def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("Nightscape Studio")
+    apply_theme(app)
     window = MainWindow()
     width, height = 1080, 700
     window.resize(width, height)

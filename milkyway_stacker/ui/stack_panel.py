@@ -99,7 +99,7 @@ class StackPanel(QScrollArea):
 
     # ------------------------------------------------------------- building
     def _build_stack(self) -> Section:
-        section = Section("Stack", "stack.mode")
+        section = Section("Stack", "stack.mode", rule=False)
         self.mode = SegmentedControl(
             [("milky", "Milky Way"), ("stars", "Deep sky"),
              ("trails", "Star trails")], "stack.mode")
@@ -175,7 +175,7 @@ class StackPanel(QScrollArea):
         return section
 
     def _build_align(self) -> Section:
-        section = Section("Align + sky", "align.distortion")
+        section = Section("Align + sky", "align.distortion", expanded=False)
         self.distortion = ComboField(
             "Alignment", "align.distortion", ALIGN_MODELS, ALIGN_MODEL_TIPS)
         section.add(self.distortion)
@@ -215,7 +215,7 @@ class StackPanel(QScrollArea):
         return section
 
     def _build_enhance(self) -> Section:
-        section = Section("Enhance", "enhance.auto")
+        section = Section("Enhance", "enhance.auto", expanded=False)
         self.auto_brightness = ToggleField(
             "Auto brightness", "enhance.auto", self.settings.auto_brightness)
         section.add(self.auto_brightness)
@@ -246,7 +246,7 @@ class StackPanel(QScrollArea):
         return section
 
     def _build_output(self) -> Section:
-        section = Section("Output", "output.format")
+        section = Section("Output", "output.format", expanded=False)
         self.format = ComboField(
             "Format", "output.format", OUTPUT_FORMATS, OUTPUT_FORMAT_TIPS)
         section.add(self.format)

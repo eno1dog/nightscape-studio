@@ -839,43 +839,97 @@ class ImageCanvas(QWidget):
         painter.end()
 
     def _paint_placeholder(self, painter: QPainter):
-        center = QPointF(self.width() / 2.0, self.height() / 2.0 - 18)
+        width = float(self.width())
+        height = float(self.height())
+        card_w = min(540.0, max(320.0, width - 56.0))
+        # Shrink with the canvas instead of hanging off the bottom; the step
+        # chips only appear when there is room for them.
+        card_h = min(258.0, max(196.0, height - 32.0))
+        card = QRectF((width - card_w) / 2.0, (height - card_h) / 2.0,
+                      card_w, card_h)
+
+        # A soft lift under the card separates the on-ramp from the canvas
+        # without adding another hard outline to the frame.
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 90))
+        painter.drawRoundedRect(card.adjusted(-2, 2, 2, 6), 18, 18)
+        painter.setBrush(QColor(10, 12, 15, 236))
+        painter.setPen(QPen(QColor(255, 255, 255, 16), 1))
+        painter.drawRoundedRect(card, 16, 16)
+
+        center = QPointF(width / 2.0, card.top() + 54)
         tint = QColor(ACCENT)
         glow = QColor(tint)
-        glow.setAlpha(16)
+        glow.setAlpha(18)
         ring = QColor(tint)
-        ring.setAlpha(90)
+        ring.setAlpha(80)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(glow)
-        painter.drawEllipse(center, 40, 40)
+        painter.drawEllipse(center, 35, 35)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(ring, 1.2))
-        painter.drawEllipse(center, 40, 40)
+        painter.setPen(QPen(ring, 1.1))
+        painter.drawEllipse(center, 35, 35)
 
         # crescent moon, matching the app mark
         moon = QPainterPath()
-        moon.addEllipse(QRectF(center.x() - 13, center.y() - 13, 26, 26))
+        moon.addEllipse(QRectF(center.x() - 12, center.y() - 12, 24, 24))
         cut = QPainterPath()
-        cut.addEllipse(QRectF(center.x() - 3, center.y() - 19, 27, 27))
+        cut.addEllipse(QRectF(center.x() - 3, center.y() - 17, 25, 25))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(ACCENT_SOFT))
         painter.drawPath(moon.subtracted(cut))
-        painter.drawEllipse(QPointF(center.x() + 15, center.y() - 11), 1.7, 1.7)
+        painter.drawEllipse(QPointF(center.x() + 14, center.y() - 10), 1.6, 1.6)
 
         font = QFont(self.font())
-        font.setPointSize(15)
+        font.setPointSize(16)
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
         painter.setPen(QColor(TEXT))
-        painter.drawText(QRectF(0, center.y() + 58, self.width(), 26),
+        painter.drawText(QRectF(card.left(), card.top() + 92, card_w, 28),
                          Qt.AlignmentFlag.AlignCenter, self._message)
+
         font.setPointSize(11)
         font.setWeight(QFont.Weight.Normal)
         painter.setFont(font)
         painter.setPen(QColor(MUTED))
-        painter.drawText(QRectF(40, center.y() + 86, self.width() - 80, 40),
-                         Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
-                         self._detail)
+        painter.drawText(
+            QRectF(card.left() + 34, card.top() + 120, card_w - 68, 46),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop
+            | Qt.TextFlag.TextWordWrap, self._detail)
+
+        if self._message.lower().startswith("add frames") and card_h >= 214:
+            self._paint_steps(painter, card)
+
+    def _paint_steps(self, painter: QPainter, card: QRectF):
+        """Three quiet numbered chips: add, choose a scene, stack."""
+        steps = ("Add frames", "Choose a scene", "Stack")
+        font = QFont(self.font())
+        font.setPointSize(9)
+        font.setWeight(QFont.Weight.DemiBold)
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.4)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        gap = 8.0
+        widths = [metrics.horizontalAdvance(text) + 30.0 for text in steps]
+        total = sum(widths) + gap * (len(steps) - 1)
+        x = card.center().x() - total / 2.0
+        y = card.bottom() - 46.0
+        for index, (text, chip_w) in enumerate(zip(steps, widths), start=1):
+            chip = QRectF(x, y, chip_w, 25)
+            painter.setPen(QPen(QColor(255, 255, 255, 15), 1))
+            painter.setBrush(QColor(19, 21, 25, 230))
+            painter.drawRoundedRect(chip, 12, 12)
+            painter.setPen(QColor(ACCENT))
+            painter.drawText(
+                chip.adjusted(11, 0, 0, 0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                str(index))
+            painter.setPen(QColor("#9a9da7"))
+            painter.drawText(
+                chip.adjusted(21, 0, -10, 0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                text)
+            x += chip_w + gap
 
     def _paint_strokes(self, painter: QPainter, rect: QRectF):
         strokes = self._strokes + ([self._current] if self._current else [])

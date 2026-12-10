@@ -197,7 +197,7 @@ class Section(QFrame):
     """Flat collapsible section with an uppercase header and hairline rule."""
 
     def __init__(self, title: str, topic: str = "", expanded: bool = True,
-                 parent=None):
+                 parent=None, rule: bool = True):
         super().__init__(parent)
         self.setObjectName("section")
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
@@ -206,10 +206,11 @@ class Section(QFrame):
         outer.setContentsMargins(2, 9, 2, 11)
         outer.setSpacing(8)
 
-        rule = QFrame()
-        rule.setObjectName("sectionRule")
-        rule.setFixedHeight(1)
-        outer.addWidget(rule)
+        if rule:
+            line = QFrame()
+            line.setObjectName("sectionRule")
+            line.setFixedHeight(1)
+            outer.addWidget(line)
 
         head = QHBoxLayout()
         head.setSpacing(4)
@@ -363,7 +364,7 @@ class SliderField(QWidget):
         self.reset_button.setToolTip("Reset to default")
         self.reset_button.setAccessibleName(f"Reset {label}")
         self.reset_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.reset_button.setFixedSize(18, 18)
+        self.reset_button.setFixedSize(20, 20)
         self.reset_button.clicked.connect(self.reset)
         top.addWidget(self.reset_button, 0)
 
@@ -380,6 +381,12 @@ class SliderField(QWidget):
         self.value_box.setFixedWidth(66)
         self.value_box.setAccessibleName(label)
         self.value_box.setToolTip(f"{label}: type an exact value")
+        editor = self.value_box.lineEdit()
+        if editor is not None:
+            # Qt's internal editor is a child QLineEdit; name it too so the
+            # accessibility audit does not see an anonymous text field.
+            editor.setAccessibleName(label)
+            editor.setToolTip(f"{label}: type an exact value")
         self.value_box.editingFinished.connect(self._from_box)
         top.addWidget(self.value_box, 0)
         outer.addLayout(top)
@@ -429,7 +436,7 @@ class SliderField(QWidget):
         enabled = abs(value - self._default) > 1e-9
         self.reset_button.setEnabled(enabled)
         self.reset_button.setStyleSheet(
-            f"color: {ACCENT if enabled else '#4b5667'};")
+            f"color: {ACCENT if enabled else '#4b5667'}; padding: 0px;")
 
     def reset(self):
         self.set_value(self._default)

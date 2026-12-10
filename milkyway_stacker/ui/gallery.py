@@ -21,6 +21,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QFontMetrics,
     QIcon,
     QImage,
     QImageReader,
@@ -44,13 +45,33 @@ from PySide6.QtWidgets import (
 
 from ..config import FILTER_IMAGES, IMAGE_EXTENSIONS
 from .help import HelpButton
-from .theme import ACCENT, ACCENT_SOFT, BG, BORDER, DANGER, MUTED, TEXT_DIM
+from .theme import (
+    ACCENT,
+    ACCENT_SOFT,
+    BG,
+    BORDER,
+    DANGER,
+    MUTED,
+    TEXT_DIM,
+)
 from .widgets import Pill, small_button
 
-THUMB_W = 226
-THUMB_H = 151
-ITEM_W = 232
-ITEM_H = 184
+THUMB_W = 200
+THUMB_H = 134
+ITEM_W = 208
+ITEM_H = 168
+
+
+def _count_text(count: int) -> str:
+    """Human count for the header pill ("0 frames", "1 frame")."""
+    return f"{count} frame" if count == 1 else f"{count} frames"
+
+
+def _elide_stem(text: str, font: QFont, width: int) -> str:
+    """Middle-elide a file stem so the index marker always has room."""
+    metrics = QFontMetrics(font)
+    return metrics.elidedText(
+        text, Qt.TextElideMode.ElideMiddle, max(24, int(width)))
 
 
 def _is_image(path: str) -> bool:
@@ -281,21 +302,50 @@ class _GalleryList(QListWidget):
         self.setWordWrap(False)
         self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.setSpacing(2)
+        self.setAccessibleName("Light frames")
+        self.setAccessibleDescription(
+            "Drop light frames here or use the Add button.")
+        self.setToolTip("Drop light frames here, or use ＋ Add")
         self.model().rowsMoved.connect(lambda *_: self.order_changed.emit())
 
     def paintEvent(self, event):  # noqa: N802 - Qt API
         super().paintEvent(event)
         if self.count():
             return
-        painter = QPainter(self.viewport())
+        viewport = self.viewport()
+        painter = QPainter(viewport)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # Quiet dashed drop zone so the empty gallery still reads as a target.
+        frame = QRectF(viewport.rect()).adjusted(9.5, 9.5, -9.5, -9.5)
+        pen = QPen(QColor(BORDER), 1.0)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        pen.setDashPattern([4.0, 5.0])
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(frame, 10, 10)
+
+        centre = frame.center()
+        title_font = QFont(self.font())
+        title_font.setPixelSize(12)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(title_font)
+        painter.setPen(QColor(TEXT_DIM))
+        painter.drawText(
+            QRectF(frame.left(), centre.y() - 30, frame.width(), 26),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom
+            | Qt.TextFlag.TextWordWrap,
+            "Drop light frames here")
+
+        hint_font = QFont(self.font())
+        hint_font.setPixelSize(10)
+        painter.setFont(hint_font)
         painter.setPen(QColor(MUTED))
-        font = QFont(self.font())
-        font.setPointSize(11)
-        painter.setFont(font)
-        painter.drawText(self.viewport().rect(),
-                         Qt.AlignmentFlag.AlignCenter,
-                         "Drop light frames here")
+        painter.drawText(
+            QRectF(frame.left(), centre.y() - 1, frame.width(), 24),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop
+            | Qt.TextFlag.TextWordWrap,
+            "RAW, TIFF, FITS or PNG")
         painter.end()
 
     def dragEnterEvent(self, event):  # noqa: N802 - Qt API
@@ -345,13 +395,16 @@ class FrameGallery(QFrame):
         layout.setSpacing(7)
 
         head = QHBoxLayout()
+        head.setContentsMargins(1, 0, 1, 0)
         head.setSpacing(6)
         title = QLabel("LIGHT FRAMES")
         title.setObjectName("sectionTitle")
         head.addWidget(title)
         head.addWidget(HelpButton("gallery.frames"))
         head.addStretch(1)
-        self.count_pill = Pill("0")
+        self.count_pill = Pill(_count_text(0))
+        self.count_pill.setAccessibleName("Light frame count")
+        self.count_pill.setToolTip("No light frames yet")
         head.addWidget(self.count_pill)
         layout.addLayout(head)
 
@@ -360,8 +413,11 @@ class FrameGallery(QFrame):
         layout.addWidget(self.list, 1)
 
         footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(4)
-        self.add_button = small_button("Add…", "Add light frames (or drop them here)")
+        self.add_button = small_button(
+            "＋ Add", "Add light frames (or drop them here)")
+        self.add_button.setStyleSheet(f"color: {ACCENT};")
         self.add_button.clicked.connect(self.pick_files)
         self.remove_button = small_button("Remove", "Remove the selected frames")
         self.remove_button.clicked.connect(self.remove_selected)
@@ -603,15 +659,20 @@ class FrameGallery(QFrame):
                 continue
             name = os.path.basename(path)
             stem = os.path.splitext(name)[0]
-            font = item.font()
-            font.setBold(bool(index == base))
+            is_base = index == base
+            font = QFont(self.list.font())
+            font.setPixelSize(11)
+            font.setWeight(
+                QFont.Weight.DemiBold if is_base else QFont.Weight.Normal)
             item.setFont(font)
-            if index == base:
-                item.setText(f"★  {stem}")
+            # Keep a fixed-width index marker, elide only the filename.
+            marker = f"★ {index + 1:02d}" if is_base else f"{index + 1:02d}"
+            label = _elide_stem(stem, font, ITEM_W - 24)
+            item.setText(f"{marker} · {label}")
+            if is_base:
                 item.setForeground(QColor(ACCENT))
                 item.setToolTip(f"{path}\nAlignment base")
             else:
-                item.setText(f"{index + 1:02d} · {stem}")
                 item.setForeground(QColor(TEXT_DIM))
                 item.setToolTip(path)
 
@@ -628,10 +689,14 @@ class FrameGallery(QFrame):
             self._pool.start(_ThumbTask(path, self._signals))
 
     def _refresh(self):
-        self.count_pill.setText(str(len(self._paths)))
+        count = len(self._paths)
+        self.count_pill.setText(_count_text(count))
+        self.count_pill.setToolTip(
+            "No light frames yet" if not count else f"{_count_text(count)} loaded")
         self.remove_button.setEnabled(bool(self._paths))
-        self.sort_button.setEnabled(len(self._paths) > 1)
-        self.list.setMinimumHeight(212 if self._paths else 150)
+        self.sort_button.setEnabled(count > 1)
+        self.list.setMinimumHeight(190 if self._paths else 138)
+        self.list.viewport().update()
 
     def set_busy(self, busy: bool):
         self.setEnabled(not busy)

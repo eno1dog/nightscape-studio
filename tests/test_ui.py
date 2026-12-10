@@ -132,6 +132,15 @@ def main():
         assert window._base_index() == 3
         window.gallery.set_base_index(-1)
         assert window._base_index() < 0
+        # Quality badges are keyed by path and survive a re-render.
+        window.gallery.set_badges([
+            {"index": 0, "stars": 214, "noise": 0.0063, "status": "used"},
+            {"index": 1, "stars": 0, "noise": 0.0041, "status": "skipped"},
+        ])
+        assert "★ 214" in window.gallery._badges[paths[0]][0]
+        assert window.gallery._badges[paths[1]][1] is True  # warned
+        window.gallery.clear_badges()
+        assert not window.gallery._badges
         print("gallery ok")
 
         # ------------------------------------------------------- stack options
@@ -535,6 +544,44 @@ def main():
         assert format_eta(-1) == "" and format_eta(float("nan")) == ""
         print("responsive shell ok")
 
+        # ---------------------------------------------------- dock and toolbar
+        # The single commit dock must always carry a useful sentence when a
+        # job is not running, and the toolbar must live inside the image shell.
+        window._show_workspace("stack")
+        spin(app, 0.15)
+        assert window.status_label.text(), "idle dock is blank"
+        assert window.status_label.text() == window._idle_status_text(), \
+            window.status_label.text()
+
+        ancestors = set()
+        parent = window.detail_button.parent()
+        while parent is not None:
+            ancestors.add(parent.objectName())
+            parent = parent.parent()
+        assert "canvasShell" in ancestors, ancestors
+
+        # A narrow toolbar folds Before/Split/After into one toggle instead of
+        # overflowing; both controls stay in step with the canvas.
+        window.resize(1080, 700)
+        spin(app, 0.15)
+        window._update_tool_visibility()
+        assert not window.compare_compact.isVisible()
+
+        # Stack: the subtitle names the scene, the count and the dimensions.
+        from milkyway_stacker.config import MODES
+
+        subtitle = window.inspector_subtitle.text()
+        scene = MODES[window.stack_settings.mode]
+        assert scene in subtitle and "6 frames" in subtitle, subtitle
+        assert "800×600" in subtitle, subtitle
+
+        # Empty session: the dock explains what to do next.
+        real_count = window.gallery.count
+        window.gallery.count = lambda: 0
+        assert window._idle_status_text() == "Add light frames to begin"
+        window.gallery.count = real_count
+        print("dock and toolbar ok")
+
         # Field widgets carry the same words as their help card, so a hover
         # or a screen reader gets an explanation without hunting for the ⓘ.
         assert panel.method.combo.toolTip()
@@ -544,6 +591,48 @@ def main():
         assert panel.sigma.slider.accessibleName() == "Sigma clip slider"
         assert panel.mode._buttons["stars"].accessibleName() == "Deep sky"
         print("control accessibility ok")
+
+        # ------------------------------------------------------ wired controls
+        # No visible application button may be decorative: every one needs a
+        # click or toggle slot, and every menu action needs a trigger.  This is
+        # the guard that catches a control left behind by a layout change.
+        from PySide6.QtGui import QAction
+        from PySide6.QtWidgets import QPushButton, QToolButton
+
+        def wired(widget) -> bool:
+            return (widget.receivers("2clicked(bool)") > 0
+                    or widget.receivers("2toggled(bool)") > 0)
+
+        dead = []
+        for widget in (window.findChildren(QPushButton)
+                       + window.findChildren(QToolButton)):
+            if not widget.isVisible() or widget.objectName().startswith("qt_"):
+                continue
+            if not wired(widget):
+                dead.append(f"{type(widget).__name__} {widget.text()!r}")
+        for action in window.findChildren(QAction):
+            if not action.isVisible() or action.isSeparator():
+                continue
+            if action.menu() is None and action.receivers(
+                    "2triggered(bool)") == 0:
+                dead.append(f"QAction {action.text()!r}")
+        assert not dead, f"controls with no action wired: {dead}"
+
+        # The Develop rail is a different page of the same stack, so check it
+        # too rather than trusting that every control there is connected.
+        window._show_workspace("develop")
+        spin(app, 0.2)
+        dead = []
+        for widget in (window.findChildren(QPushButton)
+                       + window.findChildren(QToolButton)):
+            if not widget.isVisible() or widget.objectName().startswith("qt_"):
+                continue
+            if not wired(widget):
+                dead.append(f"{type(widget).__name__} {widget.text()!r}")
+        assert not dead, f"develop controls with no action wired: {dead}"
+        window._show_workspace("stack")
+        spin(app, 0.15)
+        print("wired controls ok")
 
         # ---------------------------------------------------------- shortcuts
         sheet = ShortcutsDialog(window)
