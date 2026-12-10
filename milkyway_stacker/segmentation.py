@@ -11,7 +11,8 @@ try:
 except Exception:  # pragma: no cover
     cv2 = None
 
-from .imageops import gaussian_blur, luma, resize, resize_to_max, to_float
+from .imageops import (gaussian_blur, guided_filter, luma, resize,
+                       resize_to_max, to_float)
 from .mask import SkyMask
 
 ProgressFn = Callable[[float, str], None]
@@ -33,35 +34,6 @@ def _sample_indices(n: int, count: int = 8) -> list[int]:
         return []
     return [int(i) for i in np.unique(
         np.linspace(0, n - 1, min(count, n)).round().astype(int))]
-
-
-def _guided_filter(guide: np.ndarray, src: np.ndarray, radius: int,
-                   eps: float) -> np.ndarray:
-    """Edge-aware refinement of a mask against an image (He et al.).
-
-    The mask is detected on a downscaled copy, so its boundary is a smooth
-    blob several dozen pixels wide at full resolution.  The guided filter
-    re-fits the mask locally to the guide's edges, which snaps the sky /
-    foreground transition onto the actual branch silhouette.
-    """
-    radius = max(1, int(radius))
-    ksize = (2 * radius + 1, 2 * radius + 1)
-    guide = guide.astype(np.float32, copy=False)
-    src = src.astype(np.float32, copy=False)
-
-    def box(x):
-        return cv2.boxFilter(x, -1, ksize, normalize=True,
-                             borderType=cv2.BORDER_REFLECT)
-
-    mean_i = box(guide)
-    mean_p = box(src)
-    corr_i = box(guide * guide)
-    corr_ip = box(guide * src)
-    var_i = corr_i - mean_i * mean_i
-    cov_ip = corr_ip - mean_i * mean_p
-    a = cov_ip / (var_i + float(eps))
-    b = mean_p - a * mean_i
-    return box(a) * guide + box(b)
 
 
 def auto_sky_alpha(
@@ -201,7 +173,7 @@ def auto_sky_alpha(
         if scale > 1e-6:
             guide = np.clip(guide / scale, 0.0, 1.0)
             radius = max(2, int(round(0.0015 * min(guide.shape[:2]))))
-            alpha_small = _guided_filter(guide, alpha_small, radius, 5e-4)
+            alpha_small = guided_filter(guide, alpha_small, radius, 5e-4)
             alpha_small = np.clip(alpha_small, 0.0, 1.0)
         alpha = cv2.resize(alpha_small, (full_w, full_h),
                            interpolation=cv2.INTER_LINEAR)

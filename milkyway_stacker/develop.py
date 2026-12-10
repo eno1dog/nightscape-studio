@@ -39,6 +39,7 @@ except Exception:  # pragma: no cover
 from .config import Adjustments, DevelopSettings
 from .imageops import (
     gaussian_blur,
+    guided_filter,
     luma,
     mtf_stretch,
     resize,
@@ -760,30 +761,30 @@ def _denoise(x: np.ndarray, amount: float) -> np.ndarray:
     if strength < 1e-3 or cv2 is None:
         return x
     u8 = np.clip(x * 255.0 + 0.5, 0, 255).astype(np.uint8)
-    lab = cv2.cvtColor(u8, cv2.COLOR_RGB2LAB)
+    lab = cv2.cvtColor(u8, cv2.COLOR_RGB2LAB).astype(np.float32)
+    light = lab[..., 0]
+    # Anything much brighter than the sky is a star core, not noise: its
+    # luminance and its colour are both written back untouched.  Blurring a
+    # star's chroma over a wide radius is what turns a dense field into purple
+    # halos at full resolution.
+    star = np.clip((light - 80.0) * (1.0 / 70.0), 0.0, 1.0)
 
-    # Chroma is smoothed over a wide radius, but star colour is put back where
-    # a pixel is much brighter than its local surroundings.  Blurring alone
-    # spreads a star's colour over the whole radius, which is what turns a
-    # dense field into purple halos at full resolution; this keeps the speckle
-    # removal and the star colours.
     sigma = 2.0 + strength * 0.22
-    a = lab[..., 1].astype(np.float32)
-    b = lab[..., 2].astype(np.float32)
-    light = lab[..., 0].astype(np.float32)
-    local = cv2.GaussianBlur(light, (0, 0), max(4.0, sigma * 2.0))
-    keep = np.clip((light - local - 5.0) * (1.0 / 25.0), 0.0, 1.0)
-    a = cv2.GaussianBlur(a, (0, 0), sigma) * (1.0 - keep) + a * keep
-    b = cv2.GaussianBlur(b, (0, 0), sigma) * (1.0 - keep) + b * keep
-    lab[..., 1] = np.clip(a, 0, 255).astype(np.uint8)
-    lab[..., 2] = np.clip(b, 0, 255).astype(np.uint8)
+    for c in (1, 2):
+        plane = cv2.GaussianBlur(lab[..., c], (0, 0), sigma)
+        lab[..., c] = plane * (1.0 - star) + lab[..., c] * star
 
     if strength > 4.0:
-        # A gentle edge-preserving pass on luminance; sigma_color stays low so
-        # only flat sky is smoothed and star profiles survive.
-        lab[..., 0] = cv2.bilateralFilter(
-            lab[..., 0], 5, 3.0 + strength * 0.12, 3.0)
-    return cv2.cvtColor(lab, cv2.COLOR_LAB2RGB).astype(np.float32) * (1.0 / 255.0)
+        # Luminance: an edge-preserving guided filter with a small radius
+        # removes the mottled noise floor without softening the Milky Way's
+        # dust lanes, which live at a much larger scale.
+        radius = 3 + int(round(strength * 0.10))
+        smooth = guided_filter(light * (1.0 / 255.0), light * (1.0 / 255.0),
+                               radius, 6e-3) * 255.0
+        lab[..., 0] = smooth * (1.0 - star) + light * star
+
+    return cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8),
+                        cv2.COLOR_LAB2RGB).astype(np.float32) * (1.0 / 255.0)
 
 
 def _apply_display(x: np.ndarray, adj: Adjustments) -> np.ndarray:

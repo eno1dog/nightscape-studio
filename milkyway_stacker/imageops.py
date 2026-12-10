@@ -290,6 +290,37 @@ def median_blur(arr: np.ndarray, size: int = 3) -> np.ndarray:
     return arr
 
 
+def guided_filter(guide: np.ndarray, src: np.ndarray, radius: int,
+                  eps: float) -> np.ndarray:
+    """Edge-aware smoothing of ``src`` guided by ``guide`` (He et al.).
+
+    Fast, linear-time and free of the halos a plain blur leaves: values are
+    averaged inside a window only where the guide is locally flat, so real
+    edges survive.  Used both to snap the sky mask onto branches and to knock
+    the noise floor out of a stack without touching star cores.
+    """
+    if cv2 is None:  # pragma: no cover - cv2 is a hard dependency in practice
+        return gaussian_blur(src, max(1.0, radius / 2.0))
+    radius = max(1, int(radius))
+    ksize = (2 * radius + 1, 2 * radius + 1)
+    guide = guide.astype(np.float32, copy=False)
+    src = src.astype(np.float32, copy=False)
+
+    def box(x):
+        return cv2.boxFilter(x, -1, ksize, normalize=True,
+                             borderType=cv2.BORDER_REFLECT)
+
+    mean_i = box(guide)
+    mean_p = box(src)
+    corr_i = box(guide * guide)
+    corr_ip = box(guide * src)
+    var_i = corr_i - mean_i * mean_i
+    cov_ip = corr_ip - mean_i * mean_p
+    a = cov_ip / (var_i + float(eps))
+    b = mean_p - a * mean_i
+    return box(a) * guide + box(b)
+
+
 def hot_pixel_clean(img: np.ndarray, strength: float = 5.0) -> np.ndarray:
     """Replace isolated hot/warm pixels using a 3x3 median comparison.
 
