@@ -64,7 +64,8 @@ HELP: dict[str, HelpTopic] = {
         "measured sky noise, integration weight, alignment residual and status. "
         "A skipped frame shows the reason it was dropped, so a night that lost "
         "half its frames can be diagnosed without reading the log. Sort by any "
-        "column to group the marginal frames together.",
+        "column to group the marginal frames together. Copy the table to the "
+        "clipboard or save it as a CSV to keep a per-session record.",
     ),
     "trails.blend": HelpTopic(
         "Blend mode",

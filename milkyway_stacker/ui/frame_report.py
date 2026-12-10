@@ -8,11 +8,16 @@ each frame received, which explains why two used frames can matter differently.
 
 from __future__ import annotations
 
+import csv
+import os
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
+    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -122,10 +127,45 @@ class FrameReportDialog(QDialog):
 
         buttons = QHBoxLayout()
         buttons.addStretch(1)
+        self.copy_button = small_button(
+            "Copy table", "Copy the report to the clipboard as tab-separated text")
+        self.copy_button.clicked.connect(self.copy_table)
+        buttons.addWidget(self.copy_button)
+        self.save_button = small_button(
+            "Save CSV…", "Write the report as a CSV spreadsheet")
+        self.save_button.clicked.connect(self._save_dialog)
+        buttons.addWidget(self.save_button)
         self.close_button = small_button("Close", "Close the frame report")
         self.close_button.clicked.connect(self.accept)
         buttons.addWidget(self.close_button)
         outer.addLayout(buttons)
+
+    def table_text(self) -> str:
+        """The report as tab-separated text (headers included)."""
+        lines = ["\t".join(COLUMNS)]
+        lines.extend("\t".join(row) for row in self.row_values())
+        return "\n".join(lines)
+
+    def copy_table(self):
+        QApplication.clipboard().setText(self.table_text())
+        self.summary.setText(self.summary.text() + " · copied")
+
+    def save_csv(self, path: str):
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(COLUMNS)
+            writer.writerows(self.row_values())
+
+    def _save_dialog(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save frame report", "frame_report.csv",
+            "CSV spreadsheet (*.csv)")
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += ".csv"
+        self.save_csv(path)
+        self.summary.setText(self.summary.text() + " · saved")
 
     def _fill(self) -> None:
         for row_index, row in enumerate(self.rows):

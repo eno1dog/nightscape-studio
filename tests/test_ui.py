@@ -250,6 +250,13 @@ def main():
         assert first[7] == "used", first
         assert "Sky σ" in [dialog.table.horizontalHeaderItem(i).text()
                            for i in range(9)]
+        text = dialog.table_text()
+        assert text.splitlines()[0].startswith("#\tFrame\t")
+        assert len(text.splitlines()) == len(rows) + 1
+        report_path = os.path.join(root, "frame_report.csv")
+        dialog.save_csv(report_path)
+        with open(report_path, encoding="utf-8") as handle:
+            assert handle.readline().startswith("#,Frame,")
         dialog.close()
         summary = summarize_rows([
             {"status": "used", "weight": 0.5},
