@@ -482,18 +482,44 @@ def main():
         # ------------------------------------------------ export size estimate
         from milkyway_stacker.ui.export_dialog import ExportDialog
         dialog = ExportDialog(ExportSettings(kind="image", format="tiff"),
-                              "", window, source_size=(800, 600),
-                              frame_count=2)
+                              os.path.join(root, "save.tif"), window,
+                              source_size=(800, 600), frame_count=2)
         estimate = dialog.estimate.text()
         assert "800 × 600" in estimate and "≈" in estimate, estimate
-        tiff_text = estimate
+        # Quality means nothing to 16-bit TIFF, so it stays out of the way.
+        assert not dialog.quality.isVisibleTo(dialog)
+        # A format change retargets the suggested destination immediately.
         dialog.format.combo.setCurrentIndex(
             dialog.format.combo.findData("jpeg"))
         spin(app)
-        assert dialog.estimate.text() != tiff_text, dialog.estimate.text()
+        assert dialog.estimate.text() != estimate, dialog.estimate.text()
+        assert dialog.quality.isVisibleTo(dialog)
+        assert dialog.path().endswith(".jpg"), dialog.path()
         dialog.kind._buttons["sequence"].click()
         spin(app)
         assert "2 frames" in dialog.estimate.text(), dialog.estimate.text()
+        # A JPEG sequence still uses quality; a TIFF one does not.
+        assert dialog.quality.isVisibleTo(dialog)
+        dialog.format.combo.setCurrentIndex(
+            dialog.format.combo.findData("tiff"))
+        spin(app)
+        assert not dialog.quality.isVisibleTo(dialog)
+        dialog.format.combo.setCurrentIndex(
+            dialog.format.combo.findData("jpeg"))
+        spin(app)
+        assert dialog.quality.isVisibleTo(dialog)
+        dialog.kind._buttons["video"].click()
+        spin(app)
+        assert dialog.quality.isVisibleTo(dialog)
+        assert "video" in dialog.estimate.text(), dialog.estimate.text()
+        dialog.apply_develop.setChecked(True)
+        spin(app)
+        assert "baked in" in dialog.note.text(), dialog.note.text()
+        dialog.apply_develop.setChecked(False)
+        spin(app)
+        assert "baked in" not in dialog.note.text(), dialog.note.text()
+        dialog.kind._buttons["sequence"].click()
+        spin(app)
         dialog.resize_field.set_value(50, emit=True)
         spin(app)
         assert "400 × 300" in dialog.estimate.text(), dialog.estimate.text()
@@ -716,6 +742,17 @@ def main():
         window.gallery.count = real_count
         print("dock and toolbar ok")
 
+        # A running job freezes the frame list: the menu must not offer to add
+        # or clear frames, and Export waits for the result.
+        window._busy = True
+        window._update_buttons()
+        assert all(not action.isEnabled() for action in window._frame_actions)
+        assert not window.export_action.isEnabled()
+        window._busy = False
+        window._update_buttons()
+        assert all(action.isEnabled() for action in window._frame_actions)
+        assert window.export_action.isEnabled()
+
         # Field widgets carry the same words as their help card, so a hover
         # or a screen reader gets an explanation without hunting for the ⓘ.
         assert panel.method.combo.toolTip()
@@ -898,6 +935,17 @@ def main():
         assert window.help_button.isChecked() is True
         window.help_button.setChecked(True)
         window._quick_start  # menu action exists
+        # One card per topic: a second click raises the first instead of
+        # stacking another frameless window.
+        from milkyway_stacker.ui import help as help_mod
+
+        card = help_mod.show_help("develop.exposure", window.help_button)
+        same = help_mod.show_help("develop.exposure", window.help_button)
+        assert card is same
+        assert len([c for c in help_mod._cards
+                    if getattr(c, "_topic_key", None) == "develop.exposure"]) == 1
+        card.close()
+        spin(app, 0.2)
         print("help toggle ok")
 
         # ------------------------------------------------------------ clear all

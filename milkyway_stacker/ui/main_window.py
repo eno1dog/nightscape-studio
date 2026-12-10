@@ -816,6 +816,7 @@ class MainWindow(QMainWindow):
         folder.setShortcut(QKeySequence("Ctrl+Shift+A"))
         folder.triggered.connect(self._pick_folder)
         file_menu.addAction(folder)
+        self._frame_actions = [add, darks, flats, bias, folder]
         file_menu.addSeparator()
 
         self.reopen_action = QAction("Reopen Last Session", self)
@@ -845,6 +846,7 @@ class MainWindow(QMainWindow):
         export.setShortcut(QKeySequence("Ctrl+E"))
         export.triggered.connect(self._export)
         file_menu.addAction(export)
+        self.export_action = export
         file_menu.addSeparator()
 
         quit_action = QAction("Quit", self)
@@ -1223,6 +1225,13 @@ class MainWindow(QMainWindow):
         if clipping_action is not None:
             clipping_action.setEnabled(has_result)
         self.workspace_toggle.setEnabled(not busy)
+        # The file list is locked into the running job, so changing it from
+        # the menu mid-stack would only confuse the session afterwards.
+        for action in getattr(self, "_frame_actions", []):
+            action.setEnabled(not busy)
+        export_action = getattr(self, "export_action", None)
+        if export_action is not None:
+            export_action.setEnabled(n > 0 and not busy)
         self.brush_button.setEnabled(
             not busy and self._workspace == "stack"
             and self.stack_settings.mode == "trails")
@@ -1363,6 +1372,8 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ picks
     def _pick_frames(self):
+        if self._busy:
+            return
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Add light frames", "", FILTER_IMAGES)
         if not paths:
@@ -1374,24 +1385,32 @@ class MainWindow(QMainWindow):
                 "No new supported images were added (duplicates are skipped).")
 
     def _pick_darks(self):
+        if self._busy:
+            return
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Add dark frames", "", FILTER_IMAGES)
         if paths:
             self.dark_panel.add_paths(paths)
 
     def _pick_flats(self):
+        if self._busy:
+            return
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Add flat frames", "", FILTER_IMAGES)
         if paths:
             self.flat_panel.add_paths(paths)
 
     def _pick_bias(self):
+        if self._busy:
+            return
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Add bias frames", "", FILTER_IMAGES)
         if paths:
             self.bias_panel.add_paths(paths)
 
     def _pick_folder(self):
+        if self._busy:
+            return
         folder = QFileDialog.getExistingDirectory(
             self, "Add every light frame in a folder")
         if not folder:

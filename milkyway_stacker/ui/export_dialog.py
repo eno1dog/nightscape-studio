@@ -164,6 +164,7 @@ class ExportDialog(QDialog):
         self.kind.changed.connect(self._kind_changed)
         self.codec.changed.connect(self._kind_changed)
         self.format.changed.connect(self._format_changed)
+        self.apply_develop.changed.connect(self._refresh_note)
         self.color.changed.connect(self._color_changed)
         self.resize_field.changed.connect(self._update_estimate)
         self.format.changed.connect(self._update_estimate)
@@ -210,11 +211,26 @@ class ExportDialog(QDialog):
         if self.color.key() == "linear" and self.format.key() not in ("tiff", "fits"):
             self.format.set_key("tiff")
 
+    def _quality_applies(self) -> bool:
+        """Quality only shapes JPEG stills (and video, as CRF)."""
+        return ((self.kind.key() or "image") == "video"
+                or (self.format.key() or "tiff") == "jpeg")
+
     def _format_changed(self, *_):
         """Linear output is only legal as 16-bit TIFF or float FITS."""
         if self.format.key() not in ("tiff", "fits") \
                 and self.color.key() == "linear":
             self.color.set_key("srgb")
+        # The suggested destination should already wear the extension the
+        # chosen format writes, instead of silently changing after Export.
+        if (self.kind.key() or "image") == "image":
+            ext = {"tiff": ".tif", "tiff8": ".tif", "jpeg": ".jpg",
+                   "png": ".png", "fits": ".fits"}.get(
+                       self.format.key() or "tiff", ".tif")
+            self._path = self._replace_extension(
+                self.path() or self._path, ext)
+            self.path_edit.setText(self._path)
+        self.quality.setVisible(self._quality_applies())
 
     def _color_changed(self, *_):
         if self.color.key() == "linear" \
@@ -259,7 +275,7 @@ class ExportDialog(QDialog):
         sequence = kind == "sequence"
         for widget in (self.format, self.resize_field, self.color):
             widget.setVisible(not video)
-        self.quality.setVisible(True)
+        self.quality.setVisible(self._quality_applies())
         for widget in (self.codec, self.resolution, self.fps_widget):
             widget.setVisible(video)
         self.apply_develop.setVisible(True)
@@ -270,10 +286,6 @@ class ExportDialog(QDialog):
             ext = ".mov" if codec == "prores" else ".mp4"
             self._path = self._replace_extension(self.path() or self._path, ext)
             self.path_edit.setText(self._path)
-            self.note.setText(
-                "Video frames come from the source sequence with the current "
-                "develop edits baked in." if self.apply_develop.isChecked()
-                else "Video frames come from the source sequence.")
         elif sequence:
             folder = self._path
             if os.path.splitext(folder)[1].lower() in (
@@ -282,17 +294,13 @@ class ExportDialog(QDialog):
                 folder = os.path.splitext(folder)[0] + "_sequence"
             self._path = folder
             self.path_edit.setText(folder)
-            self.note.setText(
-                "Numbered stills are written into this folder. The current "
-                "develop edits are baked in." if self.apply_develop.isChecked()
-                else "Numbered stills are written into this folder.")
         else:
             ext = {"tiff": ".tif", "tiff8": ".tif", "jpeg": ".jpg",
                    "png": ".png", "fits": ".fits"}.get(
                        self.format.key() or "tiff", ".tif")
             self._path = self._replace_extension(self.path() or self._path, ext)
             self.path_edit.setText(self._path)
-            self.note.setText("One finished image is written to this file.")
+        self._refresh_note()
 
         if video and not video_available():
             self.warning.setText(
@@ -300,6 +308,23 @@ class ExportDialog(QDialog):
         else:
             self.warning.setText("")
         self.export_button.setEnabled(not (video and not video_available()))
+
+    def _refresh_note(self, *_):
+        """The sentence under Destination follows kind and develop toggle."""
+        kind = self.kind.key() or "image"
+        baked = self.apply_develop.isChecked()
+        if kind == "video":
+            self.note.setText(
+                "Video frames come from the source sequence with the current "
+                "develop edits baked in." if baked
+                else "Video frames come from the source sequence.")
+        elif kind == "sequence":
+            self.note.setText(
+                "Numbered stills are written into this folder. The current "
+                "develop edits are baked in." if baked
+                else "Numbered stills are written into this folder.")
+        else:
+            self.note.setText("One finished image is written to this file.")
 
     def _replace_extension(self, path: str, extension: str) -> str:
         root, ext = os.path.splitext(path)

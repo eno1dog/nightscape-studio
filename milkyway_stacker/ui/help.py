@@ -822,7 +822,15 @@ class HelpCard(QDialog):
 def show_help(topic_key: str, anchor: QWidget | None = None) -> HelpCard:
     """Open (or raise) a help card near ``anchor``."""
     topic = HELP[topic_key]
+    # Clicking the same "i" again should bring its card forward rather than
+    # stacking identical frameless windows on top of each other.
+    for card in list(_cards):
+        if getattr(card, "_topic_key", None) == topic_key and card.isVisible():
+            card.raise_()
+            card.activateWindow()
+            return card
     card = HelpCard(topic, anchor.window() if anchor is not None else None)
+    card._topic_key = topic_key
     _cards.append(card)
     card.destroyed.connect(lambda *_: _forget(card))
     card.adjustSize()
