@@ -97,6 +97,7 @@ class LoadedSet:
     paths: list[str] = field(default_factory=list)
     failed_paths: list[str] = field(default_factory=list)
     wcs: list = field(default_factory=list)
+    noise: list[float] = field(default_factory=list)
 
     def cleanup(self):
         if self.memmap:
@@ -138,15 +139,82 @@ def _physical_memory() -> int:
         return 8 * 1024 ** 3
 
 
-def _median_sky(arr: np.ndarray, alpha: np.ndarray) -> float:
+def _sky_sample(arr: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """Luma samples from the sky, subsampled to a few hundred pixels a side."""
     step = max(1, max(arr.shape[:2]) // 600)
     small = to_float(arr[::step, ::step])
     a = alpha[::step, ::step] > 0.5
     vals = luma(small)
     sample = vals[a] if np.any(a) else vals.ravel()
+    return sample
+
+
+def _median_sky(arr: np.ndarray, alpha: np.ndarray) -> float:
+    sample = _sky_sample(arr, alpha)
     if sample.size == 0:
         return 0.0
     return float(np.median(sample))
+
+
+def _sky_median_sigma(arr: np.ndarray, alpha: np.ndarray) -> tuple[float, float]:
+    """Sky median plus a robust per-frame noise estimate from row differences.
+
+    The sigma comes from *row differences*, not from the spread of the sky
+    itself: on a still or a frame with a gradient, that spread is dominated by
+    the scene and barely moves when the sensor noise doubles.  Neighbouring
+    pixels share the gradient and the stars are a small minority, so the
+    median absolute difference overestimates the noise by almost nothing.
+    """
+    sample = _sky_sample(arr, alpha)
+    if sample.size == 0:
+        return 0.0, 0.0
+    med = float(np.median(sample))
+
+    step = max(1, max(arr.shape[:2]) // 600)
+    rows = to_float(arr[::step])
+    lum = luma(rows)
+    del rows
+    d = np.abs(np.diff(lum, axis=1))
+    del lum
+    a = alpha[::step] > 0.5
+    keep = a[:, 1:] & a[:, :-1]
+    vals = d[keep] if np.any(keep) else d.ravel()
+    if vals.size < 64:
+        return med, 0.0
+    # For Gaussian noise the difference has sigma*sqrt(2); the 1.4826 turns
+    # the median absolute value into a standard deviation.
+    sigma = 1.4826 * float(np.median(vals)) / np.sqrt(2.0)
+    return med, sigma
+
+
+def _frame_weights(noise: list[float], idx: list[int]) -> list[float] | None:
+    """Inverse-variance weights for the frames that will be integrated.
+
+    ``1/σ²`` is the minimum-variance mean for independent frames.  The raw
+    weights are clamped to a 16:1 range, so a frame four times noisier than
+    the cleanest still contributes, but cannot dominate the sum.  Values are
+    then divided by the median frame's weight, which makes 1.0 the typical
+    frame and leaves the log read as a multiplier.
+    """
+    if not noise or len(idx) < 2:
+        return None
+    sig = np.array(
+        [noise[i] if 0 <= i < len(noise) else 0.0 for i in idx], np.float64
+    )
+    finite = np.isfinite(sig) & (sig > 1e-9)
+    if int(finite.sum()) < 2:
+        return None
+    fill = float(np.median(sig[finite]))
+    sig = np.where(finite, sig, fill)
+    w = 1.0 / (sig * sig)
+    top = float(w.max())
+    if not np.isfinite(top) or top <= 0.0:
+        return None
+    np.clip(w, top / 16.0, top, out=w)
+    w /= float(np.median(w))
+    if float(w.max() - w.min()) < 0.01:
+        return None
+    return [float(v) for v in w]
 
 
 def _match_master(master: np.ndarray | None, shape: tuple[int, int],
@@ -259,6 +327,7 @@ def _load_arrays(
     tempdir = None
     arrays: list[np.ndarray] = []
     medians: list[float] = []
+    noises: list[float] = []
     loaded_paths: list[str] = []
     failed_paths: list[str] = []
     frame_wcs: list = []
@@ -271,6 +340,7 @@ def _load_arrays(
     saw_raw = False
     saw_still = False
     saw_linear = False
+    weight_frames = bool(getattr(settings, "frame_weight", False))
     decode_started = time.perf_counter()
     try:
         frames = _decode_frames(
@@ -391,7 +461,13 @@ def _load_arrays(
             if settings.reduce_dynamic_noise:
                 arr = hot_pixel_clean(arr)
 
-            medians.append(_median_sky(arr, alpha))
+            if weight_frames:
+                med, sig = _sky_median_sigma(arr, alpha)
+                medians.append(med)
+                noises.append(sig)
+            else:
+                medians.append(_median_sky(arr, alpha))
+                noises.append(0.0)
             loaded_paths.append(path)
             if memmap:
                 mm = np.memmap(
@@ -426,6 +502,10 @@ def _load_arrays(
                 gain = float(np.clip(base_med / medians[i], 0.3, 4.0))
                 if abs(gain - 1.0) > 0.02:
                     _scale_array(arr, gain)
+                    # The frame's noise was measured before this gain, and
+                    # scaling multiplies the noise by the same factor.
+                    if i < len(noises):
+                        noises[i] *= gain
                     adjusted += 1
             if adjusted:
                 log(f"Unified exposure on {adjusted} frames (background matched to base).")
@@ -450,6 +530,7 @@ def _load_arrays(
             paths=loaded_paths,
             failed_paths=failed_paths,
             wcs=frame_wcs,
+            noise=noises,
         ), alpha
     except BaseException:
         # Never strand the multi-gigabyte frame cache: a cancelled or
@@ -985,6 +1066,23 @@ def run_job(
         if job.preview and settings.method == "align_only":
             stack_settings = dataclasses.replace(settings, method="select")
 
+        # Inverse-variance weights for the integration mean.  Only the
+        # alignment-checked frames take part; trails blend instead and the
+        # time-lapse path integrates its own short subsets.
+        frame_weights = None
+        if (getattr(settings, "frame_weight", False)
+                and settings.mode == "stars"
+                and settings.method in ("select", "freeze", "accumulate")):
+            frame_weights = _frame_weights(
+                getattr(loaded, "noise", []), ok_idx)
+            if frame_weights is not None:
+                log(
+                    "Weighted the integration by inverse sky noise "
+                    f"({min(frame_weights):.2f}-{max(frame_weights):.2f}×)."
+                )
+            else:
+                log("Sky noise is uniform; frame weighting changed nothing.")
+
         # ---------------------------------------------------------- align only
         if settings.method == "align_only" and not job.preview:
             out_dir = _align_only_dir(job.output_path)
@@ -1074,6 +1172,7 @@ def run_job(
                     progress=_map_progress(progress, 0.56, 0.26),
                     cancel=cancel,
                     log=log,
+                    weights=frame_weights,
                 )
                 if settings.mode == "trails" and settings.gap_fill:
                     gap_length = int(settings.gap_length)

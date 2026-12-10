@@ -79,6 +79,8 @@ def main() -> int:
     ap.add_argument("--preview-dim", type=int, default=0,
                     help="longest side for a fast preview run (0 = native)")
     ap.add_argument("--no-wcs", action="store_true")
+    ap.add_argument("--weight", action="store_true",
+                    help="inverse-variance weights from each frame's sky noise")
     ap.add_argument("--no-develop", action="store_true")
     ap.add_argument("--develop-max-dim", type=int, default=1800)
     args = ap.parse_args()
@@ -91,7 +93,8 @@ def main() -> int:
         print(f"no FITS frames in {args.src}", file=sys.stderr)
         return 2
 
-    settings = StackSettings(method=args.method, wcs_align=not args.no_wcs)
+    settings = StackSettings(method=args.method, wcs_align=not args.no_wcs,
+                             frame_weight=args.weight)
     log_path = os.path.join(args.out, "run.log")
 
     def stamp(message: str) -> None:
@@ -103,6 +106,7 @@ def main() -> int:
     stamp(
         f"dso: {len(lights)} lights, method={args.method}, "
         f"wcs={'off' if args.no_wcs else 'on'}, "
+        f"weight={'on' if args.weight else 'off'}, "
         f"preview={args.preview_dim or 0}, peak so far {peak_rss_mb():.0f} MB"
     )
 

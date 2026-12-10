@@ -205,6 +205,50 @@ def test_bias_frames(tmp_root: str):
     print("bias calibration wiring: ok")
 
 
+def make_noisy_dataset(root: str, sigmas):
+    """Identical scene, frames saved with different sensor noise."""
+    base = render_stars(300, 400, seed=17, n=80)
+    rng = np.random.default_rng(9)
+    paths = []
+    for i, sigma in enumerate(sigmas):
+        frame = np.clip(
+            base + rng.normal(0.0, sigma, base.shape).astype(np.float32), 0, 1)
+        p = os.path.join(root, f"noise_{i:02d}.tif")
+        save(p, frame)
+        paths.append(p)
+    return paths
+
+
+def test_frame_weighting(root: str):
+    paths = make_noisy_dataset(
+        root, [0.0035, 0.0035, 0.0035, 0.0035, 0.0035, 0.011])
+    logs: list[str] = []
+    job = StackJob(
+        star_paths=paths, base_index=0,
+        output_path=os.path.join(root, "weighted.tif"),
+        settings=StackSettings(method="select", frame_weight=True,
+                               auto_brightness=False, hdr=False),
+        mask=SkyMask(),
+    )
+    result = run_job(job, log=logs.append)
+    stack = result.stats["stack"]
+    assert stack.get("weighted") is True, stack
+    assert stack["weight_max"] / stack["weight_min"] > 3.0, stack
+    assert any("inverse sky noise" in line for line in logs), logs
+    assert os.path.isfile(os.path.join(root, "weighted.tif"))
+
+    # Off by default: the same job must not weight anything.
+    plain = run_job(StackJob(
+        star_paths=paths, base_index=0,
+        output_path=os.path.join(root, "plain.tif"),
+        settings=StackSettings(method="select",
+                               auto_brightness=False, hdr=False),
+        mask=SkyMask(),
+    ), log=logs.append)
+    assert not (plain.stats["stack"].get("weighted")), plain.stats["stack"]
+    print("frame weighting is wired through the pipeline and off by default")
+
+
 def main():
     with tempfile.TemporaryDirectory() as root:
         paths, darks, flats = make_dataset(root)
@@ -213,6 +257,7 @@ def main():
         test_still_preview_matches_the_saved_curve()
         test_base_survives_a_skipped_frame(root)
         test_bias_frames(root)
+        test_frame_weighting(root)
         out = os.path.join(root, "stacked.tif")
         mask = SkyMask(kind="gradient", line=0.72, gradient=0.08)
         settings = StackSettings(

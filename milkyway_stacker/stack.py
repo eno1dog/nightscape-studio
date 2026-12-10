@@ -449,12 +449,26 @@ def _stack_select(
     groups: int | None = None,
     p0: float = 0.05,
     p1: float = 0.98,
+    weights: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     n = len(arrays)
     h, w = arrays[0].shape[:2]
     if groups is None:
         groups = _choose_groups(h, w)
     groups = max(1, min(groups, n))
+
+    # Per-frame weights feed the integration mean only.  The pass-1 centre is
+    # a group median, which is already a robust estimate and does not need
+    # them, and weighting the coverage accumulator there would cost another
+    # float plane per group.  Equal weights are treated as absent so the
+    # default path keeps its exact numerics and speed.
+    if weights is not None:
+        weights = [float(v) for v in weights]
+        if len(weights) != n:
+            raise ValueError("weights must have one value per frame.")
+        if max(weights) - min(weights) < 1e-3 * max(1.0, max(weights)):
+            weights = None
+    frame_weights = weights
 
     reject_low = float(getattr(settings, "reject_low", 4.0))
     reject_high = float(getattr(settings, "reject_high", 4.0))
@@ -503,6 +517,7 @@ def _stack_select(
     for i in range(n):
         _check_cancel(cancel)
         warped, valid = _warp_frame_u16(arrays[i], transforms[i])
+        frame_w = 1.0 if frame_weights is None else frame_weights[i]
 
         for y0, y1 in bands:
             hh = y1 - y0
@@ -536,8 +551,13 @@ def _stack_select(
                 valid_total += int(np.count_nonzero(valid[y0:y1]))
             kept = good_u8[:hh]
             kept_total += int(np.count_nonzero(kept))
+            if frame_w != 1.0:
+                # Weight this frame's contribution to the integration mean.
+                # The coverage accumulator takes the same scalar, so the
+                # division at the end is a true weighted mean.
+                np.multiply(band, frame_w, out=band)
             cv2.add(acc[y0:y1], band, acc[y0:y1], mask=kept)
-            cv2.add(weight[y0:y1], 1.0, weight[y0:y1], mask=kept)
+            cv2.add(weight[y0:y1], frame_w, weight[y0:y1], mask=kept)
         del warped, valid
         if progress is not None:
             progress(
@@ -568,6 +588,10 @@ def _stack_select(
         "frames": n,
         "valid_fraction": valid_fraction,
     }
+    if frame_weights is not None:
+        stats["weighted"] = True
+        stats["weight_min"] = round(min(frame_weights), 4)
+        stats["weight_max"] = round(max(frame_weights), 4)
     if log is not None:
         log(
             f"Stacked {n} frames with streaming select ({groups} groups, "
@@ -598,6 +622,7 @@ def _stack_freeze(
     cancel: CancelFn | None,
     bad_pixels: np.ndarray | None = None,
     log: Callable[[str], None] | None = None,
+    weights: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     n = len(arrays)
     h, w = arrays[0].shape[:2]
@@ -606,7 +631,7 @@ def _stack_freeze(
     sky, sky_valid, stats = _stack_select(
         arrays, transforms, settings, sky_alpha,
         progress, cancel, bad_pixels=bad_pixels, log=None,
-        groups=groups, p0=0.05, p1=0.70,
+        groups=groups, p0=0.05, p1=0.70, weights=weights,
     )
     _check_cancel(cancel)
 
@@ -683,6 +708,7 @@ def stack_images(
     log: Callable[[str], None] | None = None,
     *,
     bad_pixels: np.ndarray | None = None,
+    weights: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """Stack ``arrays`` onto the reference frame.
 
@@ -690,6 +716,8 @@ def stack_images(
 
     ``bad_pixels`` is an optional full-resolution boolean mask of known sensor
     defects; those pixels are replaced by the pass-1 centre before rejection.
+    ``weights`` are optional per-frame multipliers for the integration mean
+    (all three star methods); equal weights are equivalent to none.
     """
     n = len(arrays)
     if n == 0:
@@ -721,15 +749,24 @@ def stack_images(
             return _stack_trails(arrays, transforms, settings, sky_alpha,
                                  progress, cancel, log)
 
+        if weights is not None:
+            if len(weights) != n:
+                raise ValueError("weights must have one value per frame.")
+            if not any(abs(float(v) - 1.0) > 1e-6 for v in weights):
+                weights = None
+
         if method == "accumulate":
-            return _stack_accumulate(arrays, transforms, sky_alpha, progress, cancel)
+            return _stack_accumulate(arrays, transforms, sky_alpha, progress,
+                                     cancel, weights=weights)
 
         if method == "freeze":
             return _stack_freeze(arrays, transforms, settings, sky_alpha,
-                                 progress, cancel, bad_pixels=bad_pixels, log=log)
+                                 progress, cancel, bad_pixels=bad_pixels, log=log,
+                                 weights=weights)
 
         return _stack_select(arrays, transforms, settings, sky_alpha,
-                             progress, cancel, bad_pixels=bad_pixels, log=log)
+                             progress, cancel, bad_pixels=bad_pixels, log=log,
+                             weights=weights)
     finally:
         # One 60 MP scratch frame must not outlive the stack that needed it.
         _release_ram_frame()
@@ -744,6 +781,7 @@ def _stack_accumulate(
     sky_alpha: np.ndarray,
     progress: ProgressFn | None,
     cancel: CancelFn | None,
+    weights: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     n = len(arrays)
     h, w = arrays[0].shape[:2]
@@ -757,17 +795,20 @@ def _stack_accumulate(
     for i in range(n):
         _check_cancel(cancel)
         warped, valid = _warp_frame_u16(arrays[i], transforms[i])
+        frame_w = 1.0 if weights is None else weights[i]
         for y0, y1 in bands:
             hh = y1 - y0
             band = band_buf[:hh]
             np.multiply(warped[y0:y1], unit, out=band)
+            if frame_w != 1.0:
+                np.multiply(band, frame_w, out=band)
             if valid is None:
                 cv2.add(acc[y0:y1], band, acc[y0:y1])
-                count[y0:y1] += 1.0
+                count[y0:y1] += frame_w
             else:
                 v = valid[y0:y1]
                 cv2.add(acc[y0:y1], band, acc[y0:y1], mask=v)
-                count[y0:y1] += v != 0
+                count[y0:y1] += np.float32(frame_w) * (v != 0)
         del warped, valid
         if progress is not None:
             progress(0.05 + 0.75 * (i + 1) / n,
@@ -785,6 +826,10 @@ def _stack_accumulate(
         "valid_fraction": float(valid.mean()) if valid.size else 0.0,
         "streaming": True,
     }
+    if weights is not None:
+        stats["weighted"] = True
+        stats["weight_min"] = round(min(weights), 4)
+        stats["weight_max"] = round(max(weights), 4)
     return acc, valid, stats
 
 

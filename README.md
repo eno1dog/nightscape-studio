@@ -95,7 +95,7 @@ The right-hand inspector collects:
 | --- | --- |
 | Stack | **Deep sky / Star trails**, method, sigma clip |
 | Trails | six blend modes, comet tails, tail length, fade, align trail frames, gap filling (auto length, sensitivity, amount), auto sky/foreground, overlay, streak brush |
-| Align + sky | alignment model (rotation / lens / complex / off), sky region editor, reduce dynamic noise, unify exposure, homogenize flats |
+| Align + sky | alignment model (rotation / lens / complex / off), sky region editor, reduce dynamic noise, unify exposure, weight by sky noise, homogenize flats |
 | Enhance | auto brightness, HDR tone mapping, light-pollution removal (deep / uneven) with strength and IAA, star light enhancement, merge pixels |
 | Output | direct-write format and colour space for time-lapse / align-only jobs |
 
@@ -240,6 +240,13 @@ darks/flats, unmarked horizon, missing ffmpeg) with a one-click action.
   use normal star matching.
 - Every alignment reports its residual; frames whose star match is too weak are
   skipped and counted instead of silently dragging the stack.
+- **Frame weighting** is optional and off by default. Each frame's sky noise is
+  measured from row differences (a gradient or a star field cannot inflate it),
+  and the integration weights it by `1/σ²` with a 16:1 cap. Fixed-exposure
+  sequences come out the same; on a synthetic mixed-exposure night the weighted
+  mean lands within 4 % of the theoretical optimum and beats the plain mean by
+  about 7 %, and one frame four times noisier no longer drags the average. All
+  three integration methods use it, and the per-frame range is logged.
 - The **sky region** can be a horizon boundary, a boundary with a soft gradient,
   or an irregular brush mask. Everything outside it is excluded from alignment
   and kept sharp in Freeze ground. Manual masks override automatic
@@ -315,6 +322,7 @@ tests/
   test_dso.py      calibration, FITS, deconvolution and star-balance tests
   test_output.py   output encoding and atomic-write tests
   test_wcs.py      FITS WCS parsing, scaling and seeded alignment tests
+  test_weighting.py  inverse-variance frame weighting
   test_ui.py       offscreen GUI tests
 tools/
   bench_core.py    A/B runner: stack, score and develop one frame set
@@ -343,6 +351,7 @@ tools/
 .venv/bin/python tests/test_dso.py
 .venv/bin/python tests/test_output.py
 .venv/bin/python tests/test_wcs.py
+.venv/bin/python tests/test_weighting.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_ui.py
 .venv/bin/python -m pyflakes milkyway_stacker tests tools
 ```
@@ -426,7 +435,7 @@ is ordered by dependency. Items marked **done** are implemented and covered by
 | DSO-1 | **Linear processing** | done | Star-measured white balance (works when the Milky Way fills the frame), a 2-D polynomial background fit with chroma flattening, an STF preview stretch that clips nothing at the top, and an asinh linear stretch. |
 | DSO-1b | **Deconvolution** | done | Richardson-Lucy with a Gaussian PSF, applied only to linear data, with iteration and PSF-radius controls. FWHM reduction is asserted on a synthetic star and flux is preserved. |
 | DSO-2 | **Registration quality** | partial | FITS plate solutions (TAN) are read and used to seed star matching, so a sparse or widely rotated field aligns on the first pass; a frame that still fails is retried from its nearest aligned neighbour. Missing: SIP distortion terms, a mosaic canvas larger than one frame, and explicit meridian-flip handling. |
-| DSO-3 | **Multi-session integration** | planned | Per-session normalisation (sky level and transparency), frame weighting by measured FWHM and sky noise, and optional drizzle for undersampled rigs. |
+| DSO-3 | **Multi-session integration** | partial | Frames are weighted by inverse sky noise (1/σ² from row differences, so a gradient cannot fake the measurement), with a 16:1 cap and a per-frame multiplier reported after the stack. Still missing: per-session sky/transparency normalisation and drizzle for undersampled rigs. |
 | DSO-4 | **Narrowband** | planned | Channel combination (HOO, SHO), continuum subtraction, and per-channel alignment for filter wheels that shift focus. |
 | DSO-5 | **Rejection tuned for DSO** | partial | Sigma clipping already rejects satellites and cosmic rays. Still missing: local normalisation before clipping, FWHM-weighted rejection, and a per-frame weight map instead of one scalar. |
 | DSO-6 | **Sensor defects in linear data** | partial | Hot pixels are mapped from the master dark and repaired with a 3×3 median; whole stuck columns and rows are detected separately and rebuilt by interpolating their clean neighbours (a median cannot fix a one-pixel-wide line). Still missing: adaptive debanding and amp-glow modelling. |

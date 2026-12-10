@@ -213,6 +213,7 @@ class StackSettings:
     hdr: bool = True
     reduce_dynamic_noise: bool = False
     unify_exposure: bool = False
+    frame_weight: bool = False          # inverse-variance frame weights
     homogenize_flats: bool = True
     distortion: str = "off"             # off | lens | complex
     align_model: str = "rotation"       # rotation | similarity | lens | complex

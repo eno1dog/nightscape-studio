@@ -188,6 +188,9 @@ class StackPanel(QScrollArea):
         self.unify = ToggleField(
             "Unify exposure", "align.unify", self.settings.unify_exposure)
         section.add(self.unify)
+        self.frame_weight = ToggleField(
+            "Weight by sky noise", "align.weight", self.settings.frame_weight)
+        section.add(self.frame_weight)
         self.homogenize = ToggleField(
             "Homogenize flats", "align.homogenize", self.settings.homogenize_flats)
         section.add(self.homogenize)
@@ -329,6 +332,8 @@ class StackPanel(QScrollArea):
         self.gap_sensitivity.setEnabled(trails and self.gap_fill.isChecked())
         self.gap_amount.setEnabled(trails and self.gap_fill.isChecked())
         self.sigma.setEnabled(not trails and method in ("select", "freeze"))
+        self.frame_weight.setEnabled(
+            not trails and method in ("select", "freeze", "accumulate"))
         self.distortion.setEnabled((not trails) or self.trail_align.isChecked())
 
         stars = not trails
@@ -381,6 +386,7 @@ class StackPanel(QScrollArea):
         self.noise.setChecked(settings.reduce_dynamic_noise)
         self.wcs.setChecked(settings.wcs_align)
         self.unify.setChecked(settings.unify_exposure)
+        self.frame_weight.setChecked(settings.frame_weight)
         self.homogenize.setChecked(settings.homogenize_flats)
         self.auto_brightness.setChecked(settings.auto_brightness)
         self.hdr.setChecked(settings.hdr)
@@ -429,6 +435,7 @@ class StackPanel(QScrollArea):
             reduce_dynamic_noise=self.noise.isChecked(),
             wcs_align=self.wcs.isChecked(),
             unify_exposure=self.unify.isChecked(),
+            frame_weight=self.frame_weight.isChecked(),
             homogenize_flats=self.homogenize.isChecked(),
             distortion={"lens": "lens", "complex": "complex"}.get(
                 self.distortion.key() or "", "off"),

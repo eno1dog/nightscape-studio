@@ -205,6 +205,17 @@ HELP: dict[str, HelpTopic] = {
         "Leave on for twilight or phone-screen flats. Turn off for a perfectly "
         "even light box so the real vignetting is preserved.",
     ),
+    "align.weight": HelpTopic(
+        "Weight by sky noise",
+        "Give noisier frames less say in the final average.",
+        "Each frame is scored by the variation of its own sky, and the "
+        "integration weights it by 1/σ². A frame twice as noisy therefore "
+        "counts a quarter as much, up to a 4:1 limit so one mis-measured "
+        "frame cannot take over. Frames that already pass the quality screen "
+        "usually differ by only a few percent; this helps most when exposure "
+        "times, transparency or sensor temperature changed during the night. "
+        "All three star-stacking methods use it; star trails blend instead.",
+    ),
     "enhance.auto": HelpTopic(
         "Auto brightness",
         "Bring the stacked sky to a comfortable brightness.",

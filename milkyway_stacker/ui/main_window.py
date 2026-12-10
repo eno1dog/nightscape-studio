@@ -922,6 +922,10 @@ class MainWindow(QMainWindow):
         blend = stack.get("blend")
         if blend:
             bits.append(str(blend))
+        if stack.get("weighted"):
+            bits.append(
+                f"weighted {stack['weight_min']:.2f}-{stack['weight_max']:.2f}×"
+            )
         if stats.get("output_paths"):
             bits.append(os.path.basename(stats["output_paths"][0]))
         return " · ".join(bits)
