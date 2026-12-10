@@ -265,10 +265,12 @@ darks/flats, unmarked horizon, missing ffmpeg) with a one-click action.
   happens once at export.
 - Measured on an M-series laptop (16 GB): 65 full-resolution 9504 × 6336 frames
   through Deep sky + Freeze ground take about 3.4 minutes at 9.0 GB peak RSS,
-  and 190 of 192 frames about 9 minutes at 8.7 GB. Star trails skips alignment,
-  so the same 65 frames blend in about 3 minutes and 192 frames in under 7. A
-  6-frame 6000 × 4000 RAW stack typically finishes well under a minute; complex
-  distortion and gap filling are the slower options.
+  and all 192 frames of the turning set about 9.5 minutes at 7.4 GB. Star
+  trails skips alignment, so the same 65 frames blend in about 3 minutes and
+  192 frames in under 7. A 16-frame 4656 × 3520 FITS sequence with bias, darks
+  and a plate solution stacks in 33 s at 4.4 GB. A 6-frame 6000 × 4000 RAW
+  stack typically finishes well under a minute; complex distortion and gap
+  filling are the slower options.
 
 ---
 

@@ -302,7 +302,6 @@ def _load_arrays(
             else:
                 saw_still = True
 
-            scale_x = scale_y = 1.0
             if first:
                 h, w = arr.shape[:2]
                 alpha = job.mask.alpha(h, w)
@@ -318,9 +317,6 @@ def _load_arrays(
                 first = False
             elif arr.shape[:2] != (h, w):
                 if preview:
-                    src_h, src_w = arr.shape[:2]
-                    scale_x = w / float(src_w)
-                    scale_y = h / float(src_h)
                     arr = resize(arr, w, h)
                 else:
                     raise PipelineError(
