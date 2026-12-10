@@ -437,6 +437,8 @@ class SliderField(QWidget):
         self.reset_button.setEnabled(enabled)
         self.reset_button.setStyleSheet(
             f"color: {ACCENT if enabled else '#4b5667'}; padding: 0px;")
+        if emit:
+            self.changed.emit(self.value())
 
     def reset(self):
         self.set_value(self._default)

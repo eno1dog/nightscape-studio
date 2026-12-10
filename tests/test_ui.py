@@ -154,6 +154,22 @@ def main():
         assert window.dark_panel.remove_btn.isEnabled()
         window.dark_panel.list.clearSelection()
         assert not window.dark_panel.remove_btn.isEnabled()
+        # Sorting reorders the list but keeps the chosen alignment base.
+        window.gallery.set_paths(list(reversed(paths)), base_index=2)
+        base_path = window.gallery.base_path()
+        window.gallery.sort_by_name()
+        assert window.gallery.base_path() == base_path
+        assert window.gallery.paths() == sorted(
+            paths, key=lambda p: os.path.basename(p).lower())
+        window.gallery.set_base_index(-1)
+        # A file drop routes through the same add path as the ＋ Add button.
+        window.gallery.set_paths(paths[1:])
+        window.gallery.list.files_dropped.emit([paths[0]])
+        spin(app, 0.2)
+        assert window.gallery.count() == len(paths)
+        assert window.gallery.paths() == paths[1:] + [paths[0]]
+        window.gallery.set_paths(paths)
+        spin(app, 0.1)
         print("gallery ok")
 
         # ------------------------------------------------------- stack options
@@ -344,6 +360,24 @@ def main():
         assert window.undo_action.isEnabled()
         assert not window.redo_action.isEnabled()
 
+        # The history picker is a clickable, named list of steps.
+        assert window.history_picker.count() == len(window._history)
+        assert window.history_picker.itemText(0).startswith("1 · Original")
+        assert "Exposure" in window.history_picker.itemText(
+            window.history_picker.count() - 1)
+        last = window.history_picker.count() - 1
+        window._jump_history(0)
+        spin(app, 0.2)
+        assert window._history_index == 0
+        screen = window.develop_panel.collect().adjustments("whole").exposure
+        assert abs(screen) < 0.051
+        window.history_picker.setCurrentIndex(last)
+        window._jump_history(last)
+        spin(app, 0.3)
+        assert window._history_index == last
+        assert abs(window.develop_panel.collect().adjustments("whole").exposure
+                   - 2.0) < 0.051
+
         choose(window.compare, "split")
         spin(app)
         assert window.canvas.compare_mode() == "split"
@@ -444,6 +478,27 @@ def main():
         with Image.open(image_path) as im:
             assert im.size == (800, 600)
         print("export image ok")
+
+        # ------------------------------------------------ export size estimate
+        from milkyway_stacker.ui.export_dialog import ExportDialog
+        dialog = ExportDialog(ExportSettings(kind="image", format="tiff"),
+                              "", window, source_size=(800, 600),
+                              frame_count=2)
+        estimate = dialog.estimate.text()
+        assert "800 × 600" in estimate and "≈" in estimate, estimate
+        tiff_text = estimate
+        dialog.format.combo.setCurrentIndex(
+            dialog.format.combo.findData("jpeg"))
+        spin(app)
+        assert dialog.estimate.text() != tiff_text, dialog.estimate.text()
+        dialog.kind._buttons["sequence"].click()
+        spin(app)
+        assert "2 frames" in dialog.estimate.text(), dialog.estimate.text()
+        dialog.resize_field.set_value(50, emit=True)
+        spin(app)
+        assert "400 × 300" in dialog.estimate.text(), dialog.estimate.text()
+        dialog.close()
+        print("export estimate ok")
 
         # ----------------------------------------------------- export sequence
         window.gallery.set_paths(paths[:2])
@@ -573,6 +628,23 @@ def main():
         assert window.minimumSizeHint().width() <= 1080, \
             window.minimumSizeHint().toTuple()
         assert window.canvas.width() >= 320, window.canvas.size().toTuple()
+        # In the Stack workspace the narrow bar folds After/Split/Before into
+        # the single Before toggle, but it must still be there rather than
+        # silently vanishing.
+        window._show_workspace("stack")
+        spin(app, 0.2)
+        assert window.compare_compact.isVisible()
+        assert not window.compare.isVisible()
+        assert (window.canvas_bar.minimumSizeHint().width()
+                <= window.canvas_bar.width())
+        window.compare_compact.setChecked(True)
+        spin(app)
+        assert window.canvas.compare_mode() == "toggle"
+        window.compare_compact.setChecked(False)
+        spin(app)
+        assert window.canvas.compare_mode() == "off"
+        window._show_workspace("develop")
+        spin(app, 0.2)
         window.resize(1420, 900)
         spin(app)
         assert format_eta(45) == "~45s left"
@@ -597,12 +669,37 @@ def main():
             parent = parent.parent()
         assert "canvasShell" in ancestors, ancestors
 
+        # The log drawer opens from the dock, copies and clears.
+        from PySide6.QtWidgets import QPushButton
+        window.log("log drawer round trip")
+        window.details_button.setChecked(True)
+        spin(app, 0.15)
+        assert window.log_drawer.isVisible()
+        assert "log drawer round trip" in window.log_view.toPlainText()
+        buttons = {b.text(): b for b in
+                   window.log_drawer.findChildren(QPushButton)}
+        buttons["Copy"].click()
+        assert "log drawer round trip" in QApplication.clipboard().text()
+        buttons["Clear"].click()
+        assert window.log_view.toPlainText() == ""
+        window.details_button.setChecked(False)
+        assert not window.log_drawer.isVisible()
+        # The View menu item is the same switch.
+        window.details_action.setChecked(True)
+        spin(app, 0.1)
+        assert window.details_button.isChecked()
+        assert window.log_drawer.isVisible()
+        window.details_action.setChecked(False)
+        assert not window.log_drawer.isVisible()
+        print("log drawer ok")
+
         # A narrow toolbar folds Before/Split/After into one toggle instead of
         # overflowing; both controls stay in step with the canvas.
         window.resize(1080, 700)
         spin(app, 0.15)
         window._update_tool_visibility()
-        assert not window.compare_compact.isVisible()
+        assert window.compare_compact.isVisible()
+        assert not window.compare.isVisible()
 
         # Stack: the subtitle names the scene, the count and the dimensions.
         from milkyway_stacker.config import MODES
@@ -802,6 +899,19 @@ def main():
         window.help_button.setChecked(True)
         window._quick_start  # menu action exists
         print("help toggle ok")
+
+        # ------------------------------------------------------------ clear all
+        window.gallery.set_paths(paths[:2])
+        window.dark_panel.set_paths(darks[:1])
+        spin(app, 0.2)
+        window._clear_all()
+        spin(app, 0.2)
+        assert window.gallery.count() == 0
+        assert window.dark_panel.count() == 0
+        assert window.flat_panel.count() == 0
+        assert not window.canvas.has_image()
+        assert window.status_label.text()
+        print("clear all ok")
 
         # ------------------------------------------------------------ cleanup
         window.close()

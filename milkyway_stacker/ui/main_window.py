@@ -1051,7 +1051,10 @@ class MainWindow(QMainWindow):
         narrow = width < 690
 
         # Crop, pick and before/after only mean something once a frame exists.
-        show_compare = has_image and width >= 560
+        # 400 px is the measured width of the whole control row (including the
+        # Streaks button and slider) at the window minimum; below that the
+        # compact toggle would clip, so Space and the context menu take over.
+        show_compare = has_image and width >= 400
         self.compare.setVisible(show_compare and not narrow)
         self.compare_rule.setVisible(has_image and not narrow)
         self.compare_compact.setVisible(show_compare and narrow)
