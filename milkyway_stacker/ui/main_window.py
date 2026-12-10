@@ -60,7 +60,7 @@ from .help import set_help_visible
 from .hints import Hint, collect_hints
 from .mask_editor import edit_mask
 from .stack_panel import StackPanel
-from .theme import ACCENT, MUTED, OK, WARN
+from .theme import ACCENT, MUTED, OK, WARN, brand_pixmap
 from .widgets import HelpButton, Pill, SegmentedControl, small_button
 from .worker import JobWorker, TaskWorker
 
@@ -256,10 +256,11 @@ class MainWindow(QMainWindow):
         brand_row = QHBoxLayout(brand)
         brand_row.setContentsMargins(0, 0, 0, 0)
         brand_row.setSpacing(9)
-        mark = QLabel("✦")
+        mark = QLabel()
         mark.setObjectName("brandMark")
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         mark.setFixedSize(28, 28)
+        mark.setPixmap(brand_pixmap())
         brand_row.addWidget(mark)
         word = QLabel(
             f"Nightscape <span style='color:{ACCENT}'>Studio</span>")
@@ -304,6 +305,7 @@ class MainWindow(QMainWindow):
 
     def _build_left_column(self) -> QWidget:
         column = QWidget()
+        column.setMinimumWidth(272)
         layout = QVBoxLayout(column)
         layout.setContentsMargins(0, 0, 4, 0)
         layout.setSpacing(9)

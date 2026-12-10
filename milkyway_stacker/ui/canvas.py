@@ -681,29 +681,40 @@ class ImageCanvas(QWidget):
 
     def _paint_placeholder(self, painter: QPainter):
         center = QPointF(self.width() / 2.0, self.height() / 2.0 - 18)
+        tint = QColor(ACCENT)
+        glow = QColor(tint)
+        glow.setAlpha(16)
+        ring = QColor(tint)
+        ring.setAlpha(90)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(240, 180, 92, 16))
-        painter.drawEllipse(center, 36, 36)
+        painter.setBrush(glow)
+        painter.drawEllipse(center, 40, 40)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(240, 180, 92, 90), 1.2))
-        painter.drawEllipse(center, 36, 36)
+        painter.setPen(QPen(ring, 1.2))
+        painter.drawEllipse(center, 40, 40)
+
+        # crescent moon, matching the app mark
+        moon = QPainterPath()
+        moon.addEllipse(QRectF(center.x() - 13, center.y() - 13, 26, 26))
+        cut = QPainterPath()
+        cut.addEllipse(QRectF(center.x() - 3, center.y() - 19, 27, 27))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(ACCENT_SOFT))
+        painter.drawPath(moon.subtracted(cut))
+        painter.drawEllipse(QPointF(center.x() + 15, center.y() - 11), 1.7, 1.7)
+
         font = QFont(self.font())
-        font.setPointSize(22)
-        painter.setFont(font)
-        painter.setPen(QColor(ACCENT_SOFT))
-        painter.drawText(QRectF(center.x() - 22, center.y() - 24, 44, 44),
-                         Qt.AlignmentFlag.AlignCenter, "✦")
         font.setPointSize(15)
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
         painter.setPen(QColor(TEXT))
-        painter.drawText(QRectF(0, center.y() + 54, self.width(), 26),
+        painter.drawText(QRectF(0, center.y() + 58, self.width(), 26),
                          Qt.AlignmentFlag.AlignCenter, self._message)
         font.setPointSize(11)
         font.setWeight(QFont.Weight.Normal)
         painter.setFont(font)
         painter.setPen(QColor(MUTED))
-        painter.drawText(QRectF(40, center.y() + 82, self.width() - 80, 40),
+        painter.drawText(QRectF(40, center.y() + 86, self.width() - 80, 40),
                          Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
                          self._detail)
 

@@ -10,14 +10,16 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QPointF, QStandardPaths, Qt
+from PySide6.QtCore import QPointF, QRectF, QStandardPaths, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
     QFontDatabase,
     QImage,
     QPainter,
+    QPainterPath,
     QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import QApplication
 
@@ -91,6 +93,27 @@ def _checkbox_icon() -> str:
     image.save(path)
     _CHECK_CACHE = path
     return path
+
+
+def brand_pixmap(logical_size: int = 28) -> QPixmap:
+    """Dark crescent-and-star mark used inside the amber brand tile."""
+    scale = 2.0
+    pix = QPixmap(int(logical_size * scale), int(logical_size * scale))
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#1c1408"))
+
+    moon = QPainterPath()
+    moon.addEllipse(QRectF(12.0, 12.0, 24.0, 24.0))
+    cut = QPainterPath()
+    cut.addEllipse(QRectF(22.0, 6.0, 26.0, 26.0))
+    painter.drawPath(moon.subtracted(cut))
+    painter.drawEllipse(QPointF(39.0, 15.0), 2.4, 2.4)
+    painter.end()
+    pix.setDevicePixelRatio(scale)
+    return pix
 
 
 STYLE_SHEET = f"""
