@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -757,7 +758,14 @@ class HelpButton(QToolButton):
 
 
 class HelpCard(QDialog):
-    """Non-modal, closable card with the full explanation."""
+    """Non-modal, closable card with the full explanation.
+
+    The body lives in a scroll area: a long explanation is never clipped and
+    can always be read to the end, even on a short screen.
+    """
+
+    WIDTH = 356
+    BAR = 14            # width reserved for the vertical scrollbar
 
     def __init__(self, topic: HelpTopic, parent: QWidget | None = None):
         super().__init__(parent)
@@ -776,10 +784,11 @@ class HelpCard(QDialog):
             f"QLabel {{ color: {TEXT}; }}"
             f"QLabel#helpSummary {{ color: {TEXT_DIM}; font-size: 12px; }}"
             f"QLabel#helpDetail {{ color: {MUTED}; font-size: 12px; }}"
+            f"QScrollArea {{ background: transparent; border: 0px; }}"
         )
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 13, 16, 13)
+        outer.setContentsMargins(16, 13, 16, 12)
         outer.setSpacing(8)
 
         head = QHBoxLayout()
@@ -791,32 +800,72 @@ class HelpCard(QDialog):
         close.setProperty("flat", True)
         close.setFixedSize(24, 24)
         close.setCursor(Qt.CursorShape.PointingHandCursor)
+        close.setToolTip("Close this help card")
+        close.setAccessibleName("Close help card")
         close.clicked.connect(self.close)
         head.addWidget(marker, 0, Qt.AlignmentFlag.AlignTop)
         head.addWidget(title, 1)
         head.addWidget(close, 0)
         outer.addLayout(head)
 
+        body = QWidget()
+        body.setAutoFillBackground(False)
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(8)
+
         summary = QLabel(topic.summary)
         summary.setObjectName("helpSummary")
         summary.setWordWrap(True)
-        outer.addWidget(summary)
+        summary.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        body_layout.addWidget(summary)
 
         if topic.detail:
             detail = QLabel(topic.detail)
             detail.setObjectName("helpDetail")
             detail.setWordWrap(True)
-            outer.addWidget(detail)
+            detail.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse)
+            body_layout.addWidget(detail)
 
         rule = QFrame()
         rule.setObjectName("separator")
-        outer.addWidget(rule)
+        body_layout.addWidget(rule)
         footnote = QLabel("Help hints can be hidden from the Help menu.")
         footnote.setObjectName("hint")
-        outer.addWidget(footnote)
+        footnote.setWordWrap(True)
+        body_layout.addWidget(footnote)
 
-        self.setFixedWidth(340)
-        self.adjustSize()
+        body_w = self.WIDTH - 32 - self.BAR
+        body.setFixedWidth(body_w)
+        body_layout.activate()
+        needed = body_layout.totalHeightForWidth(body_w)
+        if needed <= 0:
+            needed = body.sizeHint().height()
+
+        screen = QGuiApplication.primaryScreen()
+        limit = 560
+        if screen is not None:
+            limit = max(240, int(screen.availableGeometry().height() * 0.62))
+        body_h = int(min(max(needed, 120), limit))
+
+        scroll = QScrollArea()
+        scroll.setWidget(body)
+        scroll.setWidgetResizable(False)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setFixedWidth(body_w + self.BAR)
+        scroll.setFixedHeight(body_h)
+        scroll.viewport().setAutoFillBackground(False)
+        outer.addWidget(scroll)
+
+        head_h = head.sizeHint().height()
+        self.setFixedSize(
+            self.WIDTH, 13 + head_h + 8 + body_h + 12 + 2)
 
 
 def show_help(topic_key: str, anchor: QWidget | None = None) -> HelpCard:
@@ -833,7 +882,6 @@ def show_help(topic_key: str, anchor: QWidget | None = None) -> HelpCard:
     card._topic_key = topic_key
     _cards.append(card)
     card.destroyed.connect(lambda *_: _forget(card))
-    card.adjustSize()
 
     position = QPoint(200, 200)
     if anchor is not None:

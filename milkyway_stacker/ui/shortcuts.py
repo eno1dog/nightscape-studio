@@ -65,6 +65,7 @@ def _shortcut_groups() -> list[tuple[str, list[tuple[str, str]]]]:
             (native("Ctrl+0"), "Zoom to fit"),
             (native("Ctrl+1"), "Actual size"),
             (native("Ctrl+/"), "Show this list"),
+            (native("Ctrl+Shift+T"), "Guided tour"),
         ]),
     ]
 

@@ -356,6 +356,20 @@ window owns one commit dock, and every idle moment says something useful.
   layout change cannot leave a decorative control behind.
 - All 15 test files pass, plus `pyflakes`, `compileall` and `git diff --check`.
 
+### Fourth pass: readable help and a first-run tour
+
+- **Help cards no longer clip.** The card was sized from the unwrapped
+  `sizeHint`, so the longest explanations were cut off with no way to scroll
+  (seven topics, up to 90 px of text missing). The body now lives in a
+  scroll area sized from `totalHeightForWidth`, so every card shows its whole
+  story; on a short screen it scrolls instead of spilling off the display.
+  A regression test checks all 98 topics label-by-label.
+- **Guided tour.** A seven-step walkthrough (frames → scene → stack → develop
+  → export → help) opens once on first start, is skippable, remembers that it
+  has been seen, and stays reachable from Help ▸ Guided Tour (⌘⇧T) and the
+  shortcut sheet. It is keyboard-driven (arrows, Enter, Esc) and never blocks
+  the window.
+
 ---
 
 ## 8. Reproducing the numbers

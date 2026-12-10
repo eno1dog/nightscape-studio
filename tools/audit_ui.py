@@ -19,6 +19,8 @@ import os
 import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Keep the first-run walkthrough from opening in the middle of a test sweep.
+os.environ.setdefault("NIGHTSCAPE_TOUR", "0")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

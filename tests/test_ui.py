@@ -11,6 +11,8 @@ import tempfile
 import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Keep the first-run walkthrough from opening in the middle of a test sweep.
+os.environ.setdefault("NIGHTSCAPE_TOUR", "0")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -20,7 +22,7 @@ from PIL import Image
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QScrollArea
 
 import milkyway_stacker.ui.main_window as mw
 from milkyway_stacker.config import ExportSettings
@@ -920,7 +922,7 @@ def main():
         print("last session ok")
 
         # ------------------------------------------------- help topic wiring
-        from milkyway_stacker.ui.help import HELP, HelpButton
+        from milkyway_stacker.ui.help import HELP, HelpButton, HelpCard
 
         missing = sorted(
             {b.topic for b in window.findChildren(HelpButton)
@@ -952,7 +954,85 @@ def main():
                     if getattr(c, "_topic_key", None) == "develop.exposure"]) == 1
         card.close()
         spin(app, 0.2)
+        # Every card must show its whole explanation: the longest details used
+        # to be clipped when the card was sized before wrapping.
+        clipped = []
+        for key in HELP:
+            sheet = HelpCard(HELP[key])
+            sheet.show()
+            spin(app, 0.02)
+            for label in sheet.findChildren(QLabel):
+                if label.wordWrap() and label.isVisible() \
+                        and label.height() + 1 < label.heightForWidth(label.width()):
+                    clipped.append((key, label.objectName()))
+            sheet.close()
+        assert not clipped, f"help text clipped: {clipped[:3]}"
+        # Long text stays reachable: the card scrolls to the end instead of
+        # running off the bottom of the screen.
+        from milkyway_stacker.ui.help import HelpTopic
+
+        long_card = HelpCard(
+            HelpTopic("Long explanation", "A short summary.",
+                      "A long explanation that has to wrap. " * 120))
+        long_card.show()
+        spin(app, 0.05)
+        scroller = long_card.findChild(QScrollArea)
+        assert scroller is not None
+        bar = scroller.verticalScrollBar()
+        assert bar.maximum() > 0, "long help card cannot scroll"
+        bar.setValue(bar.maximum())
+        assert bar.value() == bar.maximum()
+        long_card.close()
+        print("help cards ok")
         print("help toggle ok")
+
+        # ------------------------------------------------------- guided tour
+        tour_action = None
+        for top in window.menuBar().actions():
+            menu = top.menu()
+            if menu is None:
+                continue
+            for item in menu.actions():
+                if item.text() == "Guided Tour…":
+                    tour_action = item
+        assert tour_action is not None
+        tour_action.trigger()
+        spin(app, 0.1)
+        assert window._tour is not None
+        window._tour.reject()
+        spin(app, 0.1)
+
+        tour_store = QSettings(os.path.join(root, "tour.ini"),
+                               QSettings.Format.IniFormat)
+        tour_store.clear()
+        original_store = window._settings_store
+        window._settings_store = lambda: tour_store
+        window._maybe_first_run_tour()
+        spin(app, 0.1)
+        assert window._tour is not None
+        assert window._tour.first_run
+        tour = window._tour
+        assert tour.step_count() >= 5
+        for _ in range(tour.step_count() - 1):
+            tour.next.click()
+            spin(app, 0.01)
+        assert tour.counter.text().startswith("STEP")
+        assert tour.next.text() == "Done"
+        tour.next.click()
+        spin(app, 0.1)
+        assert window._tour is None
+        assert bool(tour_store.value("ui/tour_seen", False, type=bool))
+        # Once seen it stays quiet, but Help ▸ Guided Tour still opens it.
+        window._maybe_first_run_tour()
+        assert window._tour is None
+        window._show_tour()
+        spin(app, 0.1)
+        assert window._tour is not None and not window._tour.first_run
+        window._tour.reject()
+        spin(app, 0.1)
+        assert window._tour is None
+        window._settings_store = original_store
+        print("tour ok")
 
         # ------------------------------------------------------------ clear all
         window.gallery.set_paths(paths[:2])

@@ -289,6 +289,12 @@ class MainWindow(QMainWindow):
         self._update_buttons()
         self._restore_window_state()
         self._update_title()
+        self._tour = None
+        if os.environ.get("NIGHTSCAPE_TOUR", "1") != "0":
+            self._tour_timer = QTimer(self)
+            self._tour_timer.setSingleShot(True)
+            self._tour_timer.timeout.connect(self._maybe_first_run_tour)
+            self._tour_timer.start(700)
 
     def _settings_store(self) -> QSettings:
         return QSettings("Nightscape Studio", "Nightscape Studio")
@@ -921,6 +927,10 @@ class MainWindow(QMainWindow):
         self.help_action = help_action
 
         help_menu = bar.addMenu("&Help")
+        tour = QAction("Guided Tour…", self)
+        tour.setShortcut(QKeySequence("Ctrl+Shift+T"))
+        tour.triggered.connect(self._show_tour)
+        help_menu.addAction(tour)
         keys = QAction("Keyboard Shortcuts", self)
         keys.setShortcut(QKeySequence("Ctrl+/"))
         keys.triggered.connect(self._show_shortcuts)
@@ -1905,6 +1915,40 @@ class MainWindow(QMainWindow):
 
     def _show_shortcuts(self):
         ShortcutsDialog(self).exec()
+
+    # ------------------------------------------------------------------ tour
+    def _maybe_first_run_tour(self):
+        """Offer the walkthrough once, the first time the window is opened."""
+        if self._busy or self._tour is not None or not self.isVisible():
+            return
+        store = self._settings_store()
+        try:
+            seen = bool(store.value("ui/tour_seen", False, type=bool))
+        except TypeError:
+            seen = bool(store.value("ui/tour_seen", False))
+        if not seen:
+            self._show_tour(first_run=True)
+
+    def _show_tour(self, *_args, first_run: bool = False):
+        from .tour import TourDialog
+
+        if self._tour is not None:
+            self._tour.raise_()
+            self._tour.activateWindow()
+            return
+        dialog = TourDialog(self, first_run=first_run)
+        self._tour = dialog
+        dialog.finished.connect(self._on_tour_finished)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_tour_finished(self, *_args):
+        self._tour = None
+        try:
+            self._settings_store().setValue("ui/tour_seen", True)
+        except Exception:
+            pass
 
     def _set_clipping(self, checked: bool):
         self.canvas.set_clipping(bool(checked) and self.canvas.has_image())
@@ -3060,6 +3104,9 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event):
+        tour, self._tour = self._tour, None
+        if tour is not None:
+            tour.close()
         running = (
             (self._worker is not None and self._worker.isRunning())
             or (self._task is not None and self._task.isRunning())
