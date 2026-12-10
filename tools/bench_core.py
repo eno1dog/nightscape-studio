@@ -76,16 +76,22 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--mode", default="stars", choices=["stars", "trails"])
     ap.add_argument("--method", default="select")
-    ap.add_argument("--preset", default="Milky Way")
+    ap.add_argument("--preset", default="",
+                    help="develop preset (default: Milky Way for stars, "
+                         "Star Trails for trails)")
     ap.add_argument("--frames", type=int, default=0,
                     help="use only every Nth frame (0 = all)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--preview", action="store_true")
+    ap.add_argument("--review-dim", type=int, default=0,
+                    help="fast review render at this longest side (implies --preview)")
     ap.add_argument("--align-model", default="")
     ap.add_argument("--trail-blend", default="lighten")
     ap.add_argument("--comet", action="store_true")
     ap.add_argument("--gap-fill", action="store_true")
     ap.add_argument("--no-develop", action="store_true")
+    ap.add_argument("--develop-max-dim", type=int, default=1800,
+                    help="downscale the developed proof (0 = full resolution)")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -120,18 +126,20 @@ def main() -> int:
             fh.write(line + "\n")
 
     stamp(f"bench: {len(files)} frames, mode={args.mode}, method={args.method}, "
-          f"preview={args.preview}")
+          f"preview={args.preview or args.review_dim > 0}")
     if hasattr(settings, "align_model"):
         stamp(f"bench: align_model={getattr(settings, 'align_model')}")
 
     started = time.time()
+    preview = args.preview or args.review_dim > 0
+    review_dim = args.review_dim or 1500
     job = StackJob(
         star_paths=files,
         base_index=len(files) // 2,
         settings=settings,
         mask=SkyMask(),
-        preview=args.preview,
-        preview_max_dim=1500,
+        preview=preview,
+        preview_max_dim=review_dim,
         keep_image=True,
     )
     result = run_job(job, log=lambda m: stamp("   " + m))
@@ -139,6 +147,15 @@ def main() -> int:
 
     master = save_linear(result.image, os.path.join(args.out, "stack_linear.tif"))
     stamp(f"bench: master -> {master}")
+    if result.sky_alpha is not None:
+        try:
+            tifffile.imwrite(
+                os.path.join(args.out, "sky_alpha.tif"),
+                (np.clip(result.sky_alpha, 0.0, 1.0) * 65535).astype(np.uint16),
+                compression="zlib",
+            )
+        except Exception as exc:
+            stamp(f"bench: could not save sky mask: {exc}")
 
     summary = {
         "mode": args.mode,
@@ -153,7 +170,9 @@ def main() -> int:
     }
 
     if not args.no_develop:
-        dev = preset_settings(args.preset)
+        preset = args.preset or (
+            "Star Trails" if args.mode == "trails" else "Milky Way")
+        dev = preset_settings(preset)
         kwargs = {}
         for name in ("background", "neutralize", "scnr", "repair_cores"):
             if hasattr(dev, name):
@@ -161,9 +180,11 @@ def main() -> int:
         t0 = time.time()
         try:
             shown = render_develop(
-                result.image, dev, sky_alpha=result.sky_alpha, **kwargs)
+                result.image, dev, sky_alpha=result.sky_alpha, **kwargs,
+                max_dim=(args.develop_max_dim or None))
         except TypeError:
-            shown = render_develop(result.image, dev, sky_alpha=result.sky_alpha)
+            shown = render_develop(result.image, dev, sky_alpha=result.sky_alpha,
+                                   max_dim=(args.develop_max_dim or None))
         stamp(f"bench: develop {time.time() - t0:.1f}s {shown.shape}")
         save_image(shown, os.path.join(args.out, "develop_full.jpg"), "jpeg", 95)
         save_image(shown, os.path.join(args.out, "develop_web.jpg"), "jpeg", 90,

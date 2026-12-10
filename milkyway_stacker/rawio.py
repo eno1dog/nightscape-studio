@@ -126,15 +126,30 @@ def _apply_orientation(arr: np.ndarray, orientation: int) -> np.ndarray:
     return np.ascontiguousarray(arr)
 
 
+_SRGB_TO_LINEAR16: np.ndarray | None = None
+
+
 def _srgb_to_linear16(arr: np.ndarray) -> np.ndarray:
-    """sRGB-encoded uint16 still -> linear-light uint16."""
-    x = arr.astype(np.float32) * (1.0 / 65535.0)
-    lin = np.where(
-        x <= 0.04045,
-        x / 12.92,
-        np.power((x + 0.055) / 1.055, 2.4),
-    )
-    return np.clip(lin * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
+    """sRGB-encoded uint16 still -> linear-light uint16.
+
+    A 16-bit lookup table keeps this to one gather per pixel: a 61 MP frame
+    would otherwise need two float32 temporaries and a ``power`` over 180 M
+    values, which dominates loading time for a long stills sequence.
+    """
+    global _SRGB_TO_LINEAR16
+    if _SRGB_TO_LINEAR16 is None:
+        x = np.arange(65536, dtype=np.float32) * (1.0 / 65535.0)
+        lin = np.where(
+            x <= 0.04045,
+            x / 12.92,
+            np.power((x + 0.055) / 1.055, 2.4),
+        )
+        _SRGB_TO_LINEAR16 = np.clip(
+            lin * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
+    data = np.asarray(arr)
+    if data.dtype != np.uint16:
+        data = np.clip(data, 0, 65535).astype(np.uint16)
+    return _SRGB_TO_LINEAR16[data]
 
 
 def _read_still(path: str) -> np.ndarray:

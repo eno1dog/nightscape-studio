@@ -337,6 +337,33 @@ HELP: dict[str, HelpTopic] = {
         "Lifts the faint nebulosity while protecting the stars. Best for linear "
         "telescope stacks; use it sparingly on already bright nightscapes.",
     ),
+    "develop.background": HelpTopic(
+        "Subtract sky gradient",
+        "Flatten the light-pollution glow.",
+        "Fits a smooth surface to the darkest parts of the sky and subtracts it. "
+        "Removes corner glow and sky gradients so the background is even. The "
+        "landscape is included in the correction, so its brightness stays put.",
+    ),
+    "develop.neutralize": HelpTopic(
+        "Neutral sky colour",
+        "Make the sky background a neutral grey-blue.",
+        "Measures the sky background and corrects the colour cast left by the "
+        "camera or light pollution. Foreground colours are left alone.",
+    ),
+    "develop.scnr": HelpTopic(
+        "Remove green cast",
+        "Suppress the green channel where it dominates.",
+        "A light SCNR pass that pulls green back toward the red/blue average. "
+        "Useful with light-pollution filters and LED sky glow; it also settles "
+        "the green cast around bright stars.",
+    ),
+    "develop.repair_cores": HelpTopic(
+        "Repair star cores",
+        "Tame clipped, flat-topped star centres.",
+        "Rebuilds the very brightest star pixels with a smooth profile so they "
+        "read as white points instead of coloured discs. It only touches values "
+        "at the clipping point.",
+    ),
     "develop.exposure": HelpTopic(
         "Exposure",
         "Brightness in stops.",

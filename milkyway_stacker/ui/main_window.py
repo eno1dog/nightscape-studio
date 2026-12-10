@@ -39,6 +39,7 @@ from ..develop import (
     histogram,
     neutralize_sky,
     pick_neutral,
+    preset_settings,
     render_develop,
     render_preview,
 )
@@ -171,7 +172,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1080, 700)
 
         self.stack_settings = StackSettings()
-        self.develop_settings = DevelopSettings()
+        self.develop_settings = preset_settings("Milky Way")
         self.export_settings = ExportSettings()
         self.mask = SkyMask()
 

@@ -717,14 +717,26 @@ def _sharpen(x: np.ndarray, amount: float) -> np.ndarray:
 
 
 def _denoise(x: np.ndarray, amount: float) -> np.ndarray:
+    """Colour-noise suppression that keeps star cores and luminance detail.
+
+    Nightscape stacks from 8-bit stills carry most of their noise as colour
+    speckle.  The chroma channels are smoothed much harder than luminance, so
+    the sky goes clean while stars stay pin-sharp.
+    """
     strength = float(np.clip(amount, 0.0, 100.0))
     if strength < 1e-3 or cv2 is None:
         return x
     u8 = np.clip(x * 255.0 + 0.5, 0, 255).astype(np.uint8)
-    d = 5 if strength < 45.0 else 7
-    sigma_color = 4.0 + strength * 0.35
-    out = cv2.bilateralFilter(u8, d, sigma_color, 5.0)
-    return out.astype(np.float32) * (1.0 / 255.0)
+    lab = cv2.cvtColor(u8, cv2.COLOR_RGB2LAB)
+    sigma = 1.0 + strength * 0.07
+    lab[..., 1] = cv2.GaussianBlur(lab[..., 1], (0, 0), sigma)
+    lab[..., 2] = cv2.GaussianBlur(lab[..., 2], (0, 0), sigma)
+    if strength > 4.0:
+        # A gentle edge-preserving pass on luminance; sigma_color stays low so
+        # only flat sky is smoothed and star profiles survive.
+        lab[..., 0] = cv2.bilateralFilter(
+            lab[..., 0], 5, 3.0 + strength * 0.12, 3.0)
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2RGB).astype(np.float32) * (1.0 / 255.0)
 
 
 def _apply_display(x: np.ndarray, adj: Adjustments) -> np.ndarray:
@@ -1095,25 +1107,32 @@ PRESETS: dict[str, DevelopSettings] = {
         "Milky Way",
         Adjustments(
             exposure=0.15,
-            contrast=8.0,
-            highlights=-20.0,
-            shadows=20.0,
-            whites=8.0,
-            blacks=-5.0,
-            saturation=6.0,
-            vibrance=14.0,
-            clarity=10.0,
-            denoise=10.0,
+            contrast=15.0,
+            highlights=-25.0,
+            shadows=25.0,
+            whites=10.0,
+            blacks=-8.0,
+            saturation=10.0,
+            vibrance=26.0,
+            clarity=15.0,
+            denoise=20.0,
+            black_point=0.02,
+            white_point=0.98,
+            midtone=1.45,
         ),
     ),
     "Star Trails": _new_preset(
         "Star Trails",
         Adjustments(
-            contrast=12.0,
-            highlights=-10.0,
-            shadows=12.0,
-            saturation=5.0,
-            clarity=8.0,
+            contrast=14.0,
+            highlights=-14.0,
+            shadows=14.0,
+            saturation=8.0,
+            vibrance=12.0,
+            clarity=10.0,
+            denoise=15.0,
+            black_point=0.01,
+            midtone=1.15,
         ),
     ),
     "Deep Sky": _new_preset(

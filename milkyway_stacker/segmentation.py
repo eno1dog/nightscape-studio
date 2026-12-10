@@ -72,68 +72,82 @@ def auto_sky_alpha(
         return np.ones((full_h, full_w), np.float32)
 
     stack = np.stack(lumas, axis=0)
-    mean = stack.mean(axis=0)
-
-    if len(lumas) > 1:
-        # A fixed tripod leaves the landscape perfectly still while stars, the
-        # Milky Way and clouds move.  The range over the sequence is therefore
-        # a far more reliable separator than relative variance: the ground is
-        # dark, so its *relative* noise is high even though nothing changes.
-        score = (stack.max(axis=0) - stack.min(axis=0)).astype(np.float32)
-    else:
-        score = np.zeros_like(mean, dtype=np.float32)
-
-    if float(score.max()) <= 1e-7 or float(score.std()) < 1e-6:
-        # Nothing moves: treat the whole frame as sky rather than guessing.
-        return np.ones((full_h, full_w), np.float32)
+    # A temporal median is the cleanest signal for the landscape: the fixed
+    # tripod leaves it untouched while stars, satellites and cloud move.
+    med = np.median(stack, axis=0).astype(np.float32)
+    del stack
 
     _check_cancel(cancel)
     _report(progress, 0.55, "Tracing the horizon…")
 
+    h_s, w_s = med.shape[:2]
+    # Sky level from the top of the frame: a percentile of the whole frame is
+    # contaminated whenever the landscape covers a large share of it.
+    sky_level = float(np.percentile(med[:int(0.30 * h_s)], 70.0))
+
     if cv2 is None:  # pragma: no cover - cv2 is a hard dependency in practice
-        smooth = gaussian_blur(score, 2.0)
-        thr = float(np.percentile(smooth, 40.0))
-        static = smooth < thr
-        ground = static
+        smooth = gaussian_blur(med, 1.5)
+        thr = 0.35 * sky_level
+        ground = smooth < thr
         frac_ground = float(ground.mean()) if ground.size else 0.0
-    else:
-        # Normalise by a high percentile so the threshold is scene-independent.
-        hi = float(np.percentile(score, 99.0))
-        u8 = np.clip(score * (255.0 / max(hi, 1e-7)), 0, 255).astype(np.uint8)
-        u8 = cv2.GaussianBlur(u8, (0, 0), 1.5)
-        base_thr, _ = cv2.threshold(
-            u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        k = int(np.clip(round(0.006 * min(score.shape)), 5, 13)) | 1
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-        h_s = u8.shape[0]
-
-        def _ground_at(threshold: float) -> tuple[np.ndarray, float]:
-            static = (u8 < threshold).astype(np.uint8)
-            static = cv2.morphologyEx(static, cv2.MORPH_OPEN, kernel)
-            # The ground is the still region connected to the bottom of the
-            # frame.  Remote still patches (haze, cloud gaps) stay sky because
-            # they are not connected to the bottom; branches are ground because
-            # they connect to the trunk.
-            n_lab, labels, _, _ = cv2.connectedComponentsWithStats(static, 8)
-            bottom = set(np.unique(labels[max(0, h_s - 3):, :]).tolist())
-            own = np.zeros_like(static, dtype=bool)
-            for label in range(1, n_lab):
-                if label in bottom:
-                    own |= labels == label
-            return own, float(own.mean())
-
-        # A nightscape is usually 5-60% ground.  Otsu is biased by the large,
-        # bright sky, so walk the threshold down until the grounded fraction is
-        # plausible; if it is too small, try slightly higher thresholds.
-        ground = np.zeros_like(u8, dtype=bool)
+    elif sky_level <= 1e-7:
+        ground = np.zeros(med.shape, bool)
         frac_ground = 0.0
-        for factor in (1.0, 0.7, 0.5, 0.35, 0.25, 1.5, 2.0):
-            candidate, frac = _ground_at(base_thr * factor)
-            if 0.004 <= frac <= 0.60:
-                ground, frac_ground = candidate, frac
-                break
-            if frac > 0.0 and frac_ground == 0.0:
-                ground, frac_ground = candidate, frac
+    else:
+        _check_cancel(cancel)
+        m = cv2.GaussianBlur(med, (0, 0), 1.2)
+        k = int(np.clip(round(0.006 * min(m.shape)), 5, 13)) | 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+
+        # Night landscapes are darker than the sky; dusk/dawn scenes are often
+        # brighter.  Decide the polarity by comparing the bottom strip with the
+        # sky at the top of the frame, then threshold the temporal median
+        # against that sky level.  Thresholding by Otsu on the frame (or on the
+        # temporal range) splits dim Milky Way dust in two, which paints whole
+        # sky quadrants as foreground and leaves star trails in the freeze
+        # composite.
+        bottom_level = float(np.median(med[int(0.85 * h_s):, :]))
+        dark_ground = bottom_level <= 0.90 * sky_level
+        if dark_ground:
+            seed = (m < 0.35 * sky_level).astype(np.uint8)
+        else:
+            cut = max(1.4 * sky_level, 0.5 * bottom_level)
+            seed = (m > cut).astype(np.uint8)
+        seed = cv2.morphologyEx(seed, cv2.MORPH_OPEN, kernel)
+        n_lab, labels, stats, _ = cv2.connectedComponentsWithStats(seed, 8)
+        seed_mask = np.zeros(seed.shape, bool)
+        for label in range(1, n_lab):
+            area = int(stats[label, cv2.CC_STAT_AREA])
+            reach = int(stats[label, cv2.CC_STAT_TOP] +
+                        stats[label, cv2.CC_STAT_HEIGHT])
+            # A dark blob high in the frame (vignetted corner, cloud shadow) is
+            # not landscape; require the component to reach the bottom quarter.
+            if area >= 0.0015 * seed.size and reach >= 0.75 * h_s:
+                seed_mask |= labels == label
+
+        ground = seed_mask
+        if seed_mask.any():
+            # Branch and twig detail is thin, so it survives the area filter
+            # only when grown out of the trunk along locally dark structure.
+            bg = cv2.GaussianBlur(m, (0, 0), max(3.0, 0.02 * w_s))
+            if dark_ground:
+                thin = ((m < 0.90 * bg) & (m < 0.75 * sky_level)).astype(np.uint8)
+            else:
+                thin = ((m > 1.10 * bg) & (m > 1.05 * sky_level)).astype(np.uint8)
+            ground_u = seed_mask.astype(np.uint8)
+            grow_kernel = np.ones((3, 3), np.uint8)
+            for _ in range(600):
+                grown = cv2.dilate(ground_u, grow_kernel) & thin
+                grown |= ground_u
+                if np.array_equal(grown, ground_u):
+                    break
+                ground_u = grown
+            ground = ground_u.astype(bool)
+            ground = cv2.morphologyEx(
+                ground.astype(np.uint8), cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            ).astype(bool)
+        frac_ground = float(ground.mean())
 
     if frac_ground < 0.004 or frac_ground > 0.70:
         # No grounded landscape, or the split swallowed the sky: assume all sky.

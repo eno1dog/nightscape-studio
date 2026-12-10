@@ -167,7 +167,16 @@ def _group_median(
     n = len(arrays)
     h, w = arrays[0].shape[:2]
     groups = max(1, min(groups, n))
-    per_group = int(math.ceil(n / groups))
+    # Contiguous blocks, not round-robin.  A round-robin group spans the whole
+    # sequence, so every group mean carries the full star trail (dimmed) and
+    # the median across groups can no longer reject it; the ground plate then
+    # fills with trails.  Contiguous blocks each cover a different segment of
+    # the trail, so a moving star is present in one block only and the median
+    # throws it away.
+    edges = np.linspace(0, n, groups + 1).round().astype(int)
+    group_of = [int(np.clip(np.searchsorted(edges, i, side="right") - 1,
+                            0, groups - 1)) for i in range(n)]
+    per_group = max(1, int(np.max(np.bincount(group_of, minlength=groups))))
     if per_group < 255:
         count_dtype = np.uint8
     elif per_group < 65000:
@@ -181,7 +190,7 @@ def _group_median(
     for i in range(n):
         _check_cancel(cancel)
         img, ok = _warp_frame(arrays[i], transforms[i])
-        g = i % groups
+        g = group_of[i]
         if ok.all():
             sums[g] += img
             counts[g] += 1
@@ -359,13 +368,16 @@ def _stack_select(
                 f"Integrating frame {i + 1}/{n} (pass 2)",
             )
 
-    del zbuf, bad, bad2, bad3, alt3, bad_u, kernel, centre, sigma
+    del zbuf, bad, bad2, bad3, alt3, bad_u, kernel, sigma
 
     valid = weight > 0
     weight[~valid] = 1.0
     np.divide(acc, weight[..., None], out=acc)
-    acc[~valid] = 0.0
-    del weight
+    # Pixels rejected in every frame must not become black holes: fall back to
+    # the pass-1 centre, which is a robust estimate of the same pixels.
+    if not valid.all():
+        acc[~valid] = centre[~valid]
+    del weight, centre
 
     valid_fraction = float(valid.mean()) if valid.size else 0.0
     rejected_fraction = (

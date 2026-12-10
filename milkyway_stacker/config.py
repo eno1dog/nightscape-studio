@@ -186,7 +186,7 @@ class StackSettings:
     trail_align: bool = False           # align frames (creative motion effect)
     gap_fill: bool = False
     gap_auto: bool = True
-    gap_length: int = 12
+    gap_length: int = 21
     gap_sensitivity: float = 50.0       # 0..100, higher = brighter trails only
     gap_amount: float = 100.0           # 0..100 blend with the plain stack
     auto_segment: bool = True

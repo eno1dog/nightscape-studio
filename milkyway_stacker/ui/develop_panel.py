@@ -84,6 +84,7 @@ class DevelopPanel(QScrollArea):
         layout.addWidget(self._build_target())
         layout.addWidget(self._build_light())
         layout.addWidget(self._build_color())
+        layout.addWidget(self._build_calibration())
         layout.addWidget(self._build_detail())
         layout.addWidget(self._build_effects())
         layout.addWidget(self._build_levels())
@@ -202,6 +203,22 @@ class DevelopPanel(QScrollArea):
         wb_row.addWidget(pick)
         wb_row.addStretch(1)
         section.add_layout(wb_row)
+        return section
+
+    def _build_calibration(self) -> Section:
+        section = Section("Calibration", "develop.background", expanded=False)
+        for key, label in (
+            ("background", "Subtract sky gradient"),
+            ("neutralize", "Neutral sky colour"),
+            ("scnr", "Remove green cast"),
+            ("repair_cores", "Repair star cores"),
+        ):
+            field = ToggleField(label, f"develop.{key}",
+                                bool(getattr(self.develop, key)))
+            field.changed.connect(
+                lambda value, k=key: self._flag_changed(k, value))
+            section.add(field)
+            setattr(self, f"flag_{key}", field)
         return section
 
     def _build_detail(self) -> Section:
@@ -328,6 +345,10 @@ class DevelopPanel(QScrollArea):
         self.segment_toggle.setChecked(self.develop.segmentation)
         self.feather.set_value(self.develop.edge)
         self.auto_stretch.setChecked(self.develop.auto_stretch)
+        for key in ("background", "neutralize", "scnr", "repair_cores"):
+            field = getattr(self, f"flag_{key}", None)
+            if field is not None:
+                field.setChecked(bool(getattr(self.develop, key)))
         self.rotation.set_value(self.develop.rotation)
         self.curve.set_points(adj.curve_points)
         self._refresh_temp_tint(adj)
@@ -404,6 +425,12 @@ class DevelopPanel(QScrollArea):
         if self._loading:
             return
         self.develop.auto_stretch = bool(flag)
+        self.changed.emit()
+
+    def _flag_changed(self, key: str, value: bool):
+        if self._loading:
+            return
+        setattr(self.develop, key, bool(value))
         self.changed.emit()
 
     def _rotation_changed(self, value: float):
