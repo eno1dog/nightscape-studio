@@ -38,10 +38,14 @@ from ..config import (
 from ..develop import (
     histogram,
     neutralize_sky,
+    neutralize_sky_image,
     pick_neutral,
     preset_settings,
+    remove_green,
     render_develop,
     render_preview,
+    repair_star_cores,
+    subtract_background,
 )
 from ..export import encode_video, save_image, save_sequence, video_available
 from ..imageops import preview_from_linear, resize, resize_to_max, to_float
@@ -189,6 +193,8 @@ class MainWindow(QMainWindow):
         self._dev_source_id: int | None = None
         self._before_display: np.ndarray | None = None
         self._before_key = None
+        self._dev_base: np.ndarray | None = None
+        self._dev_base_key = None
 
         self._streak_mask: np.ndarray | None = None
         self._base_preview: np.ndarray | None = None
@@ -864,6 +870,8 @@ class MainWindow(QMainWindow):
         self._dev_source_id = None
         self._before_display = None
         self._before_key = None
+        self._dev_base = None
+        self._dev_base_key = None
         self._history = []
         self._history_index = -1
         self._history_time = 0.0
@@ -1307,6 +1315,8 @@ class MainWindow(QMainWindow):
         self._dev_source_id = id(self._result)
         self._before_display = None
         self._before_key = None
+        self._dev_base = None
+        self._dev_base_key = None
         self.develop_panel.set_parts_available(
             sky_ok, sky_ok)
         return True
@@ -1319,6 +1329,38 @@ class MainWindow(QMainWindow):
         self.develop_settings = self.develop_panel.collect()
         self._render_timer.start(10)
 
+    def _develop_base(self, settings, alpha):
+        """Linear input with the calibration steps applied, cached.
+
+        Background subtraction, sky neutralisation, SCNR and star-core repair
+        depend only on the source image and those four switches, but they cost
+        about as much as the rest of the preview put together.  Dragging a
+        Light or Colour slider reuses the last result instead of refitting the
+        sky gradient on every frame.
+        """
+        key = (
+            settings.background, settings.neutralize, settings.scnr,
+            settings.repair_cores, id(alpha),
+        )
+        if self._dev_base_key == key and self._dev_base is not None:
+            return self._dev_base
+        img = self._dev_linear
+        try:
+            if settings.background:
+                img = subtract_background(img, alpha)
+            if settings.neutralize:
+                img = neutralize_sky_image(img, alpha)
+            if settings.scnr:
+                img = remove_green(img, alpha)
+            if settings.repair_cores:
+                img = repair_star_cores(img)
+        except Exception as exc:
+            self.log(f"Calibration step failed: {exc}")
+            return self._dev_linear
+        self._dev_base = img
+        self._dev_base_key = key
+        return img
+
     def _render_develop(self):
         if self._dev_linear is None:
             return
@@ -1327,12 +1369,8 @@ class MainWindow(QMainWindow):
         alpha = self._dev_alpha if settings.segmentation else None
         try:
             display = render_preview(
-                self._dev_linear, settings, sky_alpha=alpha,
-                valid=self._dev_valid, max_dim=1400,
-                background=settings.background,
-                neutralize=settings.neutralize,
-                scnr=settings.scnr,
-                repair_cores=settings.repair_cores)
+                self._develop_base(settings, alpha), settings,
+                sky_alpha=alpha, valid=self._dev_valid, max_dim=1400)
         except Exception as exc:
             self.log(f"Develop preview failed: {exc}")
             return
