@@ -773,8 +773,12 @@ def main():
         assert help_visible() is True
         window.help_button.setChecked(False)
         assert help_visible() is False
-        window.help_button.setChecked(True)
+        # The menu switch must agree with the topbar button, whichever is used.
+        assert window.help_action.isChecked() is False
+        window.help_action.setChecked(True)
         assert help_visible() is True
+        assert window.help_button.isChecked() is True
+        window.help_button.setChecked(True)
         window._quick_start  # menu action exists
         print("help toggle ok")
 

@@ -406,7 +406,7 @@ class MainWindow(QMainWindow):
         self.help_button.setFixedSize(28, 28)
         self.help_button.setToolTip("Show or hide every ⓘ explanation button")
         self.help_button.setAccessibleName("Show help buttons")
-        self.help_button.toggled.connect(set_help_visible)
+        self.help_button.toggled.connect(self._set_help)
         row.addWidget(self.help_button)
         return bar
 
@@ -1875,8 +1875,16 @@ class MainWindow(QMainWindow):
             self.canvas.setFocus()
 
     def _set_help(self, checked: bool):
-        set_help_visible(bool(checked))
-        self.help_button.setChecked(bool(checked))
+        checked = bool(checked)
+        set_help_visible(checked)
+        # The topbar button and the View menu item are the same switch; keep
+        # both showing the truth whichever one the user touched.
+        for widget in (self.help_button, getattr(self, "help_action", None)):
+            if widget is None:
+                continue
+            widget.blockSignals(True)
+            widget.setChecked(checked)
+            widget.blockSignals(False)
         self._update_tool_visibility()
 
     # --------------------------------------------------------------- develop
