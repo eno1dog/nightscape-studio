@@ -38,7 +38,7 @@ def _sample_indices(n: int, count: int = 8) -> list[int]:
 def auto_sky_alpha(
     arrays: list[np.ndarray],
     manual: SkyMask,
-    max_dim: int = 700,
+    max_dim: int = 1400,
     progress: ProgressFn | None = None,
     cancel: CancelFn | None = None,
 ) -> np.ndarray:
@@ -73,67 +73,89 @@ def auto_sky_alpha(
 
     stack = np.stack(lumas, axis=0)
     mean = stack.mean(axis=0)
-    std = stack.std(axis=0)
-    rel = std / (mean + 1e-4)
 
     if len(lumas) > 1:
-        frame_diff = np.abs(np.diff(stack, axis=0)).mean(axis=0)
+        # A fixed tripod leaves the landscape perfectly still while stars, the
+        # Milky Way and clouds move.  The range over the sequence is therefore
+        # a far more reliable separator than relative variance: the ground is
+        # dark, so its *relative* noise is high even though nothing changes.
+        score = (stack.max(axis=0) - stack.min(axis=0)).astype(np.float32)
     else:
-        frame_diff = np.zeros_like(rel)
+        score = np.zeros_like(mean, dtype=np.float32)
 
-    _check_cancel(cancel)
-
-    def _norm(a: np.ndarray) -> np.ndarray:
-        # The sky usually shows a common low level of variation (noise,
-        # airglow); normalising by a high percentile keeps that whole region
-        # high while isolated stars only clip to 1.
-        hi = float(np.percentile(a, 90.0))
-        if not np.isfinite(hi) or hi <= 1e-7:
-            return np.zeros_like(a)
-        return np.clip(a / hi, 0.0, 1.0)
-
-    score = 0.65 * _norm(rel) + 0.35 * _norm(frame_diff)
-    score = np.clip(score.astype(np.float32), 0.0, 1.0)
-
-    if float(score.max() - score.min()) < 1e-6 or float(score.std()) < 1e-5:
+    if float(score.max()) <= 1e-7 or float(score.std()) < 1e-6:
         # Nothing moves: treat the whole frame as sky rather than guessing.
         return np.ones((full_h, full_w), np.float32)
 
-    if cv2 is None:  # pragma: no cover - cv2 is a hard dependency in practice
-        smooth_score = gaussian_blur(score, 1.5)
-        mask = smooth_score > float(np.percentile(smooth_score, 50.0))
-    else:
-        u8 = np.clip(score * 255.0 + 0.5, 0, 255).astype(np.uint8)
-        # Opening removes isolated star paths so a sparse star field does not
-        # dominate the Otsu split; the sky's low-level texture remains.
-        k = int(np.clip(round(0.03 * min(score.shape)), 5, 11)) | 1
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-        opened = cv2.morphologyEx(u8, cv2.MORPH_OPEN, kernel)
-        smooth_score = gaussian_blur(opened.astype(np.float32), 1.5)
-        smooth_u8 = np.clip(smooth_score + 0.5, 0, 255).astype(np.uint8)
-        smooth = cv2.bilateralFilter(smooth_u8, d=9, sigmaColor=35.0,
-                                     sigmaSpace=9.0)
-        thr, _ = cv2.threshold(smooth, 0, 255,
-                               cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        mask = smooth > thr
+    _check_cancel(cancel)
+    _report(progress, 0.55, "Tracing the horizon…")
 
-    frac = float(mask.mean()) if mask.size else 0.0
-    if frac < 0.03 or frac > 0.995:
-        # Uncertain split: fall back to all sky (the top of the frame is the
-        # safe assumption for a nightscape).
+    if cv2 is None:  # pragma: no cover - cv2 is a hard dependency in practice
+        smooth = gaussian_blur(score, 2.0)
+        thr = float(np.percentile(smooth, 40.0))
+        static = smooth < thr
+        ground = static
+        frac_ground = float(ground.mean()) if ground.size else 0.0
+    else:
+        # Normalise by a high percentile so the threshold is scene-independent.
+        hi = float(np.percentile(score, 99.0))
+        u8 = np.clip(score * (255.0 / max(hi, 1e-7)), 0, 255).astype(np.uint8)
+        u8 = cv2.GaussianBlur(u8, (0, 0), 1.5)
+        base_thr, _ = cv2.threshold(
+            u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        k = int(np.clip(round(0.006 * min(score.shape)), 5, 13)) | 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        h_s = u8.shape[0]
+
+        def _ground_at(threshold: float) -> tuple[np.ndarray, float]:
+            static = (u8 < threshold).astype(np.uint8)
+            static = cv2.morphologyEx(static, cv2.MORPH_OPEN, kernel)
+            # The ground is the still region connected to the bottom of the
+            # frame.  Remote still patches (haze, cloud gaps) stay sky because
+            # they are not connected to the bottom; branches are ground because
+            # they connect to the trunk.
+            n_lab, labels, _, _ = cv2.connectedComponentsWithStats(static, 8)
+            bottom = set(np.unique(labels[max(0, h_s - 3):, :]).tolist())
+            own = np.zeros_like(static, dtype=bool)
+            for label in range(1, n_lab):
+                if label in bottom:
+                    own |= labels == label
+            return own, float(own.mean())
+
+        # A nightscape is usually 5-60% ground.  Otsu is biased by the large,
+        # bright sky, so walk the threshold down until the grounded fraction is
+        # plausible; if it is too small, try slightly higher thresholds.
+        ground = np.zeros_like(u8, dtype=bool)
+        frac_ground = 0.0
+        for factor in (1.0, 0.7, 0.5, 0.35, 0.25, 1.5, 2.0):
+            candidate, frac = _ground_at(base_thr * factor)
+            if 0.004 <= frac <= 0.60:
+                ground, frac_ground = candidate, frac
+                break
+            if frac > 0.0 and frac_ground == 0.0:
+                ground, frac_ground = candidate, frac
+
+    if frac_ground < 0.004 or frac_ground > 0.70:
+        # No grounded landscape, or the split swallowed the sky: assume all sky.
         return np.ones((full_h, full_w), np.float32)
 
     _check_cancel(cancel)
     _report(progress, 0.75, "Refining the sky boundary…")
 
-    alpha_small = mask.astype(np.float32)
     if cv2 is not None:
+        # Grow the ground by a couple of pixels so the feathered edge lands in
+        # the sky, not on the tree; otherwise the warped sky bleeds onto the
+        # silhouette and produces coloured fringes.
+        grown = cv2.dilate(
+            ground.astype(np.uint8),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        alpha_small = 1.0 - grown.astype(np.float32)
         alpha = cv2.resize(alpha_small, (full_w, full_h),
                            interpolation=cv2.INTER_LINEAR)
     else:  # pragma: no cover
-        alpha = resize(alpha_small, full_w, full_h, area=False)
+        alpha = resize((~ground).astype(np.float32), full_w, full_h, area=False)
 
-    sigma = max(1.0, 0.002 * min(full_h, full_w))
+    sigma = max(1.0, 0.0012 * min(full_h, full_w))
     alpha = gaussian_blur(np.asarray(alpha, np.float32), sigma)
     alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
     if alpha.shape[:2] != (full_h, full_w):  # pragma: no cover - defensive

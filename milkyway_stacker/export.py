@@ -22,7 +22,12 @@ import numpy as np
 from PIL import Image
 
 from .config import COLOR_SPACES
-from .imageops import resize
+from .imageops import resize, tpdf_dither
+
+try:  # pragma: no cover - ImageCms is present in normal Pillow installs
+    from PIL import ImageCms
+except Exception:  # pragma: no cover
+    ImageCms = None
 
 try:
     import tifffile
@@ -133,6 +138,19 @@ def _to_u16(image: np.ndarray) -> np.ndarray:
     return np.clip(image * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
 
 
+def _srgb_icc_profile() -> bytes | None:
+    """Return the sRGB ICC profile bytes, or ``None`` when unavailable."""
+    if ImageCms is None:
+        return None
+    try:
+        profile = ImageCms.ImageCmsProfile(
+            ImageCms.createProfile("sRGB")
+        ).tobytes()
+        return profile or None
+    except Exception:  # pragma: no cover - broken/old Pillow
+        return None
+
+
 def _make_parent(path: str) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
 
@@ -151,8 +169,18 @@ def save_image(
     color_space: str = "srgb",
     metadata: str = "",
     resize_percent: int = 100,
+    *,
+    dither: bool = True,
+    subsampling: int = 0,
 ) -> str:
-    """Save one display-referred sRGB image and return the final path."""
+    """Save one display-referred sRGB image and return the final path.
+
+    8-bit outputs are triangular-PDF dithered by default before quantisation
+    (``dither=False`` disables it).  16-bit TIFF output is never dithered.
+    JPEGs use 4:4:4 chroma (``subsampling=0``), progressive encoding and an
+    embedded sRGB ICC profile; the 16-bit TIFF and PNG paths embed it too when
+    Pillow can create the profile.
+    """
     fmt = _known_format(fmt)
     if color_space not in COLOR_SPACES:
         raise ExportError(f"Unknown colour space: {color_space!r}")
@@ -167,44 +195,64 @@ def save_image(
         image = resize(image, width, height, area=True)
 
     encoded = _encode_for_space(image, color_space)
+    # Tag sRGB output only; a linear/Adobe-encoded file must not carry an
+    # sRGB profile that would make colour-managed viewers undo the encoding.
+    icc = _srgb_icc_profile() if color_space == "srgb" else None
     path = ensure_extension(path, fmt)
     _make_parent(path)
 
     if fmt == "tiff":
+        # 16-bit output keeps full precision: never dither before quantising.
         data = _to_u16(encoded)
         if tifffile is not None:
+            extra = (
+                [(34675, "B", len(icc), icc, True)] if icc is not None else None
+            )
             tifffile.imwrite(
                 path,
                 np.ascontiguousarray(data),
                 photometric="rgb",
                 resolution=(300, 300),
                 description=metadata,
+                extratags=extra,
             )
         else:  # pragma: no cover - fallback for a minimal install
-            Image.fromarray(data).save(path, compression="tiff_deflate")
+            kwargs = {"icc_profile": icc} if icc is not None else {}
+            Image.fromarray(data).save(
+                path, compression="tiff_deflate", **kwargs
+            )
         return path
+
+    dithered = tpdf_dither(encoded) if dither else np.clip(encoded, 0.0, 1.0)
 
     if fmt == "tiff8":
-        Image.fromarray(_to_u8(encoded)).save(path, compression="tiff_deflate")
+        kwargs = {"icc_profile": icc} if icc is not None else {}
+        Image.fromarray(_to_u8(dithered)).save(
+            path, compression="tiff_deflate", **kwargs
+        )
         return path
 
-    rgb8 = np.ascontiguousarray(_to_u8(encoded))
+    rgb8 = np.ascontiguousarray(_to_u8(dithered))
     image_out = Image.fromarray(rgb8)
     if fmt == "jpeg":
         exif = image_out.getexif()
         if metadata:
             exif[0x010E] = metadata  # ImageDescription
+        kwargs = {"icc_profile": icc} if icc is not None else {}
         image_out.save(
             path,
             quality=int(max(1, min(100, quality))),
-            subsampling=0,
+            subsampling=int(max(0, min(2, subsampling))),
+            progressive=True,
             exif=exif,
             dpi=(300, 300),
+            **kwargs,
         )
         return path
 
     # PNG
-    image_out.save(path, optimize=True)
+    kwargs = {"icc_profile": icc} if icc is not None else {}
+    image_out.save(path, optimize=True, **kwargs)
     return path
 
 

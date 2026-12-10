@@ -114,6 +114,24 @@ DISTORTION_TIPS = {
                "lenses. Slower and needs more stars.",
 }
 
+ALIGN_MODELS = {
+    "rotation": "Rotation (fixed tripod)",
+    "similarity": "Similarity",
+    "lens": "Rotation + lens",
+    "complex": "Complex (ultra-wide)",
+}
+
+ALIGN_MODEL_TIPS = {
+    "rotation": "Best for a fixed tripod: models the true sky rotation about "
+                "the lens axis. Sub-pixel on most nightscape lenses.",
+    "similarity": "Rotation, scale and shift only. Fast and safe for tracked "
+                  "mounts.",
+    "lens": "Rotation plus radial distortion. Use for very wide lenses where "
+            "stars near the corners smear.",
+    "complex": "Full projective warp for irregularly distorted lenses. Slowest "
+               "and needs many stars.",
+}
+
 COLOR_SPACES = {
     "srgb": "sRGB",
     "adobe": "Adobe RGB",
@@ -158,7 +176,7 @@ class StackSettings:
 
     # ---- workflow
     mode: str = "stars"                 # stars | trails
-    method: str = "select"              # accumulate | select | freeze | align_only
+    method: str = "freeze"              # accumulate | select | freeze | align_only
 
     # ---- star-trail blending
     trail_blend: str = "lighten"
@@ -181,6 +199,16 @@ class StackSettings:
     unify_exposure: bool = False
     homogenize_flats: bool = True
     distortion: str = "off"             # off | lens | complex
+    align_model: str = "rotation"       # rotation | similarity | lens | complex
+    max_detect_dim: int = 3000
+    quality_screen: bool = True
+    hot_pixels: bool = True
+    # ---- rejection / integration
+    reject_low: float = 4.0
+    reject_high: float = 3.0
+    reject_dilate: int = 2
+    normalize: str = "additive"         # off | additive | affine
+    stream_groups: int = 7
     light_pollution: str = "off"        # off | deep | uneven
     light_pollution_strength: float = 0.5
     iaa: bool = False
@@ -220,6 +248,8 @@ class StackSettings:
             problems.append("Time-lapse is not available in Align only mode.")
         if self.output_format not in OUTPUT_FORMATS:
             problems.append("Unknown output format.")
+        if getattr(self, "align_model", "") not in ALIGN_MODELS:
+            problems.append("Unknown alignment model.")
         return problems
 
     def to_dict(self) -> dict[str, Any]:
@@ -245,6 +275,7 @@ class StackSettings:
                 f"auto_brightness={self.auto_brightness}",
                 f"hdr={self.hdr}",
                 f"distortion={self.distortion}",
+                f"align_model={getattr(self, 'align_model', '')}",
                 f"light_pollution={self.light_pollution}",
                 f"enhance_stars={self.enhance_stars}",
             ]
@@ -316,6 +347,10 @@ class DevelopSettings:
     edge: float = 25.0                  # 0..100 feather
     segmentation: bool = True
     auto_stretch: bool = False
+    background: bool = True             # subtract the sky gradient
+    neutralize: bool = True             # sky-only white balance
+    scnr: bool = True                   # remove green cast
+    repair_cores: bool = True           # fix clipped star cores
     rotation: float = 0.0               # degrees, -45..45
     crop: list[float] | None = None     # normalized [x0, y0, x1, y1]
     horizon: list[float] | None = None  # optional manual boundary [line, gradient]
@@ -343,6 +378,10 @@ class DevelopSettings:
             and self.sky.is_neutral()
             and self.foreground.is_neutral()
             and not self.auto_stretch
+            and not self.background
+            and not self.neutralize
+            and not self.scnr
+            and not self.repair_cores
             and self.rotation == 0.0
             and self.crop is None
         )
@@ -356,6 +395,10 @@ class DevelopSettings:
             "edge": self.edge,
             "segmentation": self.segmentation,
             "auto_stretch": self.auto_stretch,
+            "background": self.background,
+            "neutralize": self.neutralize,
+            "scnr": self.scnr,
+            "repair_cores": self.repair_cores,
             "rotation": self.rotation,
             "crop": self.crop,
             "horizon": self.horizon,
@@ -375,6 +418,10 @@ class DevelopSettings:
             edge=float(data.get("edge", 25.0)),
             segmentation=bool(data.get("segmentation", True)),
             auto_stretch=bool(data.get("auto_stretch", False)),
+            background=bool(data.get("background", True)),
+            neutralize=bool(data.get("neutralize", True)),
+            scnr=bool(data.get("scnr", True)),
+            repair_cores=bool(data.get("repair_cores", True)),
             rotation=float(data.get("rotation", 0.0)),
             crop=list(map(float, crop)) if crop else None,
             horizon=list(map(float, horizon)) if horizon else None,

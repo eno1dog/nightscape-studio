@@ -42,7 +42,7 @@ def _refine_full(
     rgb: np.ndarray,
     stars: np.ndarray,
     scale: float,
-    max_refine: int = 350,
+    max_refine: int = 600,
 ) -> np.ndarray:
     """Refine detections on the full-resolution image (local windows only)."""
     if scale >= 0.97 or len(stars) == 0:
@@ -73,18 +73,63 @@ def _refine_full(
     return stars
 
 
+GRID_X = 12
+GRID_Y = 8
+
+
+def _stratify(
+    cand: np.ndarray,
+    width: int,
+    height: int,
+    max_stars: int,
+) -> np.ndarray:
+    """Keep a spatially even subset of flux-sorted candidates.
+
+    A bright Milky Way core produces far more peaks than the rest of the sky;
+    taking only the global brightest would spend the whole star list there.
+    Each cell of a 12x8 grid contributes at most a few of its brightest
+    candidates before the global top ``max_stars`` is selected.
+    """
+    if len(cand) == 0:
+        return cand
+    gx = np.clip(
+        (cand[:, 0] * (GRID_X / max(float(width), 1.0))).astype(np.int64),
+        0,
+        GRID_X - 1,
+    )
+    gy = np.clip(
+        (cand[:, 1] * (GRID_Y / max(float(height), 1.0))).astype(np.int64),
+        0,
+        GRID_Y - 1,
+    )
+    keys = gy * GRID_X + gx
+    per_cell = max(3, max_stars // (GRID_X * GRID_Y) + 2)
+    counts = np.zeros(GRID_X * GRID_Y, np.int64)
+    keep = np.zeros(len(cand), bool)
+    for i, key in enumerate(keys):
+        if counts[key] < per_cell:
+            counts[key] += 1
+            keep[i] = True
+    return cand[keep][:max_stars]
+
+
 def detect_stars(
     rgb: np.ndarray,
     mask: np.ndarray | None = None,
-    max_stars: int = 400,
-    max_dim: int = 2200,
-    threshold_sigma: float = 4.5,
+    max_stars: int = 600,
+    max_dim: int = 3000,
+    threshold_sigma: float = 5.0,
     refine: bool = True,
 ) -> np.ndarray:
     """Detect stars from an RGB image.
 
     Returns an ``(N, 3)`` float32 array of ``(x, y, flux)`` sorted by flux.
     ``mask`` is a 0..1 sky weight map at full image resolution (or None).
+
+    Detection runs on a preview limited to ``max_dim`` pixels, then the
+    centroids of up to 600 stars are refined on the full-resolution image.
+    Candidates are stratified over a 12x8 grid before the global cut so the
+    Milky Way core cannot consume the whole star list.
     """
     if rgb.ndim == 2:
         rgb3 = np.repeat(rgb[..., None], 3, axis=2)
@@ -155,8 +200,7 @@ def detect_stars(
             seen[key] = True
     cand = cand[keep]
 
-    cand = cand[: max(max_stars * 2, 200)]
+    cand = _stratify(cand, lum.shape[1], lum.shape[0], max_stars)
     if refine:
-        cand = _refine_full(rgb3, cand, scale)
-    cand = cand[:max_stars]
-    return cand.astype(np.float32)
+        cand = _refine_full(rgb3, cand, scale, max_refine=min(max_stars, 600))
+    return cand[:max_stars].astype(np.float32)

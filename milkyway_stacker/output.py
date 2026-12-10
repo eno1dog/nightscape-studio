@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 
@@ -47,13 +48,22 @@ def save_linear_tiff(arr16: np.ndarray, path: str) -> str:
     return path
 
 
-def save_result(img: np.ndarray, path: str, settings) -> str:
+def save_result(img: np.ndarray, path: str, settings, *, still: bool = False) -> str:
     """Encode a linear float image and write it to ``path``.
 
     TIFF is 16-bit; JPEG is 8-bit with the chosen colour space baked in.
+    Already-developed still frames are stacked in linear light, so an 8-bit
+    output needs one measured display stretch or it would look almost black.
     """
     path = ensure_extension(path, settings.output_format)
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    if still and settings.output_format != "tiff":
+        try:
+            from .develop import auto_stretch_linear
+            img = auto_stretch_linear(np.clip(img, 0.0, 1.0))
+            settings = dataclasses.replace(settings, color_space="linear")
+        except Exception:
+            pass
     encoded = apply_color_space(np.clip(img, 0.0, 1.0), settings.color_space)
     if settings.output_format == "tiff":
         data = np.clip(encoded * 65535.0 + 0.5, 0, 65535).astype(np.uint16)

@@ -1319,7 +1319,11 @@ class MainWindow(QMainWindow):
         try:
             display = render_preview(
                 self._dev_linear, settings, sky_alpha=alpha,
-                valid=self._dev_valid, max_dim=1400)
+                valid=self._dev_valid, max_dim=1400,
+                background=settings.background,
+                neutralize=settings.neutralize,
+                scnr=settings.scnr,
+                repair_cores=settings.repair_cores)
         except Exception as exc:
             self.log(f"Develop preview failed: {exc}")
             return
@@ -1663,7 +1667,9 @@ class MainWindow(QMainWindow):
         if not settings.apply_develop:
             develop = DevelopSettings(
                 rotation=develop.rotation, crop=develop.crop,
-                segmentation=False, auto_stretch=False)
+                segmentation=False, auto_stretch=False,
+                background=False, neutralize=False, scnr=False,
+                repair_cores=False)
         result = self._result
         app_name = f"{APP_NAME} {APP_VERSION}"
 
@@ -1677,6 +1683,10 @@ class MainWindow(QMainWindow):
                     result.image, develop,
                     sky_alpha=alpha if develop.segmentation else None,
                     valid=result.valid,
+                    background=develop.background,
+                    neutralize=develop.neutralize,
+                    scnr=develop.scnr,
+                    repair_cores=develop.repair_cores,
                 )
                 worker.report(0.78, "Writing the image…")
                 return save_image(

@@ -13,9 +13,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import (
+    ALIGN_MODELS,
+    ALIGN_MODEL_TIPS,
     COLOR_SPACES,
-    DISTORTION,
-    DISTORTION_TIPS,
     LIGHT_POLLUTION,
     LIGHT_POLLUTION_TIPS,
     METHOD_TIPS,
@@ -41,6 +41,11 @@ from .widgets import (
 )
 
 MODES = {"stars": "Deep sky", "trails": "Star trails"}
+
+
+def _legacy_model(distortion: str) -> str:
+    """Map an old Distortion value onto the new Alignment choices."""
+    return {"lens": "lens", "complex": "complex"}.get(distortion, "rotation")
 
 
 class StackPanel(QScrollArea):
@@ -149,7 +154,7 @@ class StackPanel(QScrollArea):
     def _build_align(self) -> Section:
         section = Section("Align + sky", "align.distortion")
         self.distortion = ComboField(
-            "Distortion", "align.distortion", DISTORTION, DISTORTION_TIPS)
+            "Alignment", "align.distortion", ALIGN_MODELS, ALIGN_MODEL_TIPS)
         section.add(self.distortion)
 
         mask_row = QHBoxLayout()
@@ -356,7 +361,8 @@ class StackPanel(QScrollArea):
         self.gap_amount.set_value(settings.gap_amount)
         self.auto_segment.setChecked(settings.auto_segment)
         self.show_mask.setChecked(settings.show_mask)
-        self.distortion.set_key(settings.distortion)
+        self.distortion.set_key(
+            settings.align_model or _legacy_model(settings.distortion))
         self.noise.setChecked(settings.reduce_dynamic_noise)
         self.unify.setChecked(settings.unify_exposure)
         self.homogenize.setChecked(settings.homogenize_flats)
@@ -400,7 +406,9 @@ class StackPanel(QScrollArea):
             reduce_dynamic_noise=self.noise.isChecked(),
             unify_exposure=self.unify.isChecked(),
             homogenize_flats=self.homogenize.isChecked(),
-            distortion=self.distortion.key() or "off",
+            distortion={"lens": "lens", "complex": "complex"}.get(
+                self.distortion.key() or "", "off"),
+            align_model=self.distortion.key() or "rotation",
             light_pollution=self.lp.key() or "off",
             light_pollution_strength=self.lp_strength.value() / 100.0,
             iaa=self.iaa.isChecked(),

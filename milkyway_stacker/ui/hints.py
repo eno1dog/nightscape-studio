@@ -49,10 +49,11 @@ def collect_hints(
                 "Select best pixels removes satellites, planes and hot pixels. "
                 "Try it with 10+ frames.",
             ))
-        if settings.distortion == "complex":
+        if getattr(settings, "align_model", "") == "complex":
             hints.append(Hint(
                 "tip",
-                "Complex distortion is slower. Use Lens for ordinary wide lenses.",
+                "Complex alignment is slower. Use Rotation + lens for ordinary "
+                "wide lenses.",
             ))
         if mask.is_all() and n_stars >= 2 and settings.method != "freeze":
             hints.append(Hint(

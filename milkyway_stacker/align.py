@@ -33,17 +33,23 @@ from .imageops import to_float
 class Alignment:
     """Maps *reference* pixel coordinates to *source image* pixel coordinates.
 
-    The mapping is ``q = H * D(p)`` where ``D`` is an optional radial
-    distortion term applied in reference coordinates and ``H`` is a
-    homography (similarity transforms are stored as affine homographies).
+    The mapping is ``q = D(H * D^-1(p))``: reference distortion is removed,
+    the frame is transformed in ideal coordinates, and the source distortion
+    is applied.  ``H`` is a homography (similarity transforms are stored as
+    affine homographies; ``kind="rotation"`` stores ``K R K^-1`` with an
+    extra pixel translation).  ``radial_order="distort_first"`` keeps the
+    historical one-sided ``H * D(p)`` order used by the lens fit.
     """
 
     H: np.ndarray = field(default_factory=lambda: np.eye(3, dtype=np.float64))
-    kind: str = "identity"          # identity | similarity | homography
+    kind: str = "identity"          # identity | similarity | homography | rotation
     k1: float = 0.0
     cx: float = 0.0
     cy: float = 0.0
     rn: float = 1.0
+    focal: float = 0.0              # pixel focal length for kind="rotation"
+    rotvec: tuple[float, float, float] = (0.0, 0.0, 0.0)  # radians
+    radial_order: str = "undistort_first"   # or "distort_first" (legacy lens)
     inliers: int = 0
     matches: int = 0
     rms: float = 0.0
@@ -51,17 +57,35 @@ class Alignment:
     note: str = ""
 
     # ------------------------------------------------------------------ maps
+    def _radial(self, x: np.ndarray, y: np.ndarray, inverse: bool):
+        """Apply (or invert) the radial term around ``(cx, cy)``."""
+        dx = x - self.cx
+        dy = y - self.cy
+        rn2 = self.rn * self.rn
+        if inverse:
+            # fixed-point inversion of v = d * (1 + k1 * |d|^2 / rn^2)
+            vx, vy = dx, dy
+            for _ in range(6):
+                r2 = (vx * vx + vy * vy) / rn2
+                f = 1.0 + self.k1 * r2
+                f = np.where(np.abs(f) > 1e-6, f, 1.0)
+                vx, vy = dx / f, dy / f
+            dx, dy = vx, vy
+        else:
+            r2 = (dx * dx + dy * dy) / rn2
+            f = 1.0 + self.k1 * r2
+            dx, dy = dx * f, dy * f
+        return self.cx + dx, self.cy + dy
+
     def map_xy(self, x: np.ndarray, y: np.ndarray):
         x = np.asarray(x, np.float64)
         y = np.asarray(y, np.float64)
-        if self.k1:
-            dx = x - self.cx
-            dy = y - self.cy
-            r2 = (dx * dx + dy * dy) / (self.rn * self.rn)
-            f = 1.0 + self.k1 * r2
-            x = self.cx + dx * f
-            y = self.cy + dy * f
-        if self.kind == "homography":
+        new_order = bool(self.k1) and self.radial_order != "distort_first"
+        if new_order:
+            x, y = self._radial(x, y, inverse=True)
+        elif self.k1:
+            x, y = self._radial(x, y, inverse=False)
+        if self.kind in ("homography", "rotation"):
             den = self.H[2, 0] * x + self.H[2, 1] * y + self.H[2, 2]
             ok = np.abs(den) > 1e-9
             safe = np.where(ok, den, 1.0)
@@ -71,6 +95,8 @@ class Alignment:
             sx = self.H[0, 0] * x + self.H[0, 1] * y + self.H[0, 2]
             sy = self.H[1, 0] * x + self.H[1, 1] * y + self.H[1, 2]
             ok = np.ones_like(sx, bool)
+        if new_order:
+            sx, sy = self._radial(sx, sy, inverse=False)
         return sx, sy, ok
 
     def map_points(self, pts: np.ndarray) -> np.ndarray:
@@ -88,6 +114,9 @@ class Alignment:
             cx=self.cx * f,
             cy=self.cy * f,
             rn=self.rn * f,
+            focal=self.focal * f,
+            rotvec=self.rotvec,
+            radial_order=self.radial_order,
             inliers=self.inliers,
             matches=self.matches,
             rms=self.rms * f,
@@ -100,10 +129,13 @@ class Alignment:
         b = self.H[1, 0]
         scale = math.hypot(a, b)
         rot = math.degrees(math.atan2(b, a))
-        return (
+        text = (
             f"{self.kind}, {self.inliers} stars, RMS {self.rms:.2f}px, "
             f"scale {scale:.4f}, rot {rot:+.2f}°"
         )
+        if self.focal > 0:
+            text += f", f {self.focal:.0f}px"
+        return text
 
 
 def identity_alignment() -> Alignment:
@@ -277,6 +309,136 @@ def _similarity_matrix(a: complex, t: complex) -> np.ndarray:
         [[a.real, -a.imag, t.real], [a.imag, a.real, t.imag], [0, 0, 1]],
         np.float64,
     )
+
+
+def _rodrigues(rx: float, ry: float, rz: float) -> np.ndarray:
+    """Rotation matrix from a rotation vector (radians)."""
+    theta = math.sqrt(rx * rx + ry * ry + rz * rz)
+    if theta < 1e-12:
+        return np.eye(3, dtype=np.float64)
+    kx, ky, kz = rx / theta, ry / theta, rz / theta
+    cross = np.array(
+        [[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], np.float64
+    )
+    return (
+        np.eye(3, dtype=np.float64)
+        + math.sin(theta) * cross
+        + (1.0 - math.cos(theta)) * (cross @ cross)
+    )
+
+
+def _rotation_homography(
+    f: float,
+    rx: float,
+    ry: float,
+    rz: float,
+    cx: float,
+    cy: float,
+    tx: float,
+    ty: float,
+) -> np.ndarray:
+    """``q = pi(K R K^-1 p) + (tx, ty)`` as a single 3x3 matrix."""
+    K = np.array([[f, 0.0, cx], [0.0, f, cy], [0.0, 0.0, 1.0]], np.float64)
+    Kinv = np.array(
+        [[1.0 / f, 0.0, -cx / f], [0.0, 1.0 / f, -cy / f], [0.0, 0.0, 1.0]],
+        np.float64,
+    )
+    T = np.eye(3, dtype=np.float64)
+    T[0, 2] = tx
+    T[1, 2] = ty
+    return T @ (K @ _rodrigues(rx, ry, rz) @ Kinv)
+
+
+def _fit_rotation(
+    P: np.ndarray,
+    Q: np.ndarray,
+    cx: float,
+    cy: float,
+    width: float,
+    diag: float,
+    rz0: float = 0.0,
+    tx0: float = 0.0,
+    ty0: float = 0.0,
+) -> dict | None:
+    """Fit the 5-parameter rotation homography plus a pixel translation.
+
+    The free parameters are ``[log(f), rx, ry, rz, tx, ty]``.  Returns a dict
+    with ``H``, ``focal``, ``rotation`` (degrees), ``rms`` (inlier, pixels),
+    ``inliers`` (boolean mask) and per-point ``residual``.
+    """
+    try:
+        from scipy.optimize import least_squares
+    except Exception:  # pragma: no cover
+        return None
+    P = np.asarray(P, np.float64)
+    Q = np.asarray(Q, np.float64)
+    if len(P) < 4:
+        return None
+    width = max(float(width), 1.0)
+    diag = max(float(diag), 1.0)
+
+    def model(params: np.ndarray):
+        H = _rotation_homography(
+            float(np.exp(params[0])),
+            float(params[1]),
+            float(params[2]),
+            float(params[3]),
+            cx,
+            cy,
+            float(params[4]),
+            float(params[5]),
+        )
+        den = H[2, 0] * P[:, 0] + H[2, 1] * P[:, 1] + H[2, 2]
+        safe = np.where(np.abs(den) > 1e-9, den, 1.0)
+        sx = (H[0, 0] * P[:, 0] + H[0, 1] * P[:, 1] + H[0, 2]) / safe
+        sy = (H[1, 0] * P[:, 0] + H[1, 1] * P[:, 1] + H[1, 2]) / safe
+        return sx, sy, H
+
+    f0 = 1.2 * diag
+
+    def residual(params: np.ndarray) -> np.ndarray:
+        sx, sy, _ = model(params)
+        # A weak prior keeps the focal length at its sensible starting value
+        # when the data cannot constrain it (a pure in-plane rotation).
+        prior = 0.25 * (params[0] - math.log(f0))
+        return np.concatenate([sx - Q[:, 0], sy - Q[:, 1], [prior]])
+
+    angle = math.radians(30.0)
+    lo = np.array(
+        [math.log(0.4 * width), -angle, -angle, -angle, -diag, -diag]
+    )
+    hi = np.array(
+        [math.log(4.0 * width), angle, angle, angle, diag, diag]
+    )
+    x0 = np.array(
+        [math.log(1.2 * diag), 0.0, 0.0, rz0, tx0, ty0], np.float64
+    )
+    x0 = np.clip(x0, lo + 1e-6, hi - 1e-6)
+    try:
+        result = least_squares(
+            residual,
+            x0,
+            bounds=(lo, hi),
+            loss="soft_l1",
+            f_scale=2.0,
+            max_nfev=200,
+        )
+    except Exception:
+        return None
+    sx, sy, H = model(result.x)
+    res = np.hypot(sx - Q[:, 0], sy - Q[:, 1])
+    inliers = res <= 2.0
+    if not np.any(inliers):
+        return None
+    return {
+        "H": H,
+        "focal": float(np.exp(result.x[0])),
+        "rotvec": tuple(float(v) for v in result.x[1:4]),
+        "rotation": math.degrees(float(np.linalg.norm(result.x[1:4]))),
+        "rms": float(np.sqrt(np.mean(res[inliers] ** 2))),
+        "inliers": inliers,
+        "residual": res,
+    }
 
 
 def _ransac_similarity(
@@ -602,8 +764,11 @@ def _radial_from_center(
 
 def _similarity_alignment(a: complex, t: complex, cx: float, cy: float,
                           rn: float, k1: float = 0.0) -> Alignment:
+    # The radial coefficient is fitted as q = H * D(p), so keep that order
+    # internally even though the default map is D * H * D^-1.
     return Alignment(H=_similarity_matrix(a, t), kind="similarity",
-                     k1=k1, cx=cx, cy=cy, rn=rn)
+                     k1=k1, cx=cx, cy=cy, rn=rn,
+                     radial_order="distort_first")
 
 
 # ---------------------------------------------------------------------------
@@ -617,7 +782,12 @@ def estimate_alignment(
     mode: str = "off",
     log=None,
 ) -> Alignment:
-    """Estimate the reference -> image transform from two star lists."""
+    """Estimate the reference -> image transform from two star lists.
+
+    ``mode`` is one of ``off`` (similarity), ``rotation`` (fixed-tripod
+    ``K R K^-1`` homography with a fitted focal length), ``lens`` (similarity
+    plus radial distortion) or ``complex`` (free homography).
+    """
     rh, rw = ref_shape[:2]
     ih, iw = img_shape[:2]
     diag = math.hypot(max(rw, iw), max(rh, ih))
@@ -672,6 +842,12 @@ def estimate_alignment(
     kind = "similarity"
     H = al.H
     k1 = 0.0
+    focal = 0.0
+    rotvec: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    radial_order = "undistort_first"
+    note = ""
+    out_inliers: int | None = None
+    out_matches: int | None = None
     spacing = _nearest_spacing(img_stars)
     gate_wide = max(12.0, min(0.55 * spacing, 0.12 * diag))
 
@@ -738,7 +914,40 @@ def estimate_alignment(
             rms_r = _residual_rms(alr, P4, Q4)
             if k1_best and supp_r >= max(8, int(0.9 * support)):
                 H, k1 = alr.H, k1_best
+                radial_order = "distort_first"
                 support, rms = supp_r, rms_r
+
+    # ---- rotation homography: fixed tripod --------------------------------
+    elif mode == "rotation":
+        Pfit, Qfit = Ps, Qs
+        if len(Pfit) < 6:
+            Pfit, Qfit = _guided_matches(ref_stars, img_stars, al, gate_wide,
+                                         ratio=0.55)
+        fitted = _fit_rotation(
+            Pfit, Qfit, cx, cy, max(rw, iw), diag,
+            rz0=math.atan2(a.imag, a.real), tx0=t.real, ty0=t.imag,
+        )
+        matched = len(Pfit)
+        accepted = False
+        if fitted is not None:
+            f = fitted["focal"]
+            accepted = (
+                0.4 * max(rw, iw) <= f <= 4.0 * max(rw, iw)
+                and fitted["rotation"] <= 30.0
+                and int(fitted["inliers"].sum()) >= max(12, int(0.25 * matched))
+                and fitted["rms"] <= max(2.0, 0.8 * rms)
+            )
+        if accepted:
+            al_rot = Alignment(H=fitted["H"], kind="rotation",
+                               cx=cx, cy=cy, rn=rn, focal=fitted["focal"],
+                               rotvec=fitted["rotvec"])
+            H, kind, focal = fitted["H"], "rotation", fitted["focal"]
+            rotvec = fitted["rotvec"]
+            support = _support(al_rot, ref_stars, img_stars, gate_tight)
+            rms = fitted["rms"]
+            out_matches = int(matched)
+        else:
+            note = "rotation model rejected; similarity fallback"
 
     # ---- sanity checks ------------------------------------------------------
     scale = math.hypot(H[0, 0], H[1, 0])
@@ -757,10 +966,16 @@ def estimate_alignment(
             note=f"only {support} stars matched (need {required})",
         )
 
+    if out_inliers is None:
+        out_inliers = int(support)
+    if out_matches is None:
+        out_matches = int(pairs)
     return Alignment(
         H=H, kind=kind, k1=k1,
-        cx=cx, cy=cy, rn=rn,
-        inliers=int(support), matches=int(pairs), rms=rms, success=True,
+        cx=cx, cy=cy, rn=rn, focal=focal, rotvec=rotvec,
+        radial_order=radial_order,
+        inliers=out_inliers, matches=out_matches, rms=rms,
+        success=True, note=note,
     )
 
 

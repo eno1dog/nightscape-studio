@@ -162,11 +162,13 @@ HELP: dict[str, HelpTopic] = {
         "works well.",
     ),
     "align.distortion": HelpTopic(
-        "Lens distortion",
+        "Alignment",
         "The geometric model used to match frames.",
-        "Off handles rotation, scale and shift. Lens adds a radial correction for "
-        "ordinary wide lenses. Complex solves a full projective warp for ultra-wide "
-        "or strongly distorted lenses; it needs more stars and is slower.",
+        "Rotation is the correct model for a fixed tripod: the sky rotates about "
+        "the lens axis, so it stays sharp to the corners. Similarity handles "
+        "rotation, scale and shift only. Rotation + lens adds radial distortion "
+        "for very wide lenses. Complex solves a full projective warp for irregular "
+        "lenses; it needs more stars and is slower.",
     ),
     "align.sky_region": HelpTopic(
         "Sky region",

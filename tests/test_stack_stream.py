@@ -1,0 +1,138 @@
+"""Streaming select stack: trail rejection, validity and stats.
+
+Run with:  .venv/bin/python tests/test_stack_stream.py
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import cv2
+
+from milkyway_stacker.align import Alignment
+from milkyway_stacker.config import StackSettings
+from milkyway_stacker.stack import stack_images
+
+H, W = 120, 160
+N = 12
+TRAIL = (118.0, 60.0)          # (x, y) in reference coordinates
+TRAIL_FRAME = 6
+
+
+def to_u16(img: np.ndarray) -> np.ndarray:
+    return np.clip(img * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
+
+
+def stamp(img: np.ndarray, cx: float, cy: float, value: float,
+          sigma: float = 1.3) -> None:
+    r = int(math.ceil(3.0 * sigma))
+    x0, x1 = max(0, int(cx) - r), min(W, int(cx) + r + 1)
+    y0, y1 = max(0, int(cy) - r), min(H, int(cy) + r + 1)
+    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+    g = np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * sigma * sigma))
+    img[y0:y1, x0:x1] += (value * g)[..., None] * np.array(
+        [1.0, 0.92, 0.85], np.float32)
+
+
+def make_base() -> np.ndarray:
+    rng = np.random.default_rng(11)
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    band = np.exp(-((yy - 0.62 * H) ** 2) / (2.0 * (0.18 * H) ** 2))
+    lum = 0.018 + 0.02 * band
+    img = np.repeat(lum[..., None], 3, axis=2).astype(np.float32)
+    for _ in range(45):
+        x = rng.uniform(10, W - 10)
+        y = rng.uniform(10, H - 10)
+        if math.hypot(x - TRAIL[0], y - TRAIL[1]) < 12.0:
+            continue
+        stamp(img, x, y, rng.uniform(0.04, 0.45) ** 1.6,
+              sigma=rng.uniform(0.8, 1.5))
+    return img
+
+
+def make_frames() -> tuple[list[np.ndarray], list[Alignment]]:
+    base = make_base()
+    rng = np.random.default_rng(23)
+    frames: list[np.ndarray] = []
+    transforms: list[Alignment] = []
+    for i in range(N):
+        scene = base.copy()
+        if i == TRAIL_FRAME:
+            stamp(scene, TRAIL[0], TRAIL[1], 0.95, sigma=1.4)
+        d = (i % 3) - 1                       # small translation: -1, 0, +1
+        M = np.array([[1.0, 0.0, d], [0.0, 1.0, d]], np.float32)
+        src = cv2.warpAffine(scene, M, (W, H), flags=cv2.INTER_LINEAR,
+                             borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        src = src + rng.normal(0, 0.006, src.shape).astype(np.float32)
+        src[20, 24] = 0.95                    # fixed sensor hot pixel
+        frames.append(to_u16(np.clip(src, 0.0, 1.0)))
+        Hm = np.array([[1.0, 0.0, d], [0.0, 1.0, d], [0.0, 0.0, 1.0]],
+                      np.float64)
+        transforms.append(Alignment(H=Hm, kind="similarity"))
+    return frames, transforms
+
+
+def test_select():
+    frames, transforms = make_frames()
+    alpha = np.ones((H, W), np.float32)
+    settings = StackSettings(method="select", auto_brightness=False, hdr=False)
+    out, valid, stats = stack_images(
+        frames, transforms, settings, alpha, log=None)
+
+    assert out.shape == (H, W, 3), out.shape
+    assert out.dtype == np.float32, out.dtype
+    assert np.isfinite(out).all(), "non-finite output"
+    assert out.min() >= 0.0 and out.max() <= 1.0, (out.min(), out.max())
+    assert valid.mean() > 0.95, float(valid.mean())
+
+    assert stats["method"] == "select", stats
+    assert stats.get("streaming") is True, stats
+    assert stats["frames"] == N
+    assert stats["groups"] in (5, 7)
+    assert 0.0 <= stats["rejected_fraction"] <= 1.0
+    assert stats["rejected_fraction"] > 0.0, "nothing was rejected"
+    assert abs(stats["valid_fraction"] - float(valid.mean())) < 1e-6
+
+    # The trail must be gone: centre within a few local sigma of its neighbours.
+    tx, ty = int(TRAIL[0]), int(TRAIL[1])
+    patch = out[ty - 4:ty + 5, tx - 4:tx + 5].reshape(-1, 3)
+    keep = np.ones(len(patch), bool)
+    keep[4 * 9 + 4] = False                  # drop the centre pixel itself
+    neigh = patch[keep]
+    med = np.median(neigh, axis=0)
+    local_sigma = 1.4826 * np.median(np.abs(neigh - med), axis=0) + 1e-4
+    err = np.abs(out[ty, tx] - med)
+    print("trail centre", np.round(out[ty, tx], 4),
+          "neighbours", np.round(med, 4),
+          "err/sigma", np.round(err / local_sigma, 2))
+    assert err.max() < max(3.0 * float(local_sigma.max()), 0.02), (
+        out[ty, tx], med, local_sigma)
+    assert float(out[ty, tx].max()) < 0.15, "trail is still visible"
+
+
+def test_freeze_smoke():
+    frames, transforms = make_frames()
+    yy = np.arange(H, dtype=np.float32)[:, None]
+    alpha = np.clip((0.55 * H - yy) / (0.12 * H), 0.0, 1.0)
+    alpha = np.broadcast_to(alpha, (H, W)).astype(np.float32)
+    settings = StackSettings(method="freeze", auto_brightness=False, hdr=False)
+    out, valid, stats = stack_images(frames, transforms, settings, alpha)
+    assert out.shape == (H, W, 3) and np.isfinite(out).all()
+    assert stats["method"] == "freeze"
+    assert stats.get("streaming") is True
+
+
+def main():
+    test_select()
+    test_freeze_smoke()
+    print("\nALL STREAMING STACK TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

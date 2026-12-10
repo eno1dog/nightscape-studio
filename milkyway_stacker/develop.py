@@ -40,23 +40,30 @@ from .config import Adjustments, DevelopSettings
 from .imageops import (
     gaussian_blur,
     luma,
+    mtf_stretch,
     resize,
     resize_to_max,
     smoothstep,
+    target_midtone,
 )
 
 __all__ = [
     "PRESETS",
     "apply_crop",
+    "auto_stretch_linear",
     "curve_lut",
     "histogram",
     "neutralize_sky",
+    "neutralize_sky_image",
     "pick_neutral",
     "preset_settings",
+    "remove_green",
     "render_develop",
     "render_preview",
+    "repair_star_cores",
     "srgb_decode",
     "srgb_encode",
+    "subtract_background",
 ]
 
 _EPS = 1e-6
@@ -276,6 +283,338 @@ def _linear_stage(img: np.ndarray, adj: Adjustments) -> np.ndarray:
     ev = float(np.clip(adj.exposure, -5.0, 5.0))
     factor = float(2.0 ** ev)
     return np.clip(img * (gains * factor)[None, None, :], 0.0, 1.0)
+
+
+# ------------------------------------------------------- linear pre-processing
+def _poly_design(x: np.ndarray, y: np.ndarray, degree: int) -> np.ndarray:
+    """2-D polynomial design matrix for terms with ``i + j <= degree``."""
+    columns = []
+    for total in range(int(max(0, degree)) + 1):
+        for power_x in range(total + 1):
+            power_y = total - power_x
+            columns.append(np.power(x, power_x) * np.power(y, power_y))
+    return np.stack(columns, axis=1).astype(np.float64)
+
+
+def subtract_background(
+    img: np.ndarray,
+    sky_alpha: np.ndarray | None = None,
+    degree: int = 2,
+    strength: float = 1.0,
+    block: int = 64,
+) -> np.ndarray:
+    """Fit and subtract a smooth per-channel sky background.
+
+    Block 20th percentiles are measured on a downsampled copy (bright-star
+    blocks and non-sky blocks are rejected), a 2-D polynomial of ``degree`` is
+    fitted per channel, and the coarse surface is upsampled and subtracted.
+    A 1e-3 pedestal is added back so the data does not sit on zero.
+    """
+    rgb = _as_rgb(img)
+    height, width = rgb.shape[:2]
+    gain = float(strength)
+    if height < 8 or width < 8 or gain <= 0.0:
+        return rgb.astype(np.float32, copy=True)
+
+    alpha = _align_mask(sky_alpha, (height, width), smooth=True)
+
+    fit_dim = 1200
+    scale = min(1.0, fit_dim / float(max(height, width)))
+    if scale < 1.0:
+        small_w = max(8, int(round(width * scale)))
+        small_h = max(8, int(round(height * scale)))
+        small = resize(rgb, small_w, small_h, area=True)
+        small_alpha = (
+            resize(alpha, small_w, small_h, area=True)
+            if alpha is not None
+            else None
+        )
+    else:
+        small = rgb
+        small_alpha = alpha
+    small_h, small_w = small.shape[:2]
+
+    degree = int(max(0, degree))
+    terms = (degree + 1) * (degree + 2) // 2
+    b = int(max(8, min(int(block), min(small_w, small_h))))
+    while b > 8 and (small_h // b) * (small_w // b) < terms * 3:
+        b = max(8, b // 2)
+    grid_h = max(1, small_h // b)
+    grid_w = max(1, small_w // b)
+    if grid_h * grid_w < terms + 1:
+        return rgb.astype(np.float32, copy=True)
+
+    crop = small[: grid_h * b, : grid_w * b]
+    blocks = (
+        crop.reshape(grid_h, b, grid_w, b, 3)
+        .transpose(0, 2, 1, 3, 4)
+        .reshape(grid_h * grid_w, b * b, 3)
+    )
+    block_light = luma(blocks)
+    p20 = np.percentile(blocks, 20.0, axis=1).astype(np.float32)
+    p95 = np.percentile(block_light, 95.0, axis=1)
+    block_max = np.max(block_light, axis=1)
+
+    if small_alpha is not None:
+        alpha_blocks = (
+            small_alpha[: grid_h * b, : grid_w * b]
+            .reshape(grid_h, b, grid_w, b)
+            .transpose(0, 2, 1, 3)
+            .reshape(grid_h * grid_w, b * b)
+            .mean(axis=1)
+        )
+        valid = alpha_blocks > 0.5
+    else:
+        valid = np.ones(grid_h * grid_w, dtype=bool)
+
+    if int(np.count_nonzero(valid)) < terms + 1:
+        return rgb.astype(np.float32, copy=True)
+
+    p20_light = (
+        p20[:, 0] * _LUMA_WEIGHTS[0]
+        + p20[:, 1] * _LUMA_WEIGHTS[1]
+        + p20[:, 2] * _LUMA_WEIGHTS[2]
+    )
+    sky_level = float(np.median(p20_light[valid]))
+    bright_limit = max(0.10, 6.0 * max(sky_level, 1e-5))
+    quiet = valid & (p95 <= bright_limit) & (block_max < 0.9)
+    if int(np.count_nonzero(quiet)) < terms + 1:
+        quiet = valid
+    if int(np.count_nonzero(quiet)) < terms + 1:
+        return rgb.astype(np.float32, copy=True)
+
+    xs = (np.arange(grid_w, dtype=np.float64) + 0.5) / grid_w * 2.0 - 1.0
+    ys = (np.arange(grid_h, dtype=np.float64) + 0.5) / grid_h * 2.0 - 1.0
+    mesh_x, mesh_y = np.meshgrid(xs, ys)
+    design = _poly_design(mesh_x.reshape(-1), mesh_y.reshape(-1), degree)
+    fit_design = design[quiet]
+
+    surface = np.empty((grid_h * grid_w, 3), dtype=np.float64)
+    for channel in range(3):
+        values = p20[quiet, channel].astype(np.float64)
+        keep = np.ones(values.shape, dtype=bool)
+        coef = np.linalg.lstsq(fit_design, values, rcond=None)[0]
+        for _ in range(3):
+            residual = values - fit_design @ coef
+            centre = float(np.median(residual))
+            mad = float(np.median(np.abs(residual - centre)))
+            if mad <= 1e-9:
+                break
+            keep = np.abs(residual - centre) <= 2.5 * 1.4826 * mad
+            if int(np.count_nonzero(keep)) < terms + 1:
+                break
+            coef = np.linalg.lstsq(
+                fit_design[keep], values[keep], rcond=None
+            )[0]
+        surface[:, channel] = design @ coef
+
+    coarse = np.maximum(surface.reshape(grid_h, grid_w, 3), 0.0).astype(
+        np.float32
+    )
+    background = resize(coarse, width, height, area=False)
+    out = rgb - gain * background + 1e-3
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def _sky_pixels(
+    img: np.ndarray, alpha: np.ndarray | None
+) -> np.ndarray | None:
+    if alpha is None:
+        return img.reshape(-1, 3)
+    selected = alpha > 0.5
+    if not np.any(selected):
+        return None
+    return img[selected]
+
+
+def neutralize_sky_image(
+    img: np.ndarray,
+    sky_alpha: np.ndarray | None = None,
+    target: tuple[float, float, float] = (0.95, 1.00, 1.08),
+    clamp: tuple[float, float] = (0.85, 1.30),
+) -> np.ndarray:
+    """Neutralise the linear sky background with per-channel gains.
+
+    Pixels are restricted to the sky mask and to the 10th-60th luminance
+    percentile band, then 2.5-sigma clipped before the medians are measured.
+    Gains are normalised so green is exactly 1, clamped, and multiplied into
+    the image.  ``target`` describes the desired sky ratios (green = 1).
+    """
+    rgb = _as_rgb(img)
+    if rgb.size == 0:
+        return rgb.astype(np.float32, copy=True)
+    height, width = rgb.shape[:2]
+    alpha = _align_mask(sky_alpha, (height, width), smooth=True)
+    pixels = _sky_pixels(rgb, alpha)
+    if pixels is None or pixels.shape[0] < 4:
+        return rgb.astype(np.float32, copy=True)
+
+    light = (
+        pixels[:, 0] * _LUMA_WEIGHTS[0]
+        + pixels[:, 1] * _LUMA_WEIGHTS[1]
+        + pixels[:, 2] * _LUMA_WEIGHTS[2]
+    )
+    low, high = np.percentile(light, [10.0, 60.0])
+    band = (light >= low) & (light <= high)
+    if int(np.count_nonzero(band)) >= 8:
+        pixels = pixels[band]
+        light = light[band]
+
+    keep = np.ones(pixels.shape[0], dtype=bool)
+    for _ in range(3):
+        values = light[keep]
+        if values.size < 8:
+            break
+        centre = float(np.median(values))
+        mad = float(np.median(np.abs(values - centre)))
+        if mad <= 1e-9:
+            break
+        within = np.abs(light - centre) <= 2.5 * 1.4826 * mad
+        if int(np.count_nonzero(within)) < 8:
+            break
+        keep = within
+    pixels = pixels[keep]
+    if pixels.shape[0] < 4:
+        return rgb.astype(np.float32, copy=True)
+
+    medians = np.median(pixels, axis=0).astype(np.float64)
+    if not np.all(np.isfinite(medians)) or np.any(medians <= _EPS):
+        return rgb.astype(np.float32, copy=True)
+
+    wanted = np.asarray(target, dtype=np.float64).reshape(-1)
+    if wanted.size < 3 or not np.all(np.isfinite(wanted)):
+        wanted = np.ones(3, dtype=np.float64)
+    wanted = np.maximum(wanted[:3], _EPS)
+    if wanted[1] <= _EPS:
+        wanted = np.ones(3, dtype=np.float64)
+
+    gains = (medians[1] / medians) * (wanted / wanted[1])
+    gains[1] = 1.0
+    lo, hi = sorted((float(clamp[0]), float(clamp[1])))
+    lo = max(lo, 1e-3)
+    hi = max(hi, lo)
+    gains = np.clip(gains, lo, hi)
+    gains[1] = 1.0
+
+    out = rgb * gains[None, None, :].astype(np.float32)
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def remove_green(
+    img: np.ndarray,
+    sky_alpha: np.ndarray | None = None,
+    amount: float = 0.7,
+) -> np.ndarray:
+    """Average-neutral SCNR on sky-masked pixels (``G' = G - a*max(0, G-(R+B)/2))``."""
+    rgb = _as_rgb(img)
+    height, width = rgb.shape[:2]
+    alpha = _align_mask(sky_alpha, (height, width), smooth=True)
+    if alpha is None:
+        mask = np.ones((height, width), dtype=bool)
+    else:
+        mask = alpha > 0.5
+    if not np.any(mask):
+        return rgb.astype(np.float32, copy=True)
+
+    strength = float(np.clip(amount, 0.0, 1.0))
+    if strength <= 0.0:
+        return rgb.astype(np.float32, copy=True)
+
+    red = rgb[..., 0]
+    green = rgb[..., 1]
+    blue = rgb[..., 2]
+    excess = np.maximum(0.0, green - 0.5 * (red + blue))
+    corrected = green - strength * excess
+    out = rgb.copy()
+    out[..., 1] = np.where(mask, corrected, green).astype(np.float32)
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def repair_star_cores(img: np.ndarray, threshold: float = 0.98) -> np.ndarray:
+    """Neutralise saturated cores and lift green-starved core pixels."""
+    rgb = _as_rgb(img)
+    limit = float(np.clip(threshold, 0.0, 1.0))
+    red = rgb[..., 0]
+    green = rgb[..., 1]
+    blue = rgb[..., 2]
+
+    minimum = np.minimum(np.minimum(red, green), blue)
+    neutral = minimum > limit
+    if np.any(neutral):
+        mean = ((red + green + blue) / 3.0).astype(np.float32)
+        rgb[neutral] = mean[neutral][:, None]
+
+    min_rb = np.minimum(red, blue)
+    lift = (
+        (green < min_rb - 0.15)
+        & (red > 0.7)
+        & (green > 0.7)
+        & (blue > 0.7)
+    )
+    if np.any(lift):
+        rgb[..., 1] = np.where(lift, min_rb, rgb[..., 1])
+    return np.clip(rgb, 0.0, 1.0).astype(np.float32)
+
+
+def auto_stretch_linear(
+    img: np.ndarray,
+    sky_alpha: np.ndarray | None = None,
+    target: float = 0.10,
+) -> np.ndarray:
+    """Display-encode a still's linear data with one measured MTF stretch.
+
+    Shadows/highlights are the 0.5th/99.9th percentiles of sky luminance and
+    the MTF midtone places the 20th-percentile sky level at ``target`` in the
+    final sRGB display.  A soft highlight rolloff protects star cores.
+    """
+    rgb = _as_rgb(img)
+    if rgb.size == 0:
+        return rgb.astype(np.float32, copy=True)
+    height, width = rgb.shape[:2]
+    alpha = _align_mask(sky_alpha, (height, width), smooth=True)
+
+    sample = rgb[
+        :: max(1, height // 256), :: max(1, width // 256)
+    ]
+    values = luma(sample).reshape(-1)
+    if alpha is not None:
+        sample_alpha = alpha[
+            :: max(1, height // 256), :: max(1, width // 256)
+        ].reshape(-1)
+        masked = values[sample_alpha > 0.5]
+        if masked.size >= 16:
+            values = masked
+    values = values[np.isfinite(values)]
+    if values.size < 16:
+        return srgb_encode(rgb)
+
+    shadows, highlights = np.percentile(values, [0.5, 99.9])
+    if highlights <= shadows + 1e-6:
+        return srgb_encode(rgb)
+    sky = float(np.percentile(values, 20.0))
+    sky_norm = (sky - shadows) / (highlights - shadows)
+
+    display_target = float(np.clip(target, 1e-3, 1.0 - 1e-3))
+    if display_target <= 0.04045:
+        linear_target = display_target / 12.92
+    else:
+        linear_target = float(
+            np.power((display_target + 0.055) / 1.055, 2.4)
+        )
+    midtone = target_midtone(float(sky_norm), linear_target)
+    stretched = mtf_stretch(rgb, shadows, highlights, midtone)
+    stretched = _soft_rolloff(stretched)
+    return srgb_encode(np.clip(stretched, 0.0, 1.0))
+
+
+def _soft_rolloff(x: np.ndarray, knee: float = 0.75, amount: float = 0.30) -> np.ndarray:
+    arr = np.clip(np.asarray(x, dtype=np.float32), 0.0, 1.0)
+    knee = float(np.clip(knee, 0.0, 0.999))
+    t = np.clip((arr - knee) / max(1e-6, 1.0 - knee), 0.0, 1.0)
+    smooth = t * t * (3.0 - 2.0 * t)
+    return np.clip(arr - amount * smooth * (arr - knee), 0.0, 1.0).astype(
+        np.float32
+    )
 
 
 def _levels(x: np.ndarray, adj: Adjustments) -> np.ndarray:
@@ -504,6 +843,11 @@ def render_develop(
     sky_alpha: np.ndarray | None = None,
     valid: np.ndarray | None = None,
     max_dim: int | None = None,
+    *,
+    background: bool = False,
+    neutralize: bool = False,
+    scnr: bool = False,
+    repair_cores: bool = False,
 ) -> np.ndarray:
     """Render a linear image through the non-destructive develop pipeline.
 
@@ -520,6 +864,9 @@ def render_develop(
     max_dim:
         If given, the input is downscaled so its longest side is ``max_dim``.
         The reduced-size image is returned.
+    background, neutralize, scnr, repair_cores:
+        Optional linear pre-processing steps, run in that order before the
+        white-balance/exposure stage and the sRGB encode.  All default off.
     """
     img = _as_rgb(linear)
     if max_dim is not None:
@@ -538,6 +885,17 @@ def render_develop(
 
     if settings.auto_stretch:
         img = _auto_stretch(img, valid_bool)
+
+    # Optional linear pre-processing: background, sky neutralisation, SCNR and
+    # star-core repair.  They must run before exposure/WB and the sRGB encode.
+    if background:
+        img = subtract_background(img, alpha)
+    if neutralize:
+        img = neutralize_sky_image(img, alpha)
+    if scnr:
+        img = remove_green(img, alpha)
+    if repair_cores:
+        img = repair_star_cores(img)
 
     # Linear stage: white balance + exposure.
     img = _linear_stage(img, settings.whole)
@@ -578,10 +936,17 @@ def render_preview(
     sky_alpha: np.ndarray | None = None,
     valid: np.ndarray | None = None,
     max_dim: int = 1800,
+    *,
+    background: bool = False,
+    neutralize: bool = False,
+    scnr: bool = False,
+    repair_cores: bool = False,
 ) -> np.ndarray:
     """Render an 8-bit sRGB preview."""
     display = render_develop(
-        linear, settings, sky_alpha=sky_alpha, valid=valid, max_dim=max_dim
+        linear, settings, sky_alpha=sky_alpha, valid=valid, max_dim=max_dim,
+        background=background, neutralize=neutralize, scnr=scnr,
+        repair_cores=repair_cores,
     )
     return (np.clip(display, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
 
@@ -669,9 +1034,21 @@ def _gains_from_pixels(pixels: np.ndarray) -> tuple[float, float, float]:
 
 
 def neutralize_sky(
-    linear: np.ndarray, sky_alpha: np.ndarray | None = None
-) -> tuple[float, float, float]:
-    """Return WB gains that make the sky background neutral."""
+    linear: np.ndarray,
+    sky_alpha: np.ndarray | None = None,
+    target: tuple[float, float, float] | None = None,
+    clamp: tuple[float, float] = (0.85, 1.30),
+) -> tuple[float, float, float] | np.ndarray:
+    """Neutralise the sky background.
+
+    The legacy two-argument call returns white-balance gains
+    ``(r, g, b)`` exactly as before.  Passing a ``target`` tuple selects the
+    newer image-returning neutralisation (see :func:`neutralize_sky_image`).
+    """
+    if target is not None:
+        return neutralize_sky_image(
+            linear, sky_alpha, target=target, clamp=clamp
+        )
     img = _as_rgb(linear)
     h, w = img.shape[:2]
     alpha = _align_mask(sky_alpha, (h, w), smooth=True)

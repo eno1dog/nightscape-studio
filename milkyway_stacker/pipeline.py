@@ -30,6 +30,7 @@ from .imageops import (
 )
 from .mask import SkyMask
 from .output import save_result
+from .quality import screen_detections, summarize as summarize_quality
 from .rawio import ImageLoadError, decode_image
 from .segmentation import auto_sky_alpha
 from .stack import align_only_export, stack_images
@@ -253,6 +254,27 @@ def _load_arrays(
     ), alpha
 
 
+def _detection_alpha(alpha: np.ndarray | None) -> np.ndarray | None:
+    """Erode the sky mask so foreground edges are not mistaken for stars."""
+    if alpha is None or np.all(alpha > 0.999):
+        return alpha
+    try:
+        import cv2
+        kernel = np.ones((7, 7), np.uint8)
+        eroded = cv2.erode(alpha.astype(np.float32), kernel, iterations=1)
+        return np.clip(eroded, 0.0, 1.0)
+    except Exception:
+        return alpha
+
+
+def _align_mode(settings: StackSettings) -> str:
+    """Map the user-facing alignment model onto ``estimate_alignment`` modes."""
+    model = getattr(settings, "align_model", "") or ""
+    if model in ("", "similarity"):
+        return "off"
+    return model
+
+
 def _align_arrays(
     arrays: list[np.ndarray],
     alpha: np.ndarray,
@@ -264,16 +286,59 @@ def _align_arrays(
     cancel: CancelFn,
 ):
     n = len(arrays)
-    max_dim = 1200 if preview else 2200
+    max_dim = 1200 if preview else int(getattr(settings, "max_detect_dim", 3000))
+    max_stars = 400 if preview else 600
     transforms: list[Alignment | None] = [None] * n
 
     if settings.mode == "trails" and not settings.trail_align:
         transforms = [identity_alignment() for _ in range(n)]
-        return transforms, list(range(n)), [], []
+        return transforms, list(range(n)), [], [], [], base
 
     h, w = arrays[0].shape[:2]
-    progress(0.36, "Detecting stars in the base image…")
-    base_stars = detect_stars(arrays[base], alpha, max_stars=400, max_dim=max_dim)
+    spots_alpha = _detection_alpha(alpha)
+
+    progress(0.36, "Finding stars…")
+    detections: list[np.ndarray] = [np.zeros((0, 3), np.float32) for _ in range(n)]
+    for i in range(n):
+        _check(cancel)
+        detections[i] = detect_stars(
+            arrays[i], spots_alpha, max_stars=max_stars, max_dim=max_dim
+        )
+        progress(0.36 + 0.10 * (i + 1) / n, f"Finding stars {i + 1}/{n}")
+
+    quality: list = []
+    usable = list(range(n))
+    if getattr(settings, "quality_screen", True):
+        usable, quality = screen_detections(detections, base)
+        info = summarize_quality(quality)
+        if info["skipped"]:
+            log(
+                f"Skipped {info['skipped']} of {n} frames: "
+                + "; ".join(info["skipped_reasons"][:3])
+            )
+        if info["warned"]:
+            log(f"Kept {info['warned']} marginal frames (thin cloud or haze).")
+
+    # The reference must itself be a usable frame.  If screening rejected the
+    # middle frame, fall back to the frame with the most detections.
+    if base not in usable or len(detections[base]) < 6:
+        if not usable:
+            raise PipelineError(
+                "No frames passed the quality check.\n\n"
+                "Every frame had too few stars or its stars were too dim. Turn "
+                "off frame screening in Align + sky, or check that these are "
+                "night-sky frames."
+            )
+        counts = {i: len(detections[i]) for i in usable}
+        new_base = max(usable, key=lambda i: counts[i])
+        if new_base != base:
+            log(
+                f"Frame {base + 1} was not the best reference; "
+                f"using frame {new_base + 1} instead."
+            )
+        base = new_base
+
+    base_stars = detections[base]
     log(f"Detected {len(base_stars)} stars in the base image.")
     if len(base_stars) < 6:
         raise PipelineError(
@@ -285,50 +350,66 @@ def _align_arrays(
             "• Make sure the base image is a star frame, not a dark/flat."
         )
 
+    mode = _align_mode(settings)
     ok: list[int] = [base]
-    failed: list[int] = []
+    failed: list[int] = [i for i in range(n) if i not in usable]
     transforms[base] = identity_alignment()
+    done = len(failed)
 
-    for i in range(n):
+    for i in usable:
         _check(cancel)
         if i == base:
             continue
         try:
-            stars = detect_stars(arrays[i], alpha, max_stars=400, max_dim=max_dim)
             al = estimate_alignment(
-                base_stars, stars, (h, w), arrays[i].shape[:2],
-                mode=settings.distortion,
+                base_stars, detections[i], (h, w), arrays[i].shape[:2], mode=mode
             )
         except Exception as exc:  # keep going, report the frame
             al = Alignment(success=False, note=str(exc))
-        if al.success and al.inliers >= 6:
+        if al.success and al.inliers >= 6 and (preview or al.rms <= 6.0):
             transforms[i] = al
             ok.append(i)
             log(f"Frame {i + 1}: {al.summary()}")
         else:
             failed.append(i)
-            log(
-                f"Frame {i + 1}: could not align ({al.note or 'too few matches'}) "
-                "— skipped."
-            )
-        progress(0.36 + 0.20 * (len(ok) + len(failed)) / max(1, n - 1),
-                 f"Aligning frame {len(ok) + len(failed)}/{n - 1}")
+            reason = al.note or "too few matched stars"
+            if al.success and al.rms > 6.0:
+                reason = f"alignment residual {al.rms:.1f} px is too high"
+            log(f"Frame {i + 1}: could not align ({reason}) — skipped.")
+        done += 1
+        progress(0.46 + 0.10 * done / max(1, n), f"Aligning frame {done}/{n}")
 
     ok = sorted(set(ok))
     if not ok:
-        raise PipelineError("No frames could be aligned.")
+        raise PipelineError(
+            "No frames could be aligned.\n\n"
+            "Try a larger Sky region, or switch Distortion to Complex if the "
+            "lens is very wide."
+        )
     if failed:
         log(
-            f"{len(failed)} of {n} frames could not be aligned and were skipped. "
-            "Try a larger sky mask or exclude foreground-heavy frames."
+            f"{len(failed)} of {n} frames were skipped (quality or alignment). "
+            "A larger sky mask usually helps."
         )
-    return transforms, ok, failed, base_stars
+    return transforms, ok, failed, base_stars, quality, base
 
 
 def _map_progress(progress: ProgressFn, base: float, span: float) -> ProgressFn:
     def fn(frac: float, msg: str):
         progress(base + span * max(0.0, min(1.0, frac)), msg)
     return fn
+
+
+def _preview(image: np.ndarray, still_input: bool) -> np.ndarray:
+    """Render a display preview, using the measured still-frame stretch."""
+    try:
+        return preview_from_linear(
+            image, max_dim=1400, stretch=True, still=still_input
+        )
+    except TypeError:  # older imageops without the still flag
+        return preview_from_linear(
+            image, max_dim=1400, stretch=not still_input
+        )
 
 
 def _derive_timelapse_path(path: str, index: int, settings: StackSettings) -> str:
@@ -382,7 +463,10 @@ def run_job(
             log("Tone mapping skipped for already-developed still frames.")
 
         # -------------------------------------------------------- segmentation
-        if settings.auto_segment and job.mask.is_all() and settings.mode == "trails":
+        need_ground = settings.method == "freeze" and settings.mode == "stars"
+        if settings.auto_segment and job.mask.is_all() and (
+            settings.mode == "trails" or need_ground
+        ):
             progress(0.32, "Separating sky and foreground…")
             alpha = auto_sky_alpha(
                 arrays, job.mask,
@@ -408,7 +492,7 @@ def run_job(
                 log("The painted streak region did not need correction.")
 
         progress(0.36, "Preparing alignment…")
-        transforms, ok_idx, failed_idx, _base_stars = _align_arrays(
+        transforms, ok_idx, failed_idx, _base_stars, quality, base = _align_arrays(
             arrays, alpha, base, settings, job.preview, progress, log, cancel
         )
 
@@ -432,9 +516,7 @@ def run_job(
                 cancel=cancel,
             )
             log(f"Wrote {len(paths)} aligned linear TIFF frames to {out_dir}")
-            prev = preview_from_linear(
-                to_float(arrays[base]), max_dim=1400, stretch=not still_input
-            )
+            prev = _preview(to_float(arrays[base]), still_input)
             stats = {
                 "frames_total": n_total,
                 "frames_used": len(ok_idx),
@@ -486,7 +568,7 @@ def run_job(
                     )
                     out = apply_enhancements(out, valid, alpha, tone_settings, log=None)
                     path = _derive_timelapse_path(job.output_path, g + 1, settings)
-                    save_result(out, path, settings)
+                    save_result(out, path, settings, still=still_input)
                     out_paths.append(path)
                     last_out = out
                     log(f"Time-lapse frame {g + 1}/{groups} → {os.path.basename(path)}")
@@ -534,7 +616,8 @@ def run_job(
                 out_paths = []
                 if not job.preview:
                     if job.output_path:
-                        path = save_result(out, job.output_path, settings)
+                        path = save_result(
+                            out, job.output_path, settings, still=still_input)
                         out_paths = [path]
                         log(f"Saved {path}")
                     elif not job.keep_image:
@@ -543,8 +626,7 @@ def run_job(
         except InterruptedError as exc:
             raise CancelledError(str(exc)) from exc
 
-        preview = preview_from_linear(
-            image, max_dim=1400, stretch=not still_input)
+        preview = _preview(image, still_input)
         sky_alpha = alpha
         if sky_alpha is not None and sky_alpha.shape[:2] != image.shape[:2]:
             sky_alpha = resize(sky_alpha, image.shape[1], image.shape[0])
@@ -558,6 +640,8 @@ def run_job(
             "elapsed": time.time() - started,
             "preview": job.preview,
             "source": "still" if still_input else "raw",
+            "align_model": getattr(settings, "align_model", ""),
+            "quality": summarize_quality(quality) if quality else {},
         }
         progress(1.0, "Done.")
         return StackResult(

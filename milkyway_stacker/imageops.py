@@ -97,13 +97,129 @@ def resize_to_max(arr: np.ndarray, max_dim: int, area: bool = True) -> tuple[np.
     return resize(arr, int(round(w * scale)), int(round(h * scale)), area=area), scale
 
 
+# --------------------------------------------------------------- tone curves
+def mtf_stretch(
+    x: np.ndarray,
+    shadows: float = 0.0,
+    highlights: float = 1.0,
+    midtone: float = 0.5,
+) -> np.ndarray:
+    """PixInsight/Siril midtone-transfer-function stretch.
+
+    ``x`` is normalised to ``(x - shadows) / (highlights - shadows)`` and
+    clipped to ``0..1`` before the MTF
+
+        y = ((m - 1) * x) / ((2m - 1) * x - m)
+
+    is applied.  Values below the shadows point stay black; the branch near
+    ``x == 0`` is handled explicitly so the division never produces NaNs.
+    """
+    arr = np.asarray(x, dtype=np.float32)
+    low = float(shadows)
+    high = float(highlights)
+    if not np.isfinite(low):
+        low = 0.0
+    if not np.isfinite(high):
+        high = 1.0
+    span = high - low
+    if span <= 1e-8:
+        return np.clip(np.nan_to_num(arr, nan=0.0), 0.0, 1.0).astype(np.float32)
+
+    norm = np.clip((arr - low) / span, 0.0, 1.0)
+    m = float(np.clip(midtone, 1e-4, 1.0 - 1e-4))
+    numerator = (m - 1.0) * norm
+    denominator = (2.0 * m - 1.0) * norm - m
+    out = np.zeros_like(norm, dtype=np.float32)
+    safe = np.abs(denominator) > 1e-12
+    np.divide(numerator, denominator, out=out, where=safe)
+    out = np.where(norm <= 1e-8, 0.0, out)
+    out = np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=0.0)
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def target_midtone(x: float, target: float = 0.10) -> float:
+    """Return the MTF ``m`` that maps normalised level ``x`` to ``target``.
+
+    Inverts ``y = ((m-1)x) / ((2m-1)x - m)`` for ``m``:
+
+        m = x * (y - 1) / (2*x*y - y - x)
+    """
+    level = float(np.clip(x, 0.0, 1.0))
+    wanted = float(np.clip(target, 1e-4, 1.0 - 1e-4))
+    if level <= 1e-6:
+        return 0.5
+    denominator = 2.0 * level * wanted - wanted - level
+    if abs(denominator) <= 1e-12:
+        return 0.5
+    m = level * (wanted - 1.0) / denominator
+    if not np.isfinite(m):
+        return 0.5
+    return float(np.clip(m, 1e-4, 1.0 - 1e-4))
+
+
+def _soft_highlight_rolloff(
+    x: np.ndarray, knee: float = 0.75, amount: float = 0.30
+) -> np.ndarray:
+    """Gently compress values above ``knee`` so stars keep a little headroom."""
+    arr = np.clip(np.asarray(x, dtype=np.float32), 0.0, 1.0)
+    knee = float(np.clip(knee, 0.0, 0.999))
+    t = np.clip((arr - knee) / max(1e-6, 1.0 - knee), 0.0, 1.0)
+    smooth = t * t * (3.0 - 2.0 * t)
+    out = arr - amount * smooth * (arr - knee)
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def _display_stretch(rgb: np.ndarray, still: bool) -> np.ndarray:
+    """Measured MTF display stretch for linear preview data."""
+    sample = rgb[
+        :: max(1, rgb.shape[0] // 256), :: max(1, rgb.shape[1] // 256)
+    ]
+    values = luma(sample).reshape(-1)
+    values = values[np.isfinite(values)]
+    if values.size < 16:
+        return np.clip(rgb, 0.0, 1.0).astype(np.float32)
+
+    if still:
+        shadows, sky, highlights = np.percentile(values, [0.5, 20.0, 99.9])
+        if highlights <= shadows + 1e-6:
+            return np.clip(rgb, 0.0, 1.0).astype(np.float32)
+        sky_norm = (sky - shadows) / (highlights - shadows)
+        # The target is the final sRGB display value; convert it into the
+        # linear value the MTF has to produce before the sRGB encode.
+        display_target = 0.11
+        if display_target <= 0.04045:
+            target_linear = display_target / 12.92
+        else:
+            target_linear = float(
+                np.power((display_target + 0.055) / 1.055, 2.4)
+            )
+        midtone = target_midtone(float(sky_norm), target_linear)
+        out = mtf_stretch(rgb, shadows, highlights, midtone)
+        return _soft_highlight_rolloff(out)
+
+    shadows, highlights = np.percentile(values, [0.5, 99.85])
+    if highlights <= shadows + 1e-6:
+        return np.clip(rgb, 0.0, 1.0).astype(np.float32)
+    median = float(np.median(values))
+    median_norm = (median - shadows) / (highlights - shadows)
+    midtone = target_midtone(median_norm, 0.25)
+    out = mtf_stretch(rgb, shadows, highlights, midtone)
+    return _soft_highlight_rolloff(out, amount=0.20)
+
+
 def preview_from_linear(
-    img: np.ndarray, max_dim: int = 1400, stretch: bool = True
+    img: np.ndarray,
+    max_dim: int = 1400,
+    stretch: bool = True,
+    still: bool = False,
 ) -> np.ndarray:
     """Linear float image -> 8-bit sRGB preview.
 
-    ``stretch`` auto-expands the histogram, which is what dark RAW frames need.
-    Already-developed stills keep their own tonality instead.
+    ``stretch=True`` (RAW) auto-expands the histogram with a measured MTF
+    stretch.  ``still=True`` applies a gentler measured display stretch that
+    places the sky background around 0.11 sRGB.  A still preview call with
+    ``stretch=False`` also gets the measured still stretch, because linear
+    data would otherwise render as a flat grey rectangle.
     """
     small, _ = resize_to_max(img, max_dim, area=True)
     if small.ndim == 2:
@@ -112,18 +228,40 @@ def preview_from_linear(
         rgb = small
     if rgb.size == 0:
         return np.zeros((2, 2, 3), np.uint8)
-    # robust display stretch so a dark RAW preview is never a black rectangle
-    if stretch:
-        sample = rgb[
-            :: max(1, rgb.shape[0] // 200), :: max(1, rgb.shape[1] // 200)
-        ]
-        vals = sample.reshape(-1)
-        lo, hi = np.percentile(vals, [0.5, 99.85])
-        if hi - lo > 1e-6:
-            rgb = (rgb - lo) / (hi - lo)
+    rgb = np.asarray(rgb, dtype=np.float32)
+    # ``still`` wins when both flags are set; a non-stretched call is a still.
+    rgb = _display_stretch(rgb, still=bool(still) or not bool(stretch))
     rgb = np.clip(rgb, 0.0, 1.0)
     srgb = apply_color_space(rgb, "srgb")
     return (np.clip(srgb, 0, 1) * 255.0 + 0.5).astype(np.uint8)
+
+
+# ----------------------------------------------------------------- dithering
+def tpdf_dither(arr: np.ndarray, bits: int = 8, seed: int = 0) -> np.ndarray:
+    """Add triangular ±1 LSB dither in output code space.
+
+    The returned float array is clipped to ``0..1`` and is intended to be
+    quantised to ``bits`` afterwards.  The noise is the difference of two
+    independent uniforms (triangular PDF, peak-to-peak 2 LSB) and is fully
+    deterministic for a given ``seed``.  Large images are processed in row
+    chunks to keep peak memory bounded.
+    """
+    data = np.asarray(arr)
+    out = np.clip(data.astype(np.float32, copy=True), 0.0, 1.0)
+    levels = (1 << max(1, int(bits))) - 1
+    step = 1.0 / float(levels)
+    rng = np.random.default_rng(int(seed))
+
+    height = out.shape[0]
+    width = int(np.prod(out.shape[1:])) if out.ndim > 1 else 1
+    chunk_rows = max(1, 4_000_000 // max(1, width))
+    for start in range(0, height, chunk_rows):
+        stop = min(height, start + chunk_rows)
+        block = out[start:stop]
+        a = rng.random(block.shape, dtype=np.float32)
+        b = rng.random(block.shape, dtype=np.float32)
+        block += (a - b) * step
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 
 # -------------------------------------------------------------------- filters

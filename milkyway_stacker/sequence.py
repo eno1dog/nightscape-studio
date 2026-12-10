@@ -21,6 +21,15 @@ ProgressFn = Callable[[float, str], None]
 CancelFn = Callable[[], bool]
 
 
+def _develop_flags(settings) -> dict:
+    return {
+        "background": bool(getattr(settings, "background", False)),
+        "neutralize": bool(getattr(settings, "neutralize", False)),
+        "scnr": bool(getattr(settings, "scnr", False)),
+        "repair_cores": bool(getattr(settings, "repair_cores", False)),
+    }
+
+
 def _check(cancel: CancelFn | None):
     if cancel is not None and cancel():
         raise InterruptedError("Export cancelled.")
@@ -98,7 +107,8 @@ def iter_trail_buildup(
         else:
             output = accumulator
         display = render_preview(
-            output.astype(np.float32), develop, sky_alpha=alpha, max_dim=max_dim)
+            output.astype(np.float32), develop, sky_alpha=alpha, max_dim=max_dim,
+            **_develop_flags(develop))
         if progress is not None:
             progress((index + 1) / total,
                      f"Building trail frame {index + 1}/{total}")
@@ -124,7 +134,9 @@ def iter_input_frames(
         h, w = linear.shape[:2]
         alpha = (mask.alpha(h, w) if mask is not None
                  else np.ones((h, w), np.float32))
-        display = render_preview(linear, develop, sky_alpha=alpha, max_dim=max_dim)
+        display = render_preview(
+            linear, develop, sky_alpha=alpha, max_dim=max_dim,
+            **_develop_flags(develop))
         if progress is not None:
             progress((index + 1) / total,
                      f"Rendering frame {index + 1}/{total}")
