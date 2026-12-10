@@ -650,6 +650,54 @@ def main():
         spin(app, 0.15)
         print("wired controls ok")
 
+        # Field widgets are wired through signals, not clicks: every visible
+        # combo, slider, check box and spin box must be connected before it can
+        # change a setting.  Expand the sections so the hidden ones count too.
+        from PySide6.QtWidgets import (
+            QAbstractSpinBox, QCheckBox, QComboBox, QSlider)
+        from milkyway_stacker.ui.widgets import Section
+
+        def receivers(obj, names) -> int:
+            return sum(max(0, obj.receivers(name)) for name in names)
+
+        field_failures = []
+        for key in ("stack", "develop"):
+            window._show_workspace(key)
+            spin(app, 0.2)
+            page = (window.develop_panel if key == "develop"
+                    else window.stack_panel)
+            sections = page.findChildren(Section)
+            states = [section._expanded for section in sections]
+            for section in sections:
+                section.set_expanded(True)
+            spin(app, 0.2)
+            for combo in page.findChildren(QComboBox):
+                if combo.isVisible() and not combo.objectName().startswith("qt_"):
+                    if not receivers(combo, ("2currentIndexChanged(int)",
+                                             "2activated(int)",
+                                             "2textActivated(QString)")):
+                        field_failures.append(("combo", key, combo.currentText()))
+            for slider in page.findChildren(QSlider):
+                if slider.isVisible() and not receivers(
+                        slider, ("2valueChanged(int)", "2sliderReleased()")):
+                    field_failures.append(("slider", key, slider.accessibleName()))
+            for check in page.findChildren(QCheckBox):
+                if check.isVisible() and not receivers(
+                        check, ("2toggled(bool)", "2clicked(bool)",
+                                "2stateChanged(int)")):
+                    field_failures.append(("check", key, check.text()))
+            for box in page.findChildren(QAbstractSpinBox):
+                if box.isVisible() and not receivers(
+                        box, ("2valueChanged(int)", "2valueChanged(double)",
+                              "2editingFinished()")):
+                    field_failures.append(("spin", key, box.accessibleName()))
+            for section, state in zip(sections, states):
+                section.set_expanded(state)
+        window._show_workspace("stack")
+        spin(app, 0.15)
+        assert not field_failures, f"field widgets with no handler: {field_failures}"
+        print("field wiring ok")
+
         # ---------------------------------------------------------- shortcuts
         sheet = ShortcutsDialog(window)
         assert sheet.row_count() >= 20

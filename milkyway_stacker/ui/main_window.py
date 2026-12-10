@@ -275,7 +275,6 @@ class MainWindow(QMainWindow):
         self._bar_timer.setSingleShot(True)
         self._bar_timer.setInterval(60)
         self._bar_timer.timeout.connect(self._update_tool_visibility)
-        self._bar_width = -1
 
         self._job_started = 0.0
         self._job_eta: float | None = None
@@ -728,7 +727,6 @@ class MainWindow(QMainWindow):
         rule = QFrame()
         rule.setObjectName("vSeparator")
         rule.setFixedWidth(1)
-        self.dock_rule = rule
         row.addWidget(rule)
 
         self.stack_actions = QWidget()
@@ -998,14 +996,8 @@ class MainWindow(QMainWindow):
         self.stack_actions.setVisible(not develop)
         self.develop_actions.setVisible(develop)
         self.history_bar.setVisible(develop)
-        self.crop_button.setVisible(develop)
-        self.crop_help.setVisible(develop)
-        self.pick_button.setVisible(develop)
-        self.pick_help.setVisible(develop)
-        self.brush_button.setVisible(
-            not develop and (self.stack_panel.settings.mode == "trails"))
-        self.brush_help.setVisible(self.brush_button.isVisible())
-        self.brush_slider.setVisible(self.brush_button.isVisible())
+        # Toolbar visibility is owned by _update_tool_visibility(), which knows
+        # the workspace, the scene and whether a frame exists.
         self._update_tool_visibility()
         self._sync_compare_controls()
 
@@ -1050,7 +1042,6 @@ class MainWindow(QMainWindow):
         trails = self.stack_panel.settings.mode == "trails"
         has_image = self._result is not None and self._result.image is not None
         width = self.canvas_bar.width()
-        self._bar_width = width
         help_action = getattr(self, "help_action", None)
         show_help = width >= 700 and (
             help_action is None or help_action.isChecked())

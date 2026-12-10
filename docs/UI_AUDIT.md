@@ -319,9 +319,10 @@ window owns one commit dock, and every idle moment says something useful.
   rather than floating in a separate strip above it. The picture and its tools
   read as one object.
 - **Single commit dock.** Status, progress, Cancel, Frame report, Details and
-  the primary Stack/Export action live on one row. The status label expands, so
-  a phase message is never elided, and the topbar Export button is gone; the
-  File menu and the Develop dock carry export now.
+  the primary Stack/Export action live on one row. The status label expands to
+  the space available and elides with an ellipsis (full text in its tooltip)
+  rather than clipping mid-character, and the topbar Export button is gone;
+  the File menu and the Develop dock carry export now.
 - **Responsive toolbar.** At narrow widths the help buttons drop out first,
   then the three-way compare control folds into a single **Before** toggle, then
   the cursor read-out hides. The toolbar never overflows its frame: measured
