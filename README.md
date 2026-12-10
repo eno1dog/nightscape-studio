@@ -214,6 +214,12 @@ screen recording or a cleaner workspace.
 The hint bar above the canvas also flags common situations (too few frames, no
 darks/flats, unmarked horizon, missing ffmpeg) with a one-click action.
 
+**Frame report** in the action bar opens a sortable table of every light frame:
+detected stars, brightness, measured sky σ, integration weight, alignment
+residual, status and the reason a frame was skipped. It answers the two
+questions a finished stack raises — which frames were dropped, and why two
+used frames counted differently — without reading the log.
+
 ---
 
 ## Calibration and alignment

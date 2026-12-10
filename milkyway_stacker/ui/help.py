@@ -57,6 +57,15 @@ HELP: dict[str, HelpTopic] = {
         "more aggressively (cleaner but softer); higher values keep more data "
         "but let more satellite trails through.",
     ),
+    "stack.report": HelpTopic(
+        "Frame report",
+        "What every light frame contributed, and why some were skipped.",
+        "One row per frame: detected stars, brightness relative to the base, "
+        "measured sky noise, integration weight, alignment residual and status. "
+        "A skipped frame shows the reason it was dropped, so a night that lost "
+        "half its frames can be diagnosed without reading the log. Sort by any "
+        "column to group the marginal frames together.",
+    ),
     "trails.blend": HelpTopic(
         "Blend mode",
         "How each frame is combined into the trail image.",
@@ -210,7 +219,7 @@ HELP: dict[str, HelpTopic] = {
         "Give noisier frames less say in the final average.",
         "Each frame is scored by the variation of its own sky, and the "
         "integration weights it by 1/σ². A frame twice as noisy therefore "
-        "counts a quarter as much, up to a 4:1 limit so one mis-measured "
+        "counts a quarter as much, up to a 16:1 limit so one mis-measured "
         "frame cannot take over. Frames that already pass the quality screen "
         "usually differ by only a few percent; this helps most when exposure "
         "times, transparency or sensor temperature changed during the night. "

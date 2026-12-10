@@ -236,6 +236,30 @@ def main():
         assert window.canvas.has_image()
         print("full stack ok:", window._result.image.shape)
 
+        # -------------------------------------------------------- frame report
+        from milkyway_stacker.ui.frame_report import (
+            FrameReportDialog, summarize_rows)
+        rows = window._result.stats.get("frames")
+        assert rows and len(rows) == window.gallery.count(), rows
+        assert window.report_button.isEnabled()
+        assert {"noise", "weight", "status", "reason"} <= set(rows[0])
+        dialog = FrameReportDialog(rows)
+        values = dialog.row_values()
+        assert len(values) == len(rows) and len(values[0]) == 9
+        first = next(row for row in values if row[0] == "1")
+        assert first[7] == "used", first
+        assert "Sky σ" in [dialog.table.horizontalHeaderItem(i).text()
+                           for i in range(9)]
+        dialog.close()
+        summary = summarize_rows([
+            {"status": "used", "weight": 0.5},
+            {"status": "used", "weight": 1.5},
+            {"status": "skipped", "weight": 0.0},
+        ])
+        assert "3 frame(s)" in summary and "2 used" in summary
+        assert "1 skipped" in summary and "weighted" in summary
+        print("frame report ok:", summary)
+
         # ------------------------------------------------------------ develop
         before = window.develop_panel.collect().adjustments("whole").exposure
         exposure = window.develop_panel._sliders["exposure"]

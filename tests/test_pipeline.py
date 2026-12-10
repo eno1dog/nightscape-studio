@@ -237,6 +237,14 @@ def test_frame_weighting(root: str):
     assert any("inverse sky noise" in line for line in logs), logs
     assert os.path.isfile(os.path.join(root, "weighted.tif"))
 
+    # Every frame's report row carries the measured noise and the weight it
+    # actually received (the noisier frame is last in the sequence).
+    rows = result.stats["frames"]
+    assert len(rows) == len(paths), rows
+    assert all(row["noise"] > 0 for row in rows), rows
+    assert all(row["weight"] > 0 for row in rows), rows
+    assert rows[-1]["weight"] < rows[0]["weight"] * 0.5, rows
+
     # Off by default: the same job must not weight anything.
     plain = run_job(StackJob(
         star_paths=paths, base_index=0,

@@ -65,6 +65,7 @@ from .canvas import ImageCanvas
 from .develop_panel import DevelopPanel
 from .export_dialog import ExportDialog
 from .filelist import FileListPanel
+from .frame_report import FrameReportDialog
 from .gallery import FrameGallery
 from .help import set_help_visible
 from .hints import Hint, collect_hints
@@ -656,6 +657,12 @@ class MainWindow(QMainWindow):
         self.details_button.setCheckable(True)
         self.details_button.setToolTip("Show the processing log")
         self.details_button.toggled.connect(self._toggle_details)
+        self.report_button = small_button(
+            "Frame report",
+            "Per-frame stars, sky noise, integration weight and status")
+        self.report_button.setEnabled(False)
+        self.report_button.clicked.connect(self._show_frame_report)
+        row.addWidget(self.report_button)
         row.addWidget(self.details_button)
         return bar
 
@@ -1012,6 +1019,8 @@ class MainWindow(QMainWindow):
         self.sample_button.setEnabled(not busy)
         self.export_button.setEnabled(n > 0 and not busy)
         self.develop_export_button.setEnabled(has_result and not busy)
+        self.report_button.setEnabled(
+            has_result and not busy and bool(self._result.stats.get("frames")))
         self.workspace_toggle.setEnabled(not busy)
         self.brush_button.setEnabled(
             not busy and self._workspace == "stack"
@@ -1399,6 +1408,12 @@ class MainWindow(QMainWindow):
 
     def _toggle_details(self, checked: bool):
         self.log_drawer.setVisible(bool(checked))
+
+    def _show_frame_report(self):
+        rows = (self._result.stats or {}).get("frames") if self._result else None
+        if not rows:
+            return
+        FrameReportDialog(rows, self).exec()
 
     def _set_help(self, checked: bool):
         set_help_visible(bool(checked))

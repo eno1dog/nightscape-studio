@@ -893,11 +893,18 @@ def _frame_report(
     ok_idx: list[int],
     failed_idx: list[int],
     names: list[str],
+    noises: list[float] | None = None,
+    weights: list[float] | None = None,
 ) -> list[dict]:
     """One row per loaded frame for the UI's frame report."""
     used = set(ok_idx)
     failed = set(failed_idx)
     scores = {q.index: q for q in quality} if quality else {}
+    # ``weights`` is aligned with ``ok_idx``; map it back onto frame indices.
+    by_frame = {
+        int(idx): float(w)
+        for idx, w in zip(ok_idx, weights or [])
+    }
     rows: list[dict] = []
     for i, name in enumerate(names):
         score = scores.get(i)
@@ -922,6 +929,8 @@ def _frame_report(
             "name": name,
             "stars": int(score.stars) if score is not None else 0,
             "brightness": round(float(score.ratio), 3) if score is not None else 0.0,
+            "noise": round(float(noises[i]), 8) if noises and i < len(noises) else 0.0,
+            "weight": round(by_frame.get(i, 0.0), 4),
             "status": status,
             "rms": round(float(al.rms), 2) if al is not None else 0.0,
             "model": al.kind if al is not None and al.success else "",
@@ -1244,6 +1253,8 @@ def run_job(
             "frames": _frame_report(
                 quality, transforms, ok_idx, failed_idx,
                 [os.path.basename(p) for p in (loaded.paths or job.star_paths)],
+                noises=getattr(loaded, "noise", None),
+                weights=frame_weights,
             ),
         }
         total = time.time() - started
