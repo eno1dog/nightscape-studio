@@ -16,11 +16,13 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -98,6 +100,27 @@ class FrameReportDialog(QDialog):
         head.addWidget(self.summary)
         outer.addLayout(head)
 
+        # A bad night can produce four figures of rows; a text filter and a
+        # skipped-only switch are the two ways people actually look for the
+        # frames that went missing.
+        self._summary_text = self.summary.text()
+        tools = QHBoxLayout()
+        tools.setSpacing(8)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter frames by name, status or reason")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.setAccessibleName("Filter report rows")
+        self.filter_edit.setToolTip(
+            "Show only rows whose name, status or reason contains this text")
+        self.filter_edit.textChanged.connect(self._apply_filter)
+        tools.addWidget(self.filter_edit, 1)
+        self.skipped_only = QCheckBox("Skipped only")
+        self.skipped_only.setToolTip("Hide every frame that was kept")
+        self.skipped_only.setAccessibleName("Show skipped frames only")
+        self.skipped_only.toggled.connect(self._apply_filter)
+        tools.addWidget(self.skipped_only)
+        outer.addLayout(tools)
+
         self.table = QTableWidget(len(self.rows), len(COLUMNS), self)
         self.table.setObjectName("frameReport")
         self.table.setHorizontalHeaderLabels(list(COLUMNS))
@@ -115,12 +138,15 @@ class FrameReportDialog(QDialog):
         header.setSectionResizeMode(len(COLUMNS) - 1,
                                     QHeaderView.ResizeMode.Stretch)
         self.table.setSortingEnabled(True)
+        self.table.horizontalHeader().sortIndicatorChanged.connect(
+            self._apply_filter)
         outer.addWidget(self.table, 1)
 
         foot = QLabel(
             "Sky σ is measured on each linear frame from row differences, so a "
             "gradient cannot inflate it. Weight is 1/σ² relative to the median "
-            "frame, capped at 16:1. Click a column header to sort.")
+            "frame, capped at 16:1. Click a column header to sort; the filter "
+            "also narrows what Copy table and Save CSV write.")
         foot.setObjectName("hint")
         foot.setWordWrap(True)
         outer.addWidget(foot)
@@ -193,10 +219,36 @@ class FrameReportDialog(QDialog):
             for column, cell in enumerate(cells):
                 self.table.setItem(row_index, column, cell)
 
+    def _apply_filter(self, *_args) -> None:
+        """Hide rows that fail the text filter or the skipped-only switch."""
+        query = self.filter_edit.text().strip().lower()
+        skipped_only = self.skipped_only.isChecked()
+        shown = 0
+        for row in range(self.table.rowCount()):
+            status_item = self.table.item(row, 7)
+            status = status_item.text().lower() if status_item else ""
+            searchable = " ".join(
+                self.table.item(row, column).text().lower()
+                if self.table.item(row, column) else ""
+                for column in (0, 1, 7, 8)
+            )
+            hidden = bool(query and query not in searchable)
+            if skipped_only and status != "skipped":
+                hidden = True
+            self.table.setRowHidden(row, hidden)
+            if not hidden:
+                shown += 1
+        if query or skipped_only:
+            self.summary.setText(
+                f"{self._summary_text} · showing {shown} of {len(self.rows)}")
+        else:
+            self.summary.setText(self._summary_text)
+
     def row_values(self) -> list[list[str]]:
-        """The displayed cells, for tests and for copying out."""
+        """The visible cells, for tests and for copying out."""
         return [
             [self.table.item(r, c).text() if self.table.item(r, c) else ""
              for c in range(self.table.columnCount())]
             for r in range(self.table.rowCount())
+            if not self.table.isRowHidden(r)
         ]

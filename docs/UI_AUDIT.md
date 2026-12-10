@@ -213,9 +213,8 @@ Ordered by user-visible value per unit of work.
 
 ### Next
 
-| Item | Why | Notes |
-| --- | --- | --- |
-| Frame report filter | 192 rows are hard to scan after a bad night | “Skipped only” toggle and a text filter |
+Nothing queued: the frame-report filter, the last item here, landed in the
+third pass.
 
 ### Later
 
@@ -339,6 +338,9 @@ window owns one commit dock, and every idle moment says something useful.
 - **Gallery and calibration lists.** Pluralised count pills, a painted drop
   zone, consistent `＋ Add` primary buttons, middle-elided names and matching
   padding between the two lists.
+- **Frame report filter.** The report now has a text filter and a *Skipped
+  only* switch; the summary reads “showing 3 of 12”, and Copy table / Save CSV
+  honour the filter instead of dumping every row.
 
 ### Measured after the third pass
 

@@ -271,6 +271,22 @@ def main():
         dialog.save_csv(report_path)
         with open(report_path, encoding="utf-8") as handle:
             assert handle.readline().startswith("#,Frame,")
+        # The filter narrows both the table and what copy/save exports.
+        skipped_rows = [r for r in values if r[7] == "skipped"]
+        if skipped_rows:
+            dialog.skipped_only.setChecked(True)
+            assert dialog.row_values()
+            assert all(row[7] == "skipped" for row in dialog.row_values())
+            dialog.skipped_only.setChecked(False)
+            assert len(dialog.row_values()) == len(values)
+            dialog.filter_edit.setText(skipped_rows[0][1][:6])
+            assert dialog.filter_edit.text()
+            assert dialog.row_values()
+            assert all(skipped_rows[0][1][:6].lower()
+                       in " ".join(row).lower() for row in dialog.row_values())
+            assert "showing" in dialog.summary.text()
+            dialog.filter_edit.clear()
+            assert len(dialog.row_values()) == len(values)
         dialog.close()
         summary = summarize_rows([
             {"status": "used", "weight": 0.5},
