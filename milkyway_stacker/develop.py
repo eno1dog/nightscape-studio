@@ -1121,18 +1121,25 @@ PRESETS: dict[str, DevelopSettings] = {
             midtone=1.45,
         ),
     ),
+    # A lighten blend keeps every trail pixel, so the frame carries far more
+    # light than a single exposure: the sky background sits about twice as
+    # high and a deep-sky stretch turns it into flat grey.  These settings pull
+    # the background back to a true night level so the arcs read as white lines
+    # on black instead of grey lines on grey.
     "Star Trails": _new_preset(
         "Star Trails",
         Adjustments(
-            contrast=14.0,
+            exposure=-0.7,
+            contrast=24.0,
             highlights=-14.0,
-            shadows=14.0,
+            shadows=10.0,
+            whites=6.0,
             saturation=8.0,
             vibrance=12.0,
             clarity=10.0,
             denoise=15.0,
-            black_point=0.01,
-            midtone=1.15,
+            black_point=0.06,
+            midtone=1.05,
         ),
     ),
     "Deep Sky": _new_preset(

@@ -365,6 +365,34 @@ def main():
         print("trails preview ok:", stack_stats.get("blend"),
               "gap", stack_stats.get("gap_length"))
 
+        # ------------------------------------------------- preset follows mode
+        window.stack_settings.mode = "stars"
+        window._dev_user_edited = False
+        window._auto_preset_for_mode()
+        assert window.develop_settings.preset == "Milky Way"
+        window.stack_settings.mode = "trails"
+        window._dev_user_edited = False
+        window._auto_preset_for_mode()
+        assert window.develop_settings.preset == "Star Trails", (
+            window.develop_settings.preset)
+        window.develop_panel.apply_preset("Deep Sky")
+        window.stack_settings.mode = "stars"
+        window._auto_preset_for_mode()
+        assert window.develop_settings.preset == "Deep Sky"
+        window.stack_settings.mode = "stars"
+        print("preset follows mode ok")
+
+        # ------------------------------------------------- help topic wiring
+        from milkyway_stacker.ui.help import HELP, HelpButton
+
+        missing = sorted(
+            {b.topic for b in window.findChildren(HelpButton)
+             if b.topic not in HELP})
+        assert not missing, f"controls with no help topic: {missing}"
+        buttons = window.findChildren(HelpButton)
+        assert len(buttons) >= 40, f"only {len(buttons)} help buttons"
+        print(f"help wiring ok: {len(buttons)} buttons, {len(HELP)} topics")
+
         # ------------------------------------------------------------ help ui
         assert help_visible() is True
         window.help_button.setChecked(False)

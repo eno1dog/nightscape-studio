@@ -195,6 +195,7 @@ class MainWindow(QMainWindow):
         self._before_key = None
         self._dev_base: np.ndarray | None = None
         self._dev_base_key = None
+        self._dev_user_edited = False
 
         self._streak_mask: np.ndarray | None = None
         self._base_preview: np.ndarray | None = None
@@ -1200,6 +1201,7 @@ class MainWindow(QMainWindow):
         else:
             self.status_label.setText(f"Stack ready · {used}/{total} frames")
             self.log(f"Stack finished in {elapsed:.1f}s — {used}/{total} frames.")
+            self._auto_preset_for_mode()
             self._ensure_develop_source()
             self._history = []
             self._history_index = -1
@@ -1322,12 +1324,32 @@ class MainWindow(QMainWindow):
         return True
 
     def _on_develop_changed(self):
+        self._dev_user_edited = True
         self.develop_settings = self.develop_panel.collect()
         self._render_timer.start()
 
     def _on_preset_applied(self, _name: str):
+        self._dev_user_edited = True
         self.develop_settings = self.develop_panel.collect()
         self._render_timer.start(10)
+
+    def _auto_preset_for_mode(self):
+        """Pick the preset that suits the stack mode unless the user chose one.
+
+        A lighten-blended trail stack keeps every trail pixel, so its sky
+        background sits about twice as high as a deep-sky stack's.  Showing it
+        with the Milky Way preset turns it into flat grey, which reads like a
+        broken render; the Star Trails preset pulls the background back to a
+        true night level.  Both presets stay available in Develop.
+        """
+        wanted = (
+            "Star Trails" if self.stack_settings.mode == "trails"
+            else "Milky Way")
+        if self._dev_user_edited or self.develop_settings.preset == wanted:
+            return
+        self.develop_panel.apply_preset(wanted)
+        self.develop_settings = self.develop_panel.collect()
+        self._dev_user_edited = False
 
     def _develop_base(self, settings, alpha):
         """Linear input with the calibration steps applied, cached.
