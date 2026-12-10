@@ -591,10 +591,14 @@ def run_job(
                     gap_length = int(settings.gap_length)
                     if settings.gap_auto:
                         progress(0.82, "Measuring the gap between stars…")
-                        gap_length = estimate_gap_length(
+                        motion = estimate_gap_length(
                             [arrays[i] for i in ok_idx[: min(4, len(ok_idx))]],
                             alpha,
                         )
+                        # The estimate is how far a star travels in one frame.
+                        # A dash is normally one or two skipped frames long, so
+                        # allow twice that before the bridge gives up.
+                        gap_length = int(min(101, max(3, round(2.0 * motion))))
                         stats_gap = gap_length
                     else:
                         stats_gap = gap_length

@@ -451,6 +451,21 @@ def _accumulate_direction(acc: np.ndarray, accw: np.ndarray, sub: np.ndarray,
                  np.clip(np.round(rx[keep]).astype(np.int32), 0, w - 1)]
         d1 = dlv[keep].astype(np.float32)[:, None]
         d2 = drv[keep].astype(np.float32)[:, None]
+        # Both ends must belong to the same trail: a star does not change
+        # colour across a two-second gap, so mismatched ends mean the search
+        # reached a *neighbouring* trail and bridging there would smear a
+        # bright blob between unrelated arcs.  The hole must also be darker
+        # than both ends, otherwise there was no gap to fill.
+        level = 0.5 * (lc + rc)
+        agree = np.all(np.abs(lc - rc) <= 0.35 * level + 0.02, axis=1)
+        hole = sub[iy, ix]
+        dark = np.all(hole <= np.minimum(lc, rc) + 0.06, axis=1)
+        same = agree & dark
+        if not same.any():
+            continue
+        iy, ix, wgt = iy[same], ix[same], wgt[same]
+        lc, rc = lc[same], rc[same]
+        d1, d2 = d1[same], d2[same]
         # Linear interpolation from the left/right trail pixels.
         color = (d2 * lc + d1 * rc) / np.maximum(d1 + d2, 1e-6)
         flat = iy * w + ix
@@ -538,11 +553,23 @@ def fill_gaps(
     pct = 0.999 * sens
     threshold = float(np.percentile(vals, pct))
     trail = (lum > threshold) & sub_sky
-    # A median threshold on a noisy sky can mark half the pixels as "trail";
-    # fall back to a strict percentile so gap detection stays meaningful.
-    if trail.sum() > 0.35 * max(1, int(sub_sky.sum())):
-        threshold = float(np.percentile(vals, max(pct, 95.0)))
+    n_sky = max(1, int(sub_sky.sum()))
+    # A median threshold can mark half a noisy sky as "trail", and a strict
+    # percentile is no better: in a dense field of long exposures the 95th
+    # percentile sits on the saturated value and marks nothing at all, which
+    # silently disabled gap filling.  Split sky from trail with Otsu instead
+    # (it is data driven, cannot come out empty in a real field) while still
+    # respecting the sensitivity slider as a lower bound.
+    if trail.sum() > 0.35 * n_sky:
+        u8 = (np.clip(vals, 0.0, 1.0) * 255.0).astype(np.uint8).reshape(-1, 1)
+        cut, _ = cv2.threshold(u8, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        threshold = max(threshold, (float(cut) + 0.5) / 255.0)
         trail = (lum > threshold) & sub_sky
+        if trail.sum() > 0.6 * n_sky:
+            # Even Otsu split the sky: the field is mostly noise, so only keep
+            # the brightest speckle and let the area filter drop the rest.
+            threshold = float(np.percentile(vals, 90.0))
+            trail = (lum > threshold) & sub_sky
     trail = _clean_trail_mask(trail)
     trail_u8 = (trail.astype(np.uint8) * 255)
     trail_full[y0:y1, x0:x1] = trail_u8

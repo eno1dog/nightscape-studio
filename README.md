@@ -139,8 +139,13 @@ Star trails is a first-class mode, not a side effect of stacking:
   **Subtract**.
 - **Comet tails** with tail length and fade direction (end / start / both).
 - **Gap filling** bridges the gaps between star positions. *Detect gap length*
-  measures inter-frame star displacement automatically; sensitivity and amount
-  control how much is filled.
+  measures inter-frame star displacement automatically and allows twice that
+  (one or two skipped frames); sensitivity and amount control how much is
+  filled. The trail mask splits sky from trails with Otsu when a dense field
+  puts more than a third of the sky above the sensitivity level, so long
+  exposures still get filled instead of silently skipping the pass. Both ends
+  of a bridge must match in colour and the hole must be darker than both, so
+  neighbouring arcs are never joined.
 - **Auto sky / foreground** separates the landscape from the sky with a
   temporal-median test: the median frame is compared against a sky level taken
   from the top of the frame, and only regions that reach down to the bottom

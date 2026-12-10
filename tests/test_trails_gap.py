@@ -81,6 +81,38 @@ def test_gap_fill_directional():
     print(f"  gap mean {gap_before:.3f} -> {gap_after:.3f}, width unchanged")
 
 
+def test_gap_fill_dense_field():
+    """A dense field of long trails must still be segmented and filled.
+
+    Real long-exposure stacks put far more than a third of the sky above the
+    median, which used to trip a fallback whose threshold landed on the
+    saturated value: the trail mask came out empty and gap filling silently
+    did nothing.
+    """
+    h, w = 160, 240
+    stack = np.full((h, w, 3), 0.03, np.float32)
+    cuts = []
+    for k in range(11):
+        y0 = 6 + k * 14
+        cv2.line(stack, (8, y0), (w - 8, y0 - 62), (0.9, 0.9, 0.9), 7)
+        cy = int(round(y0 - 62 * (120 - 8) / (w - 16)))
+        cv2.line(stack, (120, cy - 10), (120, cy + 10), (0.03, 0.03, 0.03), 7)
+        cuts.append(cy)
+    trail_fraction = float((luma(stack) > 0.3).mean())
+    assert trail_fraction > 0.35, trail_fraction
+
+    alpha = np.ones((h, w), np.float32)
+    filled, trail_mask = fill_gaps(stack, alpha, gap_length=12)
+    assert int(np.count_nonzero(trail_mask)) > 0, "dense field lost its mask"
+
+    before = float(luma(stack)[cuts, 120].mean())
+    after = float(luma(filled)[cuts, 120].mean())
+    assert before < 0.15, before
+    assert after > before + 0.2, (before, after)
+    assert float(np.min(filled - stack)) >= -1e-6
+    print(f"  dense field {trail_fraction:.2f} of sky, dash {before:.3f} -> {after:.3f}")
+
+
 def _streak_set(h: int = 120, w: int = 200, n: int = 12):
     rng = np.random.default_rng(7)
     star = np.full((h, w, 3), 0.03, np.float32)
@@ -130,7 +162,9 @@ def test_remove_streaks_per_frame():
 def main():
     print("1. Directional gap filling")
     test_gap_fill_directional()
-    print("2. Per-frame streak removal")
+    print("2. Dense trail field")
+    test_gap_fill_dense_field()
+    print("3. Per-frame streak removal")
     test_remove_streaks_per_frame()
     print("\nALL TRAILS GAP TESTS PASSED")
 
