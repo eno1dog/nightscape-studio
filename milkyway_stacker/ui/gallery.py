@@ -432,6 +432,7 @@ class FrameGallery(QFrame):
         self.list.files_dropped.connect(self._external_drop)
         self.list.order_changed.connect(self._sync_order)
         self.list.currentRowChanged.connect(self._selection)
+        self.list.itemSelectionChanged.connect(self._update_remove_state)
         self.list.itemDoubleClicked.connect(self._double_clicked)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._context_menu)
@@ -693,10 +694,14 @@ class FrameGallery(QFrame):
         self.count_pill.setText(_count_text(count))
         self.count_pill.setToolTip(
             "No light frames yet" if not count else f"{_count_text(count)} loaded")
-        self.remove_button.setEnabled(bool(self._paths))
+        self._update_remove_state()
         self.sort_button.setEnabled(count > 1)
         self.list.setMinimumHeight(190 if self._paths else 138)
         self.list.viewport().update()
+
+    def _update_remove_state(self):
+        """Removing is only meaningful with a selection."""
+        self.remove_button.setEnabled(bool(self.list.selectedItems()))
 
     def set_busy(self, busy: bool):
         self.setEnabled(not busy)

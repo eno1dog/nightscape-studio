@@ -150,6 +150,7 @@ class FileListPanel(QFrame):
 
         self.list.files_dropped.connect(self._add_external)
         self.list.order_changed.connect(self._reorder_from_list)
+        self.list.itemSelectionChanged.connect(self._update_remove_state)
         self.list.model().rowsInserted.connect(lambda *_: self._refresh())
         self.list.model().rowsRemoved.connect(lambda *_: self._refresh())
 
@@ -256,6 +257,10 @@ class FileListPanel(QFrame):
 
     def _refresh(self):
         self.count_label.setText(str(len(self._paths)))
-        self.remove_btn.setEnabled(bool(self._paths))
+        self._update_remove_state()
         self.clear_btn.setEnabled(bool(self._paths))
         self.list.viewport().update()
+
+    def _update_remove_state(self):
+        """Removing is only meaningful with a selection."""
+        self.remove_btn.setEnabled(bool(self.list.selectedItems()))

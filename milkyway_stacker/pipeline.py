@@ -1339,6 +1339,13 @@ def run_job(
         raise PipelineError(str(exc)) from exc
     except ImageLoadError as exc:
         raise PipelineError(str(exc)) from exc
+    except InterruptedError as exc:
+        # Decoding, sky segmentation and the serial alignment fallback all
+        # signal cancellation with InterruptedError; without this the worker
+        # reports a "Failed" job (and a modal) for a user pressing Cancel.
+        if cancel() or "cancel" in str(exc).lower():
+            raise CancelledError(str(exc)) from exc
+        raise PipelineError(f"Interrupted: {exc}") from exc
     except KeyboardInterrupt as exc:
         raise CancelledError("Cancelled.") from exc
     finally:

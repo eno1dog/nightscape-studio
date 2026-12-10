@@ -860,10 +860,12 @@ class MainWindow(QMainWindow):
         undo.setShortcut(QKeySequence.StandardKey.Undo)
         undo.triggered.connect(self._undo_develop)
         edit_menu.addAction(undo)
+        self.undo_action = undo
         redo = QAction("Redo Develop", self)
         redo.setShortcut(QKeySequence.StandardKey.Redo)
         redo.triggered.connect(self._redo_develop)
         edit_menu.addAction(redo)
+        self.redo_action = redo
         edit_menu.addSeparator()
         copy_dev = QAction("Copy Develop Settings", self)
         copy_dev.setShortcut(QKeySequence("Ctrl+Shift+C"))
@@ -2211,6 +2213,13 @@ class MainWindow(QMainWindow):
                 max(0, min(self._history_index, len(labels) - 1)))
         picker.blockSignals(False)
         picker.setEnabled(len(self._history) > 1)
+        # Keep the Edit menu honest: an Undo that cannot undo should be grey.
+        for action, available in (
+                (getattr(self, "undo_action", None), self._history_index > 0),
+                (getattr(self, "redo_action", None),
+                 0 <= self._history_index + 1 < len(self._history))):
+            if action is not None:
+                action.setEnabled(available)
         self._refresh_inspector_chrome()
 
     @staticmethod

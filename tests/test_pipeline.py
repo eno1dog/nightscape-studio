@@ -425,6 +425,27 @@ def main():
         else:
             raise AssertionError("cancelled job did not raise CancelledError")
 
+        # Cancelling after decoding starts (during sky segmentation) must also
+        # surface as CancelledError, not leak InterruptedError as a failure.
+        mid = {"cancelled": False}
+
+        def mid_progress(frac, _message):
+            if frac >= 0.30:
+                mid["cancelled"] = True
+
+        mid_settings = StackSettings(auto_segment=True, auto_brightness=False,
+                                     hdr=False)
+        mid_job = StackJob(star_paths=paths, base_index=2,
+                           output_path=None, settings=mid_settings,
+                           mask=SkyMask(), keep_image=False)
+        try:
+            run_job(mid_job, progress=mid_progress,
+                    cancel=lambda: mid["cancelled"])
+        except CancelledError:
+            pass
+        else:
+            raise AssertionError("mid-run cancel did not raise CancelledError")
+
         # merge pixels halves the output
         m_out = os.path.join(root, "merged.tif")
         s_m = StackSettings(method="accumulate", merge_pixels=True,

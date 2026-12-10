@@ -141,6 +141,19 @@ def main():
         assert window.gallery._badges[paths[1]][1] is True  # warned
         window.gallery.clear_badges()
         assert not window.gallery._badges
+        # Remove only lights up once a frame is selected.
+        window.gallery.list.clearSelection()
+        assert not window.gallery.remove_button.isEnabled()
+        window.gallery.list.setCurrentRow(0)
+        assert window.gallery.remove_button.isEnabled()
+        window.gallery.list.clearSelection()
+        assert not window.gallery.remove_button.isEnabled()
+        window.dark_panel.list.clearSelection()
+        assert not window.dark_panel.remove_btn.isEnabled()
+        window.dark_panel.list.setCurrentRow(0)
+        assert window.dark_panel.remove_btn.isEnabled()
+        window.dark_panel.list.clearSelection()
+        assert not window.dark_panel.remove_btn.isEnabled()
         print("gallery ok")
 
         # ------------------------------------------------------- stack options
@@ -248,6 +261,9 @@ def main():
         assert window._dev_linear is not None
         assert window._history and window._history_index == 0
         assert window.canvas.has_image()
+        # With only the original step, neither Edit-menu history entry applies.
+        assert not window.undo_action.isEnabled()
+        assert not window.redo_action.isEnabled()
         print("full stack ok:", window._result.image.shape)
 
         # -------------------------------------------------------- frame report
@@ -318,10 +334,15 @@ def main():
         assert abs(after - 2.0) < 0.051 and before != after
         assert abs(window.develop_settings.adjustments("whole").exposure - 2.0) < 0.051
         assert window.develop_panel.histogram._data
+        assert window.undo_action.isEnabled()
         window._undo_develop()
         assert abs(window.develop_panel.collect().adjustments("whole").exposure - 2.0) >= 0.051
+        assert not window.undo_action.isEnabled()
+        assert window.redo_action.isEnabled()
         window._redo_develop()
         assert abs(window.develop_panel.collect().adjustments("whole").exposure - 2.0) < 0.051
+        assert window.undo_action.isEnabled()
+        assert not window.redo_action.isEnabled()
 
         choose(window.compare, "split")
         spin(app)
