@@ -70,6 +70,30 @@ def save_linear(image: np.ndarray, path: str) -> str:
     return path
 
 
+def _score(args) -> None:
+    """Run score_stack.py in-process against the finished master."""
+    import importlib.util
+
+    score_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "score_stack.py")
+    spec = importlib.util.spec_from_file_location("score_stack", score_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    argv = sys.argv
+    score_args = [
+        "score_stack", "--image", os.path.join(args.out, "stack_linear.tif"),
+        "--out", os.path.join(args.out, "score.json"),
+    ]
+    mask_path = os.path.join(args.out, "sky_alpha.tif")
+    if os.path.exists(mask_path):
+        score_args += ["--mask", mask_path]
+    sys.argv = score_args
+    try:
+        module.main()
+    finally:
+        sys.argv = argv
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", default=DEFAULT_SRC)
@@ -192,26 +216,22 @@ def main() -> int:
         save_image(shown, os.path.join(args.out, "develop_master.tif"), "tiff", 95)
         summary["develop_seconds"] = round(time.time() - t0, 1)
 
-    try:
-        import importlib.util
-        score_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "score_stack.py")
-        spec = importlib.util.spec_from_file_location("score_stack", score_path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        argv = sys.argv
-        score_args = [
-            "score_stack", "--image", os.path.join(args.out, "stack_linear.tif"),
-            "--out", os.path.join(args.out, "score.json"),
-        ]
-        mask_path = os.path.join(args.out, "sky_alpha.tif")
-        if os.path.exists(mask_path):
-            score_args += ["--mask", mask_path]
-        sys.argv = score_args
-        module.main()
-        sys.argv = argv
-    except Exception as exc:
-        stamp(f"bench: scoring failed: {exc}")
+    if args.mode == "trails":
+        # Star sharpness and streak scores describe point sources; a lighten
+        # blend is one giant streak by construction, so scoring it would only
+        # put a meaningless row in the comparison table.
+        with open(os.path.join(args.out, "score.json"), "w") as fh:
+            json.dump({
+                "mode": "trails",
+                "scored": False,
+                "note": "star metrics do not apply to a trail blend",
+            }, fh, indent=2)
+        stamp("bench: trail blend, scoring skipped")
+    else:
+        try:
+            _score(args)
+        except Exception as exc:
+            stamp(f"bench: scoring failed: {exc}")
 
     summary["total_seconds"] = round(time.time() - started, 1)
     summary["peak_rss_mb"] = round(peak_rss_mb(), 1)
