@@ -32,7 +32,7 @@ HEIGHT = 800
 LIGHT_FRAMES = 36
 DARK_FRAMES = 3
 
-SAMPLE_VERSION = "v2"
+SAMPLE_VERSION = "v3"
 MARKER_NAME = ".complete"
 
 _SEED = 20240607
@@ -77,17 +77,26 @@ def sample_available() -> bool:
 
 
 # ------------------------------------------------------------------- render
-def _make_sky(rng: np.random.Generator) -> np.ndarray:
+def _make_sky(
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(horizon_sky, milky_way)`` layers.
+
+    The horizon gradient and airglow are tied to the ground and never move,
+    while the Milky Way and its dust belong to the celestial sphere: the demo
+    has to rotate that layer with the stars, otherwise a star-aligned stack
+    smears the band into arcs that look like a stacking defect.
+    """
     yy, xx = np.mgrid[0:HEIGHT, 0:WIDTH].astype(np.float32)
     v = np.clip(yy / _SKY_BOTTOM, 0.0, 1.0)
 
     deep = np.array([0.006, 0.011, 0.032], np.float32)
     horizon = np.array([0.030, 0.046, 0.095], np.float32)
-    sky = deep + (horizon - deep) * np.power(v, 1.35)[..., None]
+    base = deep + (horizon - deep) * np.power(v, 1.35)[..., None]
 
     # A little airglow just above the horizon.
     glow = np.exp(-((yy - HEIGHT * 0.70) / (HEIGHT * 0.16)) ** 2)
-    sky += glow[..., None] * np.array([0.012, 0.014, 0.022], np.float32)
+    base += glow[..., None] * np.array([0.012, 0.014, 0.022], np.float32)
 
     # Soft diagonal Milky Way band with low-frequency texture.
     band_y = HEIGHT * 0.20 + (xx / WIDTH) * HEIGHT * 0.42
@@ -101,15 +110,38 @@ def _make_sky(rng: np.random.Generator) -> np.ndarray:
     fine = cv2.GaussianBlur(fine, (0, 0), 2.0)
     texture = np.clip(0.60 + 0.55 * coarse + 0.25 * fine, 0.0, None)
 
-    milky_way = np.array([0.085, 0.080, 0.105], np.float32)
-    sky += band[..., None] * texture[..., None] * milky_way
+    colour = np.array([0.085, 0.080, 0.105], np.float32)
+    mw = band[..., None] * texture[..., None] * colour
 
     # Dark dust lane running through the band.
     lane = band_y + HEIGHT * 0.035 * np.sin(xx / WIDTH * 6.0 + 0.8)
     dust = np.exp(-((yy - lane) ** 2) / (2.0 * (HEIGHT * 0.014) ** 2))
-    sky *= 1.0 - 0.50 * dust[..., None] * band[..., None]
+    mw *= 1.0 - 0.50 * dust[..., None] * band[..., None]
 
-    return np.clip(sky, 0.0, 1.0).astype(np.float32)
+    return (
+        np.clip(base, 0.0, 1.0).astype(np.float32),
+        np.clip(mw, 0.0, None).astype(np.float32),
+    )
+
+
+def _rotate_about_pole(layer: np.ndarray, angle: float) -> np.ndarray:
+    """Rotate a celestial layer about the demo's celestial pole."""
+    if abs(angle) < 1e-9:
+        return layer
+    ca, sa = math.cos(angle), math.sin(angle)
+    px, py = _POLE
+    matrix = np.array(
+        [
+            [ca, sa, px - ca * px - sa * py],
+            [-sa, ca, py + sa * px - ca * py],
+        ],
+        np.float32,
+    )
+    return cv2.warpAffine(
+        layer, matrix, (WIDTH, HEIGHT),
+        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REFLECT_101,
+    )
 
 
 def _make_stars(rng: np.random.Generator) -> dict[str, np.ndarray | float]:
@@ -314,14 +346,16 @@ def _add_noise(image: np.ndarray, seed: int) -> None:
 
 def _render_light(
     index: int,
-    sky: np.ndarray,
+    sky_base: np.ndarray,
+    milky_way: np.ndarray,
     foreground: np.ndarray,
     alpha: np.ndarray,
     glow: np.ndarray,
     stars: dict,
     hot_pixels: list,
 ) -> np.ndarray:
-    image = sky.copy()
+    image = sky_base + _rotate_about_pole(
+        milky_way, float(stars["step"]) * index)
     _draw_stars(image, stars, index)
     image *= 1.0 - alpha[..., None]
     image += foreground * alpha[..., None]
@@ -359,7 +393,7 @@ def _generate(
     cancel: CancelFn | None,
 ) -> None:
     rng = np.random.default_rng(_SEED)
-    sky = _make_sky(rng)
+    sky_base, milky_way = _make_sky(rng)
     foreground, alpha, glow = _make_landscape(rng)
     stars = _make_stars(rng)
     hot_pixels = _make_hot_pixels()
@@ -368,7 +402,9 @@ def _generate(
     done = 0
     for index, path in enumerate(light_paths):
         _check_cancel(cancel)
-        frame = _render_light(index, sky, foreground, alpha, glow, stars, hot_pixels)
+        frame = _render_light(
+            index, sky_base, milky_way, foreground, alpha, glow, stars,
+            hot_pixels)
         _write_png(path, frame)
         done += 1
         _report(
