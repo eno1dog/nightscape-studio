@@ -144,6 +144,12 @@ PART_NAMES = {
 }
 
 PRESET_NAMES = ("Neutral", "Milky Way", "Star Trails", "Deep Sky")
+PRESET_LABELS = {
+    "Neutral": "Neutral",
+    "Milky Way": "Milky Way",
+    "Star Trails": "Star trails",
+    "Deep Sky": "Deep sky",
+}
 
 
 @dataclass

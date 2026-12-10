@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import PRESET_NAMES, Adjustments, DevelopSettings
+from ..config import PRESET_LABELS, PRESET_NAMES, Adjustments, DevelopSettings
 from ..develop import PRESETS, preset_settings
 from .help import HelpButton
 from .widgets import (
@@ -122,7 +122,7 @@ class DevelopPanel(QScrollArea):
         group = QButtonGroup(frame)
         group.setExclusive(True)
         for name in PRESET_NAMES:
-            button = QPushButton(name)
+            button = QPushButton(PRESET_LABELS.get(name, name))
             button.setCheckable(True)
             button.setProperty("preset", True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)

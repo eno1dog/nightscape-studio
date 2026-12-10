@@ -51,6 +51,7 @@ FONT_CANDIDATES = (".AppleSystemUIFont", "SF Pro Text", "Helvetica Neue", "Aveni
 MONO_CANDIDATES = ("SF Mono", "Menlo")
 
 _CHECK_CACHE: str | None = None
+_CHEVRON_CACHE: str | None = None
 
 
 def system_font(size: int = 13, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
@@ -92,6 +93,33 @@ def _checkbox_icon() -> str:
     painter.end()
     image.save(path)
     _CHECK_CACHE = path
+    return path
+
+
+def _chevron_down_icon() -> str:
+    """Small down chevron for combo boxes, cached on disk."""
+    global _CHEVRON_CACHE
+    if _CHEVRON_CACHE and os.path.isfile(_CHEVRON_CACHE):
+        return _CHEVRON_CACHE
+    base = QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.CacheLocation)
+    folder = os.path.join(base, "ui")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "chevron_down.png")
+    image = QImage(24, 14, QImage.Format.Format_ARGB32)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(MUTED), 2.6)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.drawPolyline(
+        [QPointF(4.0, 4.5), QPointF(12.0, 10.0), QPointF(20.0, 4.5)]
+    )
+    painter.end()
+    image.save(path)
+    _CHEVRON_CACHE = path
     return path
 
 
@@ -528,13 +556,10 @@ QComboBox::drop-down {{
     width: 20px;
 }}
 QComboBox::down-arrow {{
-    image: none;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid {MUTED};
-    width: 0px;
-    height: 0px;
-    margin-right: 7px;
+    image: url("{_chevron_down_icon()}");
+    width: 12px;
+    height: 7px;
+    margin-right: 9px;
 }}
 QDoubleSpinBox#valueBox, QSpinBox#valueBox {{
     background: transparent;
