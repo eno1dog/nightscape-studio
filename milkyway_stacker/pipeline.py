@@ -48,6 +48,7 @@ from .imageops import (
     resize_to_max,
     to_float,
 )
+from .localnorm import fit_corrections
 from .mask import SkyMask
 from .output import format_extension, save_result
 from .wcs import Wcs, homography as wcs_homography
@@ -1429,6 +1430,37 @@ def run_job(
             timings=timings, wcs_list=getattr(loaded, "wcs", None),
         )
 
+        # ------------------------------------- local sky-background matching
+        corrections = None
+        if (getattr(settings, "local_norm", False)
+                and settings.mode in ("stars", "milky")
+                and settings.method != "align_only"
+                and not settings.timelapse):
+            progress(0.56, "Normalising sky backgrounds…")
+            norm_started = time.perf_counter()
+            corrections = fit_corrections(
+                arrays, transforms, alpha, base, indices=ok_idx,
+                progress=_map_progress(progress, 0.56, 0.02),
+                cancel=cancel,
+            )
+            fitted = [corrections[i] for i in ok_idx
+                      if corrections[i] is not None]
+            if fitted:
+                spans = [100.0 * c.span for c in fitted]
+                log(
+                    f"Normalised the sky background on {len(fitted)} of "
+                    f"{len(ok_idx)} aligned frames "
+                    f"(correction {min(spans):.1f}-{max(spans):.1f}% of "
+                    "full scale)."
+                )
+            else:
+                log(
+                    "Could not measure a sky background for the aligned "
+                    "frames; the stack was left uncorrected."
+                )
+                corrections = None
+            timings["normalize"] = time.perf_counter() - norm_started
+
         names = [os.path.basename(p) for p in (loaded.paths or job.star_paths)]
         failed_names = [
             os.path.basename(p) for p in getattr(loaded, "failed_paths", [])
@@ -1792,12 +1824,15 @@ def run_job(
                     [transforms[i] for i in ok_idx],
                     stack_settings,
                     alpha,
-                    progress=_map_progress(progress, 0.56, 0.26),
+                    progress=_map_progress(progress, 0.58, 0.24),
                     cancel=cancel,
                     log=log,
                     weights=frame_weights,
                     ground_index=base_local,
                     on_preview=_emit_live,
+                    corrections=(
+                        [corrections[i] for i in ok_idx]
+                        if corrections is not None else None),
                 )
                 if settings.mode == "trails" and settings.gap_fill:
                     gap_length = int(settings.gap_length)

@@ -292,6 +292,46 @@ def _band_bounds(h: int, w: int, pixels: int = _BAND_PIXELS) -> list[tuple[int, 
     return [(y0, min(h, y0 + step)) for y0 in range(0, h, step)]
 
 
+def _apply_correction_band(
+    band: np.ndarray,
+    correction,
+    alpha_band: np.ndarray | None,
+    y0: int,
+    y1: int,
+    frame_h: int,
+) -> None:
+    """Apply one local background correction to a float band in place.
+
+    ``correction`` is a coarse additive map in reference coordinates.  Only the
+    rows that belong to this band are sampled, so a 60 MP image never allocates
+    a full-frame correction plane.  ``alpha_band`` feathers the correction out
+    of the foreground.
+    """
+    if correction is None:
+        return
+    hh, w = band.shape[:2]
+    offset = np.asarray(correction.offset, np.float32)
+    gh, gw = offset.shape
+    if cv2 is not None:
+        ys = ((np.arange(y0, y0 + hh, dtype=np.float32) + 0.5)
+              * (gh / float(frame_h)) - 0.5)
+        xs = ((np.arange(w, dtype=np.float32) + 0.5)
+              * (gw / float(w)) - 0.5)
+        map_x, map_y = np.meshgrid(xs, ys)
+        offset = cv2.remap(offset, map_x, map_y, cv2.INTER_LINEAR,
+                           borderMode=cv2.BORDER_REPLICATE)
+    else:  # pragma: no cover - OpenCV is a normal dependency
+        ys = np.clip(((np.arange(y0, y0 + hh) + 0.5) * (gh / frame_h) - 0.5)
+                     .astype(np.int32), 0, gh - 1)
+        xs = np.clip(((np.arange(w) + 0.5) * (gw / w) - 0.5)
+                     .astype(np.int32), 0, gw - 1)
+        offset = offset[ys][:, xs]
+    if alpha_band is not None:
+        offset = offset * alpha_band
+    band += offset[..., None]
+    np.clip(band, 0.0, 1.0, out=band)
+
+
 def _median_network(m: int) -> list[tuple[int, int]]:
     """Batcher odd-even mergesort network for ``m`` values.
 
@@ -380,6 +420,7 @@ def _group_median(
     label: str,
     suffix: str = "",
     on_preview: PreviewFn | None = None,
+    corrections: list | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Accumulate group means and return their per-pixel median.
 
@@ -411,16 +452,27 @@ def _group_median(
     bands = _band_bounds(h, w)
     band_buf = np.empty((max(y1 - y0 for y0, y1 in bands), w, 3), np.float32)
     unit = np.float32(1.0 / 65535.0)
+    alpha_correction = None
+    if corrections is not None and sky_alpha is not None:
+        alpha_correction = (
+            None if float(sky_alpha.min()) >= 0.999 else sky_alpha)
 
     for i in range(n):
         _check_cancel(cancel)
         warped, valid = _warp_frame_u16(arrays[i], transforms[i])
         g = group_of[i]
         dst, cnt = sums[g], counts[g]
+        correction = corrections[i] if corrections is not None else None
         for y0, y1 in bands:
             hh = y1 - y0
             band = band_buf[:hh]
             np.multiply(warped[y0:y1], unit, out=band)
+            if correction is not None:
+                _apply_correction_band(
+                    band, correction,
+                    None if alpha_correction is None
+                    else alpha_correction[y0:y1],
+                    y0, y1, h)
             # Mask the add: windowed warps leave partial values in pixels the
             # validity mask marks as absent, and adding them biased every group
             # mean on the 1-2 px border ring.
@@ -560,6 +612,7 @@ def _stack_select(
     weights: list[float] | None = None,
     preview: "_LivePreview | None" = None,
     ground_plate: np.ndarray | None = None,
+    corrections: list | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     n = len(arrays)
     h, w = arrays[0].shape[:2]
@@ -592,6 +645,7 @@ def _stack_select(
         p0=p0, p1=p_mid,
         label="Integrating frame", suffix=" (pass 1)",
         on_preview=preview,
+        corrections=corrections,
     )
     _check_cancel(cancel)
 
@@ -624,16 +678,27 @@ def _stack_select(
 
     valid_total = 0
     kept_total = 0
+    alpha_correction = None
+    if corrections is not None and sky_alpha is not None:
+        alpha_correction = (
+            None if float(sky_alpha.min()) >= 0.999 else sky_alpha)
 
     for i in range(n):
         _check_cancel(cancel)
         warped, valid = _warp_frame_u16(arrays[i], transforms[i])
         frame_w = 1.0 if frame_weights is None else frame_weights[i]
+        correction = corrections[i] if corrections is not None else None
 
         for y0, y1 in bands:
             hh = y1 - y0
             band = band_f[:hh]
             np.multiply(warped[y0:y1], unit, out=band)
+            if correction is not None:
+                _apply_correction_band(
+                    band, correction,
+                    None if alpha_correction is None
+                    else alpha_correction[y0:y1],
+                    y0, y1, h)
             if bad_pixels is not None:
                 bp = bad_pixels[y0:y1]
                 if bp.any():
@@ -775,6 +840,7 @@ def _stack_freeze(
     ground_index: int | None = None,
     ground_plate: np.ndarray | None = None,
     preview: "_LivePreview | None" = None,
+    corrections: list | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     n = len(arrays)
     h, w = arrays[0].shape[:2]
@@ -784,7 +850,7 @@ def _stack_freeze(
         arrays, transforms, settings, sky_alpha,
         progress, cancel, bad_pixels=bad_pixels, log=None,
         groups=groups, p0=0.05, p1=0.70, weights=weights,
-        preview=preview,
+        preview=preview, corrections=corrections,
     )
     _check_cancel(cancel)
 
@@ -900,6 +966,7 @@ def stack_images(
     ground_plate: np.ndarray | None = None,
     on_preview: PreviewFn | None = None,
     preview_every: int | None = None,
+    corrections: list | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """Stack ``arrays`` onto the reference frame.
 
@@ -950,18 +1017,20 @@ def stack_images(
 
         if method == "accumulate":
             return _stack_accumulate(arrays, transforms, sky_alpha, progress,
-                                     cancel, weights=weights, preview=preview)
+                                     cancel, weights=weights, preview=preview,
+                                     corrections=corrections)
 
         if method == "freeze":
             return _stack_freeze(arrays, transforms, settings, sky_alpha,
                                  progress, cancel, bad_pixels=bad_pixels, log=log,
                                  weights=weights, ground_index=ground_index,
-                                 ground_plate=ground_plate, preview=preview)
+                                 ground_plate=ground_plate, preview=preview,
+                                 corrections=corrections)
 
         return _stack_select(arrays, transforms, settings, sky_alpha,
                              progress, cancel, bad_pixels=bad_pixels, log=log,
                              weights=weights, preview=preview,
-                             ground_plate=ground_plate)
+                             ground_plate=ground_plate, corrections=corrections)
     finally:
         # One 60 MP scratch frame must not outlive the stack that needed it.
         _release_ram_frame()
@@ -978,6 +1047,7 @@ def _stack_accumulate(
     cancel: CancelFn | None,
     weights: list[float] | None = None,
     preview: "_LivePreview | None" = None,
+    corrections: list | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     n = len(arrays)
     h, w = arrays[0].shape[:2]
@@ -987,15 +1057,26 @@ def _stack_accumulate(
     bands = _band_bounds(h, w)
     band_buf = np.empty((max(y1 - y0 for y0, y1 in bands), w, 3), np.float32)
     unit = np.float32(1.0 / 65535.0)
+    alpha_correction = None
+    if corrections is not None and sky_alpha is not None:
+        alpha_correction = (
+            None if float(sky_alpha.min()) >= 0.999 else sky_alpha)
 
     for i in range(n):
         _check_cancel(cancel)
         warped, valid = _warp_frame_u16(arrays[i], transforms[i])
         frame_w = 1.0 if weights is None else weights[i]
+        correction = corrections[i] if corrections is not None else None
         for y0, y1 in bands:
             hh = y1 - y0
             band = band_buf[:hh]
             np.multiply(warped[y0:y1], unit, out=band)
+            if correction is not None:
+                _apply_correction_band(
+                    band, correction,
+                    None if alpha_correction is None
+                    else alpha_correction[y0:y1],
+                    y0, y1, h)
             if frame_w != 1.0:
                 np.multiply(band, frame_w, out=band)
             if valid is None:

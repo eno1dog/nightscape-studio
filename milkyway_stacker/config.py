@@ -286,6 +286,7 @@ class StackSettings:
     hdr: bool = True
     reduce_dynamic_noise: bool = False
     unify_exposure: bool = False
+    local_norm: bool = False            # match each frame's sky background
     frame_weight: bool = False          # inverse-variance frame weights
     auto_streaks: bool = False          # remove satellite/aircraft trails
     homogenize_flats: bool = True
@@ -345,6 +346,15 @@ class StackSettings:
         if self.auto_streaks and self.timelapse:
             problems.append(
                 "Remove satellite trails is not available in a time-lapse.")
+        if self.local_norm and self.mode == "trails":
+            problems.append(
+                "Normalise sky background is not available for star trails.")
+        if self.local_norm and self.method == "align_only":
+            problems.append(
+                "Normalise sky background is not available in Align only mode.")
+        if self.local_norm and self.timelapse:
+            problems.append(
+                "Normalise sky background is not available in a time-lapse.")
         if self.timelapse_sky not in TIMELAPSE_SKIES:
             problems.append("Unknown time-lapse sky behaviour.")
         if not (1 <= int(self.timelapse_fps) <= 120):

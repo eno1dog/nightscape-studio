@@ -206,6 +206,10 @@ class StackPanel(QScrollArea):
         self.noise = ToggleField(
             "Reduce dynamic noise", "align.noise", self.settings.reduce_dynamic_noise)
         section.add(self.noise)
+        self.local_norm = ToggleField(
+            "Normalise sky background", "align.localnorm",
+            self.settings.local_norm)
+        section.add(self.local_norm)
         self.auto_streaks = ToggleField(
             "Remove satellite trails", "align.streaks",
             self.settings.auto_streaks)
@@ -413,6 +417,7 @@ class StackPanel(QScrollArea):
         stars = not trails
         star_ops = stars and not align_only
         timelapse_on = star_ops and self.timelapse.isChecked()
+        self.local_norm.setEnabled(star_ops and not timelapse_on)
         self.auto_streaks.setEnabled(star_ops and not timelapse_on)
         self.frame_weight.setEnabled(
             not trails and method in ("select", "freeze", "accumulate")
@@ -480,6 +485,7 @@ class StackPanel(QScrollArea):
         self.distortion.set_key(
             settings.align_model or _legacy_model(settings.distortion))
         self.noise.setChecked(settings.reduce_dynamic_noise)
+        self.local_norm.setChecked(settings.local_norm)
         self.auto_streaks.setChecked(settings.auto_streaks)
         self.wcs.setChecked(settings.wcs_align)
         self.unify.setChecked(settings.unify_exposure)
@@ -533,6 +539,10 @@ class StackPanel(QScrollArea):
             auto_brightness=False if trails else self.auto_brightness.isChecked(),
             hdr=False if trails else self.hdr.isChecked(),
             reduce_dynamic_noise=self.noise.isChecked(),
+            local_norm=False if (
+                trails or method == "align_only"
+                or self.timelapse.isChecked()
+            ) else self.local_norm.isChecked(),
             auto_streaks=False if (
                 trails or method == "align_only"
                 or self.timelapse.isChecked()

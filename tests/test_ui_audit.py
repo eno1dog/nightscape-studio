@@ -91,7 +91,8 @@ def test_timelapse_disables_inert_controls(app):
     panel = StackPanel(StackSettings(timelapse=True))
     for widget in (panel.lp, panel.hdr, panel.auto_brightness,
                    panel.enhance_stars, panel.merge_pixels,
-                   panel.frame_weight, panel.auto_streaks, panel.color):
+                   panel.frame_weight, panel.auto_streaks, panel.local_norm,
+                   panel.color):
         assert not widget.isEnabled(), f"{widget} should be inert in a time-lapse"
     for widget in (panel.format, panel.tl_frames, panel.tl_sky,
                    panel.tl_video):
@@ -100,7 +101,8 @@ def test_timelapse_disables_inert_controls(app):
     panel.timelapse.setChecked(False)
     for widget in (panel.lp, panel.hdr, panel.auto_brightness,
                    panel.enhance_stars, panel.merge_pixels,
-                   panel.frame_weight, panel.auto_streaks, panel.color):
+                   panel.frame_weight, panel.auto_streaks, panel.local_norm,
+                   panel.color):
         assert widget.isEnabled(), f"{widget} should re-enable when off"
     panel.close()
 
@@ -108,9 +110,11 @@ def test_timelapse_disables_inert_controls(app):
     # control is inert for trails, and align-only writes no stack.
     trails = StackPanel(StackSettings(mode="trails", method="select"))
     assert not trails.auto_streaks.isEnabled()
+    assert not trails.local_norm.isEnabled()
     trails.close()
     align = StackPanel(StackSettings(method="align_only"))
     assert not align.auto_streaks.isEnabled()
+    assert not align.local_norm.isEnabled()
     align.close()
     print("timelapse gating ok")
 
@@ -171,6 +175,30 @@ def test_auto_streak_toggle_round_trips(app):
     print("auto satellite toggle ok")
 
 
+def test_local_norm_toggle_round_trips(app):
+    """The sky-background checkbox must reach settings and respect gating."""
+    panel = StackPanel(StackSettings())
+    assert panel.collect().local_norm is False
+    panel.local_norm.setChecked(True)
+    assert panel.collect().local_norm is True
+
+    panel.set_settings(StackSettings(local_norm=True))
+    assert panel.local_norm.isChecked(), "a saved recipe did not restore it"
+
+    panel.mode.set_key("trails")
+    assert panel.collect().local_norm is False, "trails must drop the setting"
+
+    panel.set_settings(StackSettings(local_norm=True))
+    panel.method.set_key("align_only")
+    assert panel.collect().local_norm is False, "align only drops the setting"
+
+    panel.set_settings(StackSettings(local_norm=True))
+    panel.timelapse.setChecked(True)
+    assert panel.collect().local_norm is False, "a time-lapse drops the setting"
+    panel.close()
+    print("local background toggle ok")
+
+
 def test_display_to_source_uses_source_pixels(app):
     """The loupe/picker must address full-resolution pixels, not the proxy."""
     adj = DevelopSettings()
@@ -200,6 +228,7 @@ def main():
     test_gap_length_bounds_match_engine(app)
     test_base_resolves_by_path(app)
     test_auto_streak_toggle_round_trips(app)
+    test_local_norm_toggle_round_trips(app)
     test_display_to_source_uses_source_pixels(app)
     print("\nALL UI AUDIT TESTS PASSED")
 

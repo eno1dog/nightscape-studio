@@ -332,6 +332,7 @@ def build_settings(args) -> StackSettings:
         trail_blend=args.trail_blend,
         quality_screen=not args.no_screen,
         auto_streaks=bool(args.remove_streaks),
+        local_norm=bool(args.normalize_background),
         light_pollution=args.light_pollution,
         light_pollution_strength=args.light_pollution_strength,
         enhance_stars=args.enhance_stars,
@@ -372,6 +373,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--remove-streaks", action="store_true",
                         help="detect and remove satellite/aircraft trails "
                              "(still stacks only)")
+    parser.add_argument("--normalize-background", action="store_true",
+                        help="match each frame's sky gradient and "
+                             "transparency to the reference (still stacks only)")
     # Taken straight from the engine so the CLI cannot accept a blend the
     # stack rejects (or refuse one it supports).
     parser.add_argument("--trail-blend", default="lighten",
