@@ -16,13 +16,14 @@ workspace.
 
 ## Quick start
 
-1. **Double-click `Nightscape Studio.app`** (or `Nightscape Studio.command`).
-   On first launch the app offers to run `setup.sh`, which creates the local
-   Python environment and installs the dependencies.
+1. **Double-click `Nightscape Studio.command`** (or run `./setup.sh` then
+   `.venv/bin/python -m milkyway_stacker`). On first run the launcher creates
+   the local Python environment and installs the dependencies. `tools/build_app.py`
+   wraps the same launcher in a double-clickable `.app` if you want one.
 2. Drag **light frames** onto the gallery. RAW files from most cameras
    (NEF, CR2/CR3, ARW, RAF, RW2, DNG, …), 8/16-bit PNG, TIFF and JPEG all work.
 3. *(Optional)* add **dark frames** and **flat frames** in the left column.
-4. Pick **Deep sky** or **Star trails** in the Stack inspector.
+4. Pick **Milky Way**, **Deep sky** or **Star trails** in the Stack inspector.
 5. Press **Preview** for a fast low-resolution check, then **Stack**.
 6. The **Develop** workspace opens with the finished stack. Adjust light,
    colour, detail, effects, levels, curves, rotation and crop.
@@ -114,7 +115,9 @@ resolution applied only at export. Controls are grouped into:
 
 - **Presets** — Neutral, Milky Way, Star Trails, Deep Sky. A finished stack
   selects the preset that matches its mode (Star Trails after a trail stack,
-  Milky Way after a deep-sky stack) unless you already edited Develop.
+  Milky Way after a Milky Way stack) unless you already edited Develop. Milky
+  Way and Deep Sky start from an automatic STF stretch measured on the sky
+  itself, so one preset works across very different exposures.
 - **Target** — whole image, sky or foreground, with a feather radius and mask
   editing. Sky and foreground each keep independent adjustments.
 - **Light** — exposure, contrast, highlights, shadows, whites, blacks.
@@ -165,7 +168,9 @@ Star trails is a first-class mode, not a side effect of stacking:
   Detection runs on a 2400 px copy and the boundary is then refined against
   that frame with a guided filter, so the mask follows individual branches at
   full resolution instead of being a soft blob. Bright dusk foregrounds are
-  detected too (the polarity flips). The overlay
+  detected too (the polarity flips), and a frame with no real horizon step — a
+  sky-only shot, or a plain light-pollution gradient — is treated as all sky
+  instead of freezing a smeared copy of the stars onto itself. The overlay
   button shows the result, and manual sky-region edits always override it.
 - **Streak removal**: brush over an aircraft or satellite trail on the canvas,
   then stack again. The painted region is repaired from the other frames.
@@ -327,6 +332,27 @@ channel is never rescaled, so the final brightness stays anchored to Hα.
 
 ---
 
+## Verified on real frames
+
+The Milky Way homework set from
+[photographingspace.com](https://www.photographingspace.com/mw-homework-gallery/)
+— 11 Canon 5D Mark III CR2 frames, 24 mm at f/2.8, ISO 6400, 15 s, fixed
+tripod — stacks unedited through Milky Way + Freeze ground:
+
+| Measurement | Result |
+| --- | --- |
+| Frames | 11 of 11 used, 600 stars detected per frame |
+| Alignment | rotation model, 0.20–0.32 px RMS |
+| Sky noise | 0.0026 → 0.00086 (3.0× lower; √11 = 3.3×) |
+| Output | 5796 × 3870, full-resolution stack in 72 s, 16-bit TIFF |
+| Segmentation | no horizon in the frame, correctly reported as all sky |
+
+The corners of that set carry a red/magenta cast in the RAW frames themselves —
+the lens vignettes heavily wide open and no flats were supplied. Add flats (or
+crop) and the background evens out; the stack is not the cause.
+
+---
+
 ## Project layout
 
 ```
@@ -374,6 +400,7 @@ tests/
 tools/
   bench_core.py    A/B runner: stack, score and develop one frame set
   bench_dso.py     calibrated FITS sequence runner (public-data regression)
+  stack_folder.py  headless stack of a folder, with per-frame report
   score_stack.py   star FWHM / elongation / satellite-streak scoring
   compare_runs.py  markdown comparison table from finished runs
   render_master.py re-develop a saved linear master at full resolution
@@ -404,6 +431,25 @@ tools/
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_ui.py
 .venv/bin/python -m pyflakes milkyway_stacker tests tools
 ```
+
+### Stacking a folder from the terminal
+
+`tools/stack_folder.py` is the command-line twin of the Stack button. It
+classifies lights, darks, flats and bias frames (by subfolder or filename),
+runs the same pipeline the app runs, prints one row per frame (stars, align
+residual, status), measures the sky noise before and after, and writes a
+developed PNG, a 16-bit TIFF and a single-frame-vs-stack comparison:
+
+```sh
+PYTHONPATH=. .venv/bin/python tools/stack_folder.py ~/Pictures/MilkyWay \
+    --mode milky --preview
+
+PYTHONPATH=. .venv/bin/python tools/stack_folder.py ~/Pictures/M31 \
+    --mode stars --darks ~/Pictures/M31/darks --out _runs/m31
+```
+
+Inputs are never modified; outputs go to a new `_runs/` folder unless `--out`
+says otherwise.
 
 ### Benchmarking a real frame set
 
