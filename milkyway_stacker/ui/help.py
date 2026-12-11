@@ -158,7 +158,8 @@ HELP: dict[str, HelpTopic] = {
     "gallery.base": HelpTopic(
         "Base frame",
         "The frame every other frame is aligned to.",
-        "Auto picks the middle of the sequence. A sharp, clean frame with many "
+        "The ★ marks the base. Until you pick one, the middle of the sequence "
+        "is used and marked automatically. A sharp, clean frame with many "
         "stars makes alignment more reliable.",
     ),
     "gallery.darks": HelpTopic(

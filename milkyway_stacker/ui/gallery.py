@@ -666,6 +666,11 @@ class FrameGallery(QFrame):
 
     def _decorate(self):
         base = self.base_index()
+        if base < 0 and self._paths:
+            # Show the frame the stacker will actually use before the user has
+            # picked one: the engine falls back to the middle of the list, and
+            # an invisible reference made that choice look arbitrary.
+            base = len(self._paths) // 2
         for index, path in enumerate(self._paths):
             item = self._items.get(path)
             if item is None:

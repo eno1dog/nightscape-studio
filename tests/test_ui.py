@@ -124,6 +124,9 @@ def main():
         window.flat_panel.add_paths(flats)
         spin(app)
         assert window.gallery.count() == 6
+        # With no explicit base, the middle frame is both used and marked.
+        assert window.gallery.base_path() is None
+        assert window.gallery._items[paths[3]].text().startswith("★ ")
         assert window.dark_panel.count() == 4
         assert window.flat_panel.count() == 3
         assert window.bias_panel.count() == 0
