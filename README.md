@@ -351,6 +351,10 @@ The corners of that set carry a red/magenta cast in the RAW frames themselves â€
 the lens vignettes heavily wide open and no flats were supplied. Add flats (or
 crop) and the background evens out; the stack is not the cause.
 
+The full terminal log, the per-frame table, the before/after image and the
+reason each fix exists are in
+[docs/EXAMPLE_REAL_DATA.md](docs/EXAMPLE_REAL_DATA.md).
+
 ---
 
 ## Project layout
@@ -409,6 +413,9 @@ tools/
   make_icon.py     renders assets/AppIcon.icns
   build_app.py     builds the double-clickable .app bundle
   launcher.c       tiny native bundle launcher
+docs/
+  EXAMPLE_REAL_DATA.md  a full run on 11 real CR2 frames, with the log
+  UI_AUDIT.md      headless layout audit notes
 ```
 
 ### Running the tests
