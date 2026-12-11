@@ -499,6 +499,7 @@ tools/
   launcher.c       tiny native bundle launcher
 docs/
   AUDIT.md         full audit verdicts and evidence
+  ROADMAP.md       prioritised next work, verified claims and non-goals
   EXAMPLE_REAL_DATA.md  a full run on 11 real CR2 frames, with the log
   UI_AUDIT.md      headless layout audit notes
 ```

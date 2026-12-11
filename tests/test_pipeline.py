@@ -14,7 +14,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from milkyway_stacker.config import StackSettings
 from milkyway_stacker.mask import SkyMask
-from milkyway_stacker.pipeline import StackJob, run_job, estimate_stack
+from milkyway_stacker.pipeline import (
+    StackJob, run_job, estimate_stack, _stack_needs_memmap,
+)
 from milkyway_stacker.rawio import decode_image
 from tests.test_core import known_similarity, render_stars, to_u16
 
@@ -280,6 +282,23 @@ def test_live_preview(tmp_root: str):
     print("live preview:", len(shots), "frame(s)")
 
 
+def test_memmap_budget_includes_working_planes():
+    """A 60 MP select stack must cache to disk before the group planes OOM."""
+    ram = 16 * 1024 ** 3
+    select = StackSettings(method="select")
+    # 60 MP, 19 frames: frames alone are ~6.9 GB, but the seven group planes
+    # add ~8 GB, so the loader must stop holding everything resident.
+    assert _stack_needs_memmap(19, 9504, 6336, select, ram) is True
+    # A short 60 MP run still fits the 0.72 budget.
+    assert _stack_needs_memmap(5, 9504, 6336, select, ram) is False
+    # 22 MP / 10 frames is the measured case and must stay in memory.
+    assert _stack_needs_memmap(10, 5760, 3840, select, ram) is False
+    # Trails need fewer planes than select for the same pixels.
+    trails = StackSettings(mode="trails", method="select")
+    assert _stack_needs_memmap(60, 6000, 4000, trails, ram) is False
+    print("memmap budget includes stack working planes")
+
+
 def test_estimate_stack():
     """The preflight should scale with frame count, pixels and method."""
     settings = StackSettings(method="accumulate")
@@ -335,6 +354,7 @@ def main():
         test_frame_weighting(root)
         test_live_preview(root)
         test_estimate_stack()
+        test_memmap_budget_includes_working_planes()
         out = os.path.join(root, "stacked.tif")
         mask = SkyMask(kind="gradient", line=0.72, gradient=0.08)
         settings = StackSettings(

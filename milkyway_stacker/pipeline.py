@@ -419,13 +419,16 @@ def _load_arrays(
                 h, w = arr.shape[:2]
                 alpha = job.mask.alpha(h, w)
                 total_bytes_est = h * w * 3 * 2 * n
-                budget = int(_physical_memory() * 0.40)
-                memmap = (not preview) and total_bytes_est > budget
+                working_bytes = _stack_working_bytes(w, h, settings)
+                memmap = (not preview) and _stack_needs_memmap(
+                    n, w, h, settings, _physical_memory())
                 if memmap:
                     tempdir = tempfile.mkdtemp(prefix="mws_cache_")
                     log(
-                        f"Images are large ({total_bytes_est / 1e9:.1f} GB total); "
-                        "using a temporary disk cache to keep memory low."
+                        f"Images are large ({total_bytes_est / 1e9:.1f} GB "
+                        f"plus about {working_bytes / 1e9:.1f} GB of working "
+                        "planes); using a temporary disk cache to keep memory "
+                        "low."
                     )
                 first = False
             elif arr.shape[:2] != (h, w):
@@ -1247,6 +1250,42 @@ def _align_only_dir(path: str) -> str:
     return root + "_aligned"
 
 
+def _stack_working_bytes(width: int, height: int,
+                         settings: StackSettings) -> int:
+    """Approximate peak bytes of the integration's own working planes.
+
+    Kept next to the loader decision as well as :func:`estimate_stack` so a
+    large stack cannot be estimated as 8 GB and then loaded as 14 GB.  The
+    figures mirror the allocations in :mod:`stack`: float32 RGB planes for
+    group sums, band buffers and the output.
+    """
+    pixels = max(1, int(width)) * max(1, int(height))
+    if settings.mode == "trails":
+        return pixels * 3 * 4 * 3
+    method = settings.method
+    if method in ("select", "freeze"):
+        groups = 5 if pixels * 3 * 4 * 9 > 3.5e9 else 7
+        return pixels * 3 * 4 * (groups + 6)
+    if method == "align_only":
+        return pixels * 3 * 4 * 2
+    return pixels * 3 * 4 * 4
+
+
+def _stack_needs_memmap(frames: int, width: int, height: int,
+                        settings: StackSettings, ram_bytes: int) -> bool:
+    """Whether resident frames plus working planes exceed the RAM budget.
+
+    The old test compared only the decoded frames with 40 % of RAM, so a
+    60 MP select stack could pass while the integration's own group planes
+    added several more gigabytes.  Both terms use the same estimator the UI
+    warns with.
+    """
+    frame_bytes = max(1, int(frames)) * max(1, int(width)) \
+        * max(1, int(height)) * 3 * 2
+    total = frame_bytes + _stack_working_bytes(width, height, settings)
+    return total > int(max(1, int(ram_bytes)) * 0.72)
+
+
 def estimate_stack(frames: int, width: int, height: int,
                    settings: StackSettings) -> tuple[float, float]:
     """Rough peak memory (GB) and wall-clock time (seconds) for a stack.
@@ -1259,20 +1298,13 @@ def estimate_stack(frames: int, width: int, height: int,
     n = max(1, int(frames))
     pixels = max(1, int(width)) * max(1, int(height))
     frame_bytes = pixels * 3 * 2 * n
+    working = _stack_working_bytes(width, height, settings)
 
     if settings.mode == "trails":
-        working = pixels * 3 * 4 * 3
         seconds = 12.0 + n * (0.8 + 0.6 * pixels / 26e6)
     else:
         method = settings.method
         slower = method in ("select", "freeze")
-        if slower:
-            groups = 5 if pixels * 3 * 4 * 9 > 3.5e9 else 7
-            working = pixels * 3 * 4 * (groups + 6)
-        elif method == "align_only":
-            working = pixels * 3 * 4 * 2
-        else:
-            working = pixels * 3 * 4 * 4
         seconds = 20.0 + n * (1.1 + 2.0 * pixels / 26e6)
         if slower:
             seconds *= 1.35
