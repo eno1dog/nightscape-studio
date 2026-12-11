@@ -104,6 +104,10 @@ class StackResult:
     # their output again in Develop amplifies the sky noise.  ``image`` keeps
     # them so the stack workspace and a direct Stack & Save look finished.
     linear_image: np.ndarray | None = None
+    # Plate solution of the output grid (the reference frame's, in the pixel
+    # coordinates of ``image``); written into a FITS export so a stack can be
+    # opened in an astrometry-aware tool.
+    wcs: object | None = None
 
 
 @dataclass
@@ -1173,10 +1177,11 @@ def _crop_timelapse(
     return image[inset:h - inset, inset:w - inset]
 
 
-def _save_result(out: np.ndarray, path: str, settings, still: bool) -> str:
+def _save_result(out: np.ndarray, path: str, settings, still: bool,
+                 wcs=None) -> str:
     """Write one result, turning filesystem errors into a readable message."""
     try:
-        return save_result(out, path, settings, still=still)
+        return save_result(out, path, settings, still=still, wcs=wcs)
     except PipelineError:
         raise
     except Exception as exc:
@@ -1397,6 +1402,7 @@ def run_job(
         stack_started = time.perf_counter()
         linear_image = None
         timelapse_display = False
+        output_wcs = None
         try:
             if settings.timelapse and not job.preview \
                     and settings.mode in ("stars", "milky") \
@@ -1719,10 +1725,17 @@ def run_job(
                 timings["enhance"] = time.perf_counter() - enhance_started
                 image = out
                 out_paths = []
+                # The output grid is the reference frame's grid, so the
+                # reference plate solution describes the stack (previews are
+                # excluded: the preview path never writes a file).
                 if not job.preview:
+                    wcs_list = getattr(loaded, "wcs", None) or []
+                    if base < len(wcs_list):
+                        output_wcs = wcs_list[base]
                     if job.output_path:
                         path = _save_result(
-                            out, job.output_path, settings, still_input)
+                            out, job.output_path, settings, still_input,
+                            wcs=output_wcs)
                         out_paths = [path]
                         log(f"Saved {path}")
                     elif not job.keep_image:
@@ -1781,6 +1794,7 @@ def run_job(
             output_paths=out_paths,
             linear_image=(linear_image
                           if (job.keep_image or job.preview) else None),
+            wcs=output_wcs,
         )
     except CalibrationError as exc:
         raise PipelineError(str(exc)) from exc

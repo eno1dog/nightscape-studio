@@ -232,6 +232,30 @@ class Wcs:
         """Approximate pixel scale in degrees per pixel."""
         return float(np.sqrt(abs(np.linalg.det(self.cd))))
 
+    def to_header(self) -> dict:
+        """FITS cards describing this solution, ready for ``write_fits``.
+
+        Only the geometric keys are emitted: the CD matrix is always written
+        (rather than CDELT/PC) because it is what was parsed, so a round trip
+        through ``from_header`` returns the same solution.
+        """
+        cd = np.asarray(self.cd, np.float64)
+        return {
+            "CTYPE1": self.ctype[0],
+            "CTYPE2": self.ctype[1],
+            "CUNIT1": "deg",
+            "CUNIT2": "deg",
+            "CRPIX1": float(self.crpix[0]),
+            "CRPIX2": float(self.crpix[1]),
+            "CRVAL1": float(self.crval[0]),
+            "CRVAL2": float(self.crval[1]),
+            "CD1_1": float(cd[0, 0]),
+            "CD1_2": float(cd[0, 1]),
+            "CD2_1": float(cd[1, 0]),
+            "CD2_2": float(cd[1, 1]),
+            "RADESYS": "ICRS",
+        }
+
 
 # ---------------------------------------------------------------------------
 # Pairwise pixel transform

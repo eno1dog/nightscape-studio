@@ -65,6 +65,65 @@ def test_round_trip():
     print("pixel <-> sky round trip ok")
 
 
+def test_header_round_trip():
+    """``to_header`` must describe the same geometry ``from_header`` reads."""
+    wcs = base_wcs().scaled(0.5, 0.75)
+    back = Wcs.from_header(wcs.to_header())
+    assert back is not None
+    assert np.allclose(back.cd, wcs.cd, rtol=0, atol=1e-15)
+    assert np.allclose(back.crpix, wcs.crpix)
+    assert np.allclose(back.crval, wcs.crval)
+    assert back.ctype == wcs.ctype
+    for x, y in ((0.0, 0.0), (500.25, 450.75)):
+        assert np.allclose(back.pixel_to_sky(x, y), wcs.pixel_to_sky(x, y),
+                           atol=1e-12)
+    print("to_header round trip ok")
+
+
+def test_pipeline_writes_wcs_to_fits():
+    """A stacked FITS must carry the reference frame's sky solution."""
+    import tempfile
+
+    from milkyway_stacker.config import StackSettings
+    from milkyway_stacker.fitsio import read_fits, write_fits
+    from milkyway_stacker.pipeline import StackJob, run_job
+    from tests.test_core import render_stars
+
+    frame_h, frame_w = 600, 800
+    base = render_stars(frame_h, frame_w, seed=77, n=240)
+    wcs = base_wcs().scaled(frame_w / WIDTH, frame_h / HEIGHT)
+    shifts = ((0, 0), (12, 7), (-9, 11))
+    paths = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, (dx, dy) in enumerate(shifts):
+            frame = np.roll(np.roll(base, dy, axis=0), dx, axis=1)
+            # The star pattern of a frame shifted by (dx, dy) lands on the
+            # same sky when its reference pixel moves the other way.
+            shifted = Wcs(crpix=(wcs.crpix[0] - dx, wcs.crpix[1] - dy),
+                          crval=wcs.crval, cd=wcs.cd, ctype=wcs.ctype)
+            path = os.path.join(tmp, f"frame_{i}.fits")
+            write_fits(path, frame, header=shifted.to_header(), float32=True)
+            paths.append(path)
+
+        out = os.path.join(tmp, "stack.fits")
+        job = StackJob(
+            star_paths=paths, base_index=0, output_path=out,
+            settings=StackSettings(mode="stars", method="accumulate",
+                                   output_format="fits", wcs_align=True,
+                                   auto_segment=False),
+        )
+        result = run_job(job)
+        assert os.path.isfile(out), result.stats
+        _data, header = read_fits(out)
+        written = Wcs.from_header(header)
+        assert written is not None, sorted(header)
+        assert np.allclose(written.crval, wcs.crval, atol=1e-9)
+        assert np.allclose(written.crpix, wcs.crpix, atol=1e-6)
+        assert np.allclose(written.cd, wcs.cd, rtol=0, atol=1e-12)
+        assert result.wcs is not None
+    print("pipeline writes WCS to FITS: ok")
+
+
 def test_scaled():
     wcs = base_wcs()
     small = wcs.scaled(0.5)
@@ -206,6 +265,8 @@ def test_seeded_alignment():
 
 def main():
     test_round_trip()
+    test_header_round_trip()
+    test_pipeline_writes_wcs_to_fits()
     test_scaled()
     test_header_parsing()
     test_homography()

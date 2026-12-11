@@ -96,7 +96,8 @@ def save_linear_tiff(arr16: np.ndarray, path: str, description: str = "") -> str
     return path
 
 
-def save_result(img: np.ndarray, path: str, settings, *, still: bool = False) -> str:
+def save_result(img: np.ndarray, path: str, settings, *, still: bool = False,
+                wcs=None) -> str:
     """Encode a scene-linear float image once and write it to ``path``.
 
     ``settings.output_format`` selects 16-bit TIFF, 8-bit TIFF, JPEG or PNG.
@@ -104,6 +105,10 @@ def save_result(img: np.ndarray, path: str, settings, *, still: bool = False) ->
     ``still`` is kept for callers that distinguish already-developed input, but
     it no longer changes the picture: the same stack must look the same in
     every format.
+
+    ``wcs`` is an optional :class:`~milkyway_stacker.wcs.Wcs` describing the
+    output grid.  It is written into a FITS export (and ignored by the raster
+    formats, which have no standard place for it).
     """
     fmt = (getattr(settings, "output_format", "tiff") or "tiff").lower()
     if fmt not in _FORMAT_EXTENSION:
@@ -116,9 +121,16 @@ def save_result(img: np.ndarray, path: str, settings, *, still: bool = False) ->
         # sRGB-encoded display copy.
         from .fitsio import write_fits
         path = ensure_extension(path, fmt)
+        header = wcs.to_header() if wcs is not None else None
+        if header is not None:
+            header = dict(header)
+            header["HISTORY"] = [
+                f"Stacked by {APP_NAME} {APP_VERSION}",
+                f"{settings.describe()}",
+            ]
         return write_fits(
             path, np.clip(np.asarray(img, np.float32), 0.0, 1.0),
-            float32=True)
+            header=header, float32=True)
     if space == "linear" and fmt != "tiff":
         raise OutputError(
             "Linear output needs 16-bit TIFF or FITS: 8-bit formats cannot "

@@ -353,7 +353,9 @@ tools/audit_ui.py`.
   turns a sparse field from a coin flip into a one-pass fit, and a frame that
   still fails is retried from its nearest aligned neighbour. The toggle lives
   in **Align + sky → Use FITS plate solution**; frames without a header simply
-  use normal star matching.
+  use normal star matching. A stacked FITS export carries the reference frame's
+  solution (scaled to the output grid) and a `HISTORY` record, so the result can
+  be opened in an astrometry-aware tool.
 - Every alignment reports its residual; frames whose star match is too weak are
   skipped and counted instead of silently dragging the stack.
 - **Frame weighting** is optional and off by default. Each frame's sky noise is
@@ -626,7 +628,7 @@ is ordered by dependency. Items marked **done** are implemented and covered by
 | DSO-4 | **Narrowband** | partial | **File → Combine Narrowband Masters…** reads Hα/OIII/SII masters, star-aligns them (filter wheels shift the field and refocusing changes the scale), levels each sky to Hα, and maps the filters onto RGB with HOO, SHO or HSO. Still missing: continuum subtraction (needs a matching broadband channel) and a filter-wheel shift model that also corrects rotation. |
 | DSO-5 | **Rejection tuned for DSO** | partial | Sigma clipping already rejects satellites and cosmic rays. Still missing: local normalisation before clipping, FWHM-weighted rejection, and a per-frame weight map instead of one scalar. |
 | DSO-6 | **Sensor defects in linear data** | partial | Hot pixels are mapped from the master dark and repaired with a 3×3 median; whole stuck columns and rows are detected separately and rebuilt by interpolating their clean neighbours (a median cannot fix a one-pixel-wide line). Still missing: adaptive debanding and amp-glow modelling. |
-| DSO-7 | **Export and interchange** | done | FITS read/write (8/16/32-bit, BZERO, WCS keywords preserved), 32-bit float FITS output, linear 16-bit TIFF with a linear transfer tag, and a linear JPG/PNG refusal so a tone curve cannot be faked by the format. |
+| DSO-7 | **Export and interchange** | done | FITS read/write (8/16/32-bit, BZERO, WCS keywords preserved), 32-bit float FITS output, the reference plate solution written into a stacked FITS, linear 16-bit TIFF with a linear transfer tag, and a linear JPG/PNG refusal so a tone curve cannot be faked by the format. |
 
 The gating question for the remaining items was data, not code. Calibration is
 proven on synthetic ground truth (known bias, dark current, defect positions, a

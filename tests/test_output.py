@@ -94,6 +94,35 @@ def test_formats_write_what_they_say():
         print("formats: ok")
 
 
+def test_fits_carries_the_plate_solution():
+    """A stacked FITS must describe its own grid, so astrometry still works."""
+    from milkyway_stacker.wcs import Wcs
+
+    wcs = Wcs(
+        crpix=(48.5, 32.5),
+        crval=(210.25, -12.5),
+        cd=np.array([[0.001, 0.0002], [-0.0001, 0.0009]], np.float64),
+    )
+    img = _gradient()
+    settings = StackSettings(output_format="fits", color_space="linear")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = save_result(img, os.path.join(tmp, "stack.fits"), settings,
+                           wcs=wcs)
+        from milkyway_stacker.fitsio import read_fits
+        _data, header = read_fits(path)
+        back = Wcs.from_header(header)
+        assert back is not None
+        assert np.allclose(back.cd, wcs.cd, atol=1e-15)
+        assert np.allclose(back.crpix, wcs.crpix)
+        assert np.allclose(back.crval, wcs.crval)
+        assert header.get("RADESYS") == "ICRS"
+        # Raster formats ignore the solution rather than writing a sidecar.
+        tif = save_result(img, os.path.join(tmp, "stack.tif"),
+                          StackSettings(output_format="tiff"), wcs=wcs)
+        assert os.path.isfile(tif)
+    print("fits plate solution: ok")
+
+
 def test_quality_dither_and_icc():
     img = _gradient()
     flat = np.full((128, 128, 3), 0.5, np.float32)
@@ -158,6 +187,7 @@ def main() -> None:
     test_extensions()
     test_uint8_scaling()
     test_formats_write_what_they_say()
+    test_fits_carries_the_plate_solution()
     test_quality_dither_and_icc()
     test_non_srgb_is_untagged()
     test_save_image_fits_is_linear()
