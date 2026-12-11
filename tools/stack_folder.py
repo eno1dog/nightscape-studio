@@ -118,6 +118,31 @@ def _role_word(text: str) -> str | None:
     return roles.pop() if len(roles) == 1 else None
 
 
+def _filename_role(name: str) -> str | None:
+    """The role a file name denotes, or ``None``.
+
+    A file name is only trusted when every other alphabetic token is a
+    calibration qualifier ("frames", "subs") or a camera prefix that carries
+    digits ("DSC0123", "IMG_0001").  That keeps "dark_001" and "bias_DSC01"
+    calibration while a place name such as "Dark Sky Park 003.jpg" stays a
+    light frame.
+    """
+    stem = os.path.splitext(name)[0].lower()
+    roles: set[str] = set()
+    for word in re.split(r"[^a-z0-9]+", stem):
+        if not word:
+            continue
+        if any(ch.isdigit() for ch in word):
+            continue
+        if word in _QUALIFIERS:
+            continue
+        found = _role_words_in(word)
+        if not found:
+            return None
+        roles |= found
+    return roles.pop() if len(roles) == 1 else None
+
+
 def _role_for(relative: str, name: str) -> str:
     """Classify a file from its folder and filename, light as the fallback.
 
@@ -126,9 +151,9 @@ def _role_for(relative: str, name: str) -> str:
     "Dark Frames") decides.  A folder name is never substring-matched: a place
     called "Dark Sky Park" is not a folder of dark frames.
     """
-    roles = _role_words_in(os.path.splitext(name)[0])
-    if len(roles) == 1:
-        return roles.pop()
+    role = _filename_role(name)
+    if role is not None:
+        return role
     parts = [part for part in re.split(r"[\\/]+", relative.lower()) if part]
     for part in reversed(parts):
         role = _role_word(part)
@@ -137,13 +162,47 @@ def _role_for(relative: str, name: str) -> str:
     return "light"
 
 
-def scan_folder(folder: str) -> dict[str, list[str]]:
+def _previous_outputs(folder: str) -> set[str]:
+    """Base names this CLI wrote into ``folder`` on an earlier run.
+
+    ``--out`` may point at the source folder itself.  Without this the next
+    scan would treat ``single_frame.png`` and friends as light frames and
+    stack its own previews.  Only names recorded in the previous report are
+    skipped, so ordinary user files are never hidden.
+    """
+    report = os.path.join(folder, "report.json")
+    try:
+        with open(report, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        outputs = data.get("outputs") or {}
+    except (OSError, ValueError, TypeError):
+        return set()
+    if not isinstance(outputs, dict):
+        return set()
+    names: set[str] = set()
+    for value in outputs.values():
+        if not isinstance(value, str):
+            continue
+        name = os.path.basename(os.path.normpath(value))
+        if name:
+            names.add(name)
+    return names
+
+
+def scan_folder(folder: str, exclude: set[str] | None = None,
+                skip_dir: str | None = None) -> dict[str, list[str]]:
     found = {role: [] for role in _ROLE_WORDS}
     folder = os.path.abspath(os.path.expanduser(folder))
+    excluded = {name.lower() for name in (exclude or set())}
+    skip_dir = os.path.abspath(skip_dir) if skip_dir else ""
     for root, dirs, files in os.walk(folder):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        if skip_dir and skip_dir != folder \
+                and os.path.abspath(root) == skip_dir:
+            dirs[:] = []
+            continue
         for name in sorted(files, key=natural_key):
-            if name.startswith("."):
+            if name.startswith(".") or name.lower() in excluded:
                 continue
             if os.path.splitext(name)[1].lower() not in IMAGE_EXTENSIONS:
                 continue
@@ -358,30 +417,50 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {problem}", file=sys.stderr)
         return 2
 
-    if os.path.isfile(source):
-        lights = [source]
-        scanned = {role: [] for role in _ROLE_WORDS}
-    else:
-        scanned = scan_folder(source)
-        lights = scanned["light"]
-        if not lights:  # a folder of lights with no telling names
-            lights = list_images(source)
-    if args.limit > 0:
-        lights = lights[: args.limit]
-    if not lights:
-        print(f"No supported images found in {source}", file=sys.stderr)
-        return 2
-
-    darks = list_images(args.darks) if args.darks else scanned["dark"]
-    flats = list_images(args.flats) if args.flats else scanned["flat"]
-    bias = list_images(args.bias) if args.bias else scanned["bias"]
-
+    # Resolve the destination before scanning: when it points inside the
+    # source tree, its own frames must not become the next run's input.
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     slug = re.sub(r"[^A-Za-z0-9]+", "_", os.path.basename(source.rstrip("/")))
     out_dir = args.out or os.path.join(
         ROOT, "_runs", f"test_{slug or 'frames'}_{args.mode}_{stamp}")
     out_dir = os.path.abspath(os.path.expanduser(out_dir))
     os.makedirs(out_dir, exist_ok=True)
+
+    if os.path.isfile(source):
+        lights = [source]
+        scanned = {role: [] for role in _ROLE_WORDS}
+    else:
+        excluded = _previous_outputs(source)
+        scanned = scan_folder(source, exclude=excluded, skip_dir=out_dir)
+        lights = scanned["light"]
+        if (not lights and not any(scanned[role] for role in ("dark", "flat",
+                                                              "bias"))):
+            # A folder of lights with no telling file or folder names.
+            lights = list_images(source)
+            if out_dir != source:
+                lights = [p for p in lights
+                          if os.path.dirname(os.path.abspath(p))
+                          != out_dir]
+            lights = [p for p in lights
+                      if os.path.basename(p).lower() not in excluded]
+    if args.limit > 0:
+        lights = lights[: args.limit]
+    if not lights:
+        calibration = sum(len(scanned[role])
+                          for role in ("dark", "flat", "bias"))
+        if calibration and not os.path.isfile(source):
+            print(
+                f"No light frames found in {source}; all {calibration} "
+                "supported image(s) were classified as calibration frames.",
+                file=sys.stderr)
+        else:
+            print(f"No supported images found in {source}", file=sys.stderr)
+        return 2
+
+    darks = list_images(args.darks) if args.darks else scanned["dark"]
+    flats = list_images(args.flats) if args.flats else scanned["flat"]
+    bias = list_images(args.bias) if args.bias else scanned["bias"]
+
 
     output_path = ""
     if settings.timelapse and not args.preview:
@@ -438,7 +517,8 @@ def main(argv: list[str] | None = None) -> int:
         result = run_job(job, progress=progress, log=log,
                          cancel=lambda: cancelled["flag"])
     except CancelledError:
-        print("\nCancelled; no output written.", file=sys.stderr)
+        print("\nCancelled; files finished before the cancel are kept.",
+              file=sys.stderr)
         return 130
     except PipelineError as exc:
         print(f"\nPipeline error:\n{exc}", file=sys.stderr)

@@ -193,6 +193,24 @@ def test_recipe_validation_roundtrip():
         target = write_and_load(
             lambda data: data.__setitem__("develop", {"edge": "not-a-number"}))
         _expect(RecipeError, lambda: Recipe.load(target), target)
+
+        # Hand-edited numbers must fail here, with the field named, rather than
+        # loading and crashing the UI when the panel reads them.
+        for block, key, value in (
+            ("stack", "reject_low", "abc"),
+            ("stack", "timelapse_fps", None),
+            ("stack", "gap_length", [1]),
+            ("stack", "trail_tail", float("inf")),
+            ("stack", "preview_max_images", "many"),
+            ("develop", "edge", "wide"),
+            ("export", "quality", "best"),
+        ):
+            def mutate(data, block=block, key=key, value=value):
+                data.setdefault(block, {})[key] = value
+            target = write_and_load(mutate)
+            exc = _expect(RecipeError, lambda target=target: Recipe.load(target))
+            assert target in str(exc), (target, str(exc))
+            assert key in str(exc), (key, str(exc))
     print("recipe validation and round trip: ok")
 
 

@@ -107,19 +107,45 @@ def _read_header(handle) -> dict:
     return header
 
 
+def _header_int(header: dict, key: str, default: int = 0) -> int:
+    """Read a numeric FITS card, reporting the keyword instead of a traceback."""
+    value = header.get(key, default)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise FitsError(
+            f"FITS header {key} is not a whole number ({value!r}).") from exc
+
+
+def _header_float(header: dict, key: str, default: float = 0.0) -> float:
+    value = header.get(key, default)
+    if value is None:
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise FitsError(
+            f"FITS header {key} is not a number ({value!r}).") from exc
+    if not math.isfinite(number):
+        raise FitsError(f"FITS header {key} is not a finite number.")
+    return number
+
+
 def _skip_hdu(handle, header: dict):
     """Move the file pointer past this HDU's data (used for empty primaries)."""
-    naxis = int(header.get("NAXIS", 0) or 0)
+    naxis = _header_int(header, "NAXIS", 0)
     if naxis == 0:
         return
     if naxis < 0:
         raise FitsError(f"Invalid FITS NAXIS {naxis}.")
-    bitpix = int(header.get("BITPIX", 0) or 0)
+    bitpix = _header_int(header, "BITPIX", 0)
     if bitpix not in _BITPIX:
         raise FitsError(f"Unsupported FITS BITPIX {bitpix}.")
     count = 1
     for axis in range(1, naxis + 1):
-        length = int(header.get(f"NAXIS{axis}", 0) or 0)
+        length = _header_int(header, f"NAXIS{axis}", 0)
         if length < 0:
             raise FitsError(f"Invalid FITS NAXIS{axis} {length}.")
         count *= length
@@ -141,22 +167,22 @@ def read_fits(path: str) -> tuple[np.ndarray, dict]:
     """Read the first image HDU and return ``(float32 array, header)``."""
     with open(path, "rb") as handle:
         header = _read_header(handle)
-        while int(header.get("NAXIS", 0) or 0) <= 0:
+        while _header_int(header, "NAXIS", 0) <= 0:
             _skip_hdu(handle, header)
             if not handle.read(1):
                 raise FitsError("This FITS file has no image data.")
             handle.seek(-1, os.SEEK_CUR)
             header = _read_header(handle)
-        bitpix = int(header.get("BITPIX", 0) or 0)
+        bitpix = _header_int(header, "BITPIX", 0)
         dtype = _BITPIX.get(bitpix)
         if dtype is None:
             raise FitsError(f"Unsupported FITS BITPIX {bitpix}.")
-        naxis = int(header["NAXIS"])
+        naxis = _header_int(header, "NAXIS", 0)
         if naxis not in (2, 3):
             raise FitsError(
                 f"FITS image has {naxis} axes; only 2-D images and 3-D "
                 "colour cubes are supported.")
-        shape = tuple(int(header.get(f"NAXIS{i}", 0) or 0)
+        shape = tuple(_header_int(header, f"NAXIS{i}", 0)
                       for i in range(naxis, 0, -1))
         if any(length <= 0 for length in shape):
             raise FitsError(f"Invalid FITS image dimensions {shape}.")
@@ -169,8 +195,10 @@ def read_fits(path: str) -> tuple[np.ndarray, dict]:
         if len(raw) < count * dtype.itemsize:
             raise FitsError("The FITS data block is truncated.")
         data = np.frombuffer(raw, dtype=dtype).reshape(shape).astype(np.float32)
-    bscale = float(header.get("BSCALE", 1.0) or 1.0)
-    bzero = float(header.get("BZERO", 0.0) or 0.0)
+    bscale = _header_float(header, "BSCALE", 1.0)
+    bzero = _header_float(header, "BZERO", 0.0)
+    if bscale == 0.0:
+        raise FitsError("FITS header BSCALE is zero.")
     if bscale != 1.0 or bzero != 0.0:
         data = data * bscale + bzero
     data = _to_rgb_planes(data)

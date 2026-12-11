@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+import math
+from dataclasses import MISSING, asdict, dataclass, field
 from typing import Any
 
 APP_NAME = "Nightscape Studio"
@@ -201,6 +202,63 @@ PRESET_LABELS = {
 }
 
 
+def _coerce_number(value, name: str, integer: bool):
+    """Read a recipe number, naming the field when it is not one.
+
+    ``StackSettings.from_dict`` used to pass values straight to the dataclass,
+    so a hand-edited recipe with ``"reject_low": "abc"`` loaded happily and
+    crashed much later inside the UI.  Coercing here keeps corrupt files in
+    the recorder, where the caller can report the field and the path.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f'"{name}" must be a number.')
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError(f'"{name}" must be a number.')
+        try:
+            number = float(text)
+        except ValueError as exc:
+            raise ValueError(f'"{name}" must be a number.') from exc
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        raise ValueError(f'"{name}" must be a number.')
+    if not math.isfinite(number):
+        raise ValueError(f'"{name}" must be a finite number.')
+    if integer:
+        if not number.is_integer():
+            raise ValueError(f'"{name}" must be a whole number.')
+        return int(number)
+    return number
+
+
+def _coerce_known(cls, values: dict[str, Any], where: str) -> dict[str, Any]:
+    """Type-check the fields of a settings dict before constructing it."""
+    out = dict(values)
+    for name, definition in cls.__dataclass_fields__.items():
+        if name not in out:
+            continue
+        default = definition.default
+        if default is MISSING:          # default_factory: handled by caller
+            continue
+        value = out[name]
+        if isinstance(default, bool):
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int) and value in (0, 1):
+                out[name] = bool(value)
+                continue
+            raise ValueError(f'"{where}.{name}" must be true or false.')
+        if isinstance(default, int):
+            out[name] = _coerce_number(value, f"{where}.{name}", True)
+        elif isinstance(default, float):
+            out[name] = _coerce_number(value, f"{where}.{name}", False)
+        elif isinstance(default, str) and not isinstance(value, str):
+            raise ValueError(f'"{where}.{name}" must be text.')
+    return out
+
+
 @dataclass
 class StackSettings:
     """All stacking options exposed in the UI."""
@@ -318,6 +376,7 @@ class StackSettings:
         data = data or {}
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
         values = {k: v for k, v in data.items() if k in known}
+        values = _coerce_known(cls, values, "stack")
         # Recipes saved before ``align_model`` existed carry ``distortion``.
         if not values.get("align_model"):
             legacy = str(data.get("distortion") or "off")
@@ -413,6 +472,7 @@ class Adjustments:
         data = data or {}
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
         values = {k: v for k, v in data.items() if k in known}
+        values = _coerce_known(cls, values, "develop")
         if "curve_points" in values:
             values["curve_points"] = [list(map(float, p)) for p in values["curve_points"]]
         return cls(**values)
@@ -499,6 +559,7 @@ class DevelopSettings:
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "DevelopSettings":
         data = data or {}
+        data = _coerce_known(cls, data, "develop")
         crop = data.get("crop")
         return cls(
             whole=Adjustments.from_dict(data.get("whole")),
@@ -542,6 +603,7 @@ class ExportSettings:
         data = data or {}
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
         values = {k: v for k, v in data.items() if k in known}
+        values = _coerce_known(cls, values, "export")
         if values.get("color_space") == "adobe":
             values["color_space"] = "srgb"
         if values.get("color_space") not in COLOR_SPACES:

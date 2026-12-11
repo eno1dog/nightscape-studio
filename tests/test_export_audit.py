@@ -127,6 +127,9 @@ def test_role_classification() -> None:
         (("Dark Frames", "IMG_0004.NEF"), "dark"),
         (("Dark Sky Park", "light_001.jpg"), "light"),
         (("Dark Sky Park", "DSC_0007.jpg"), "light"),
+        (("", "Dark Sky Park 003.jpg"), "light"),
+        (("", "dark sky park 004.CR2"), "light"),
+        (("", "dark_sky_park_005.jpg"), "light"),
         (("Light Frames", "IMG_0005.jpg"), "light"),
         (("nightscape", "IMG_0006.jpg"), "light"),
     ]
@@ -155,6 +158,50 @@ def test_trail_blend_choices_match_engine() -> None:
         else:  # pragma: no cover
             raise AssertionError(f"argparse accepted unknown blend {invalid!r}")
     print("  trail blend menu matches the engine: ok")
+
+
+def test_cli_scan_ignores_its_own_outputs() -> None:
+    """A second --out run must not stack the first run's previews."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in ("IMG_0001.png", "IMG_0002.png"):
+            with open(os.path.join(tmp, name), "wb") as handle:
+                handle.write(b"light")
+        # Outputs recorded by the first run, in the same folder.
+        for name in ("single_frame.png", "stack_preview.png", "report.json"):
+            with open(os.path.join(tmp, name), "wb") as handle:
+                handle.write(b"output")
+        with open(os.path.join(tmp, "report.json"), "w", encoding="utf-8") as f:
+            f.write('{"outputs": {"preview": "%s", "single": "%s"}}' % (
+                os.path.join(tmp, "stack_preview.png"),
+                os.path.join(tmp, "single_frame.png")))
+        excluded = stack_folder._previous_outputs(tmp)
+        assert excluded == {"single_frame.png", "stack_preview.png"}, excluded
+        scanned = stack_folder.scan_folder(tmp, exclude=excluded)
+        assert len(scanned["light"]) == 2, scanned["light"]
+        assert all(os.path.basename(p) not in excluded
+                   for p in scanned["light"]), scanned["light"]
+
+        # A destination subfolder is skipped entirely.
+        out = os.path.join(tmp, "out")
+        os.makedirs(out)
+        with open(os.path.join(out, "IMG_0003.png"), "wb") as handle:
+            handle.write(b"output")
+        scanned = stack_folder.scan_folder(tmp, exclude=excluded,
+                                           skip_dir=out)
+        assert len(scanned["light"]) == 2, scanned["light"]
+
+    # A calibration-only folder is refused instead of stacked as lights.
+    with tempfile.TemporaryDirectory() as tmp:
+        for index in range(3):
+            with open(os.path.join(tmp, f"dark_{index:03d}.png"), "wb") as h:
+                h.write(b"dark")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = stack_folder.main([tmp, "--out", os.path.join(tmp, "out")])
+        assert code == 2, code
+        assert "No light frames" in err.getvalue(), err.getvalue()
+    print("  CLI scan ignores its own outputs: ok")
 
 
 def test_report_provenance_is_share_safe() -> None:
@@ -219,6 +266,7 @@ def main() -> None:
     test_multiply_warp_border()
     test_sequence_cleanup_is_non_destructive()
     test_role_classification()
+    test_cli_scan_ignores_its_own_outputs()
     test_report_provenance_is_share_safe()
     test_trail_blend_choices_match_engine()
     test_movie_comet_matches_still_tail()

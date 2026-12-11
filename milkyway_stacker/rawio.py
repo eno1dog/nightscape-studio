@@ -479,7 +479,13 @@ def decode_image(
         israw = True
         linear = True
     elif ext in TIFF_EXTENSIONS:
-        arr, linear = _read_tiff(path)
+        try:
+            arr, linear = _read_tiff(path)
+        except ImageLoadError:
+            raise
+        except Exception as exc:  # a decoder must not leak its own traceback
+            raise ImageLoadError(
+                f"Could not read TIFF file:\n{path}\n\n{exc}") from exc
         israw = False
     elif ext in FITS_EXTENSIONS:
         arr, header = _read_fits_frame(path)
@@ -488,7 +494,13 @@ def decode_image(
     else:
         # ``_read_still`` already removed the sRGB transfer curve: stacking and
         # develop math work in linear light.
-        arr = _read_still(path)
+        try:
+            arr = _read_still(path)
+        except ImageLoadError:
+            raise
+        except Exception as exc:
+            raise ImageLoadError(
+                f"Could not read image file:\n{path}\n\n{exc}") from exc
         israw = False
         linear = False
 
