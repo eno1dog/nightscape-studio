@@ -1,6 +1,8 @@
 #!/bin/sh
 # Sequential A/B runs so the 16 GB machine never holds two full-resolution
-# stacks at once.  All deliverables land in "program test/outputs".
+# stacks at once.  Deliverables land in `_runs/ab` by default; override with
+# NIGHTSCAPE_OUT.  The frame folders default to `../program test/...` beside the
+# repo and can be overridden with NIGHTSCAPE_CORE / NIGHTSCAPE_TRAIL.
 #
 # Usage:  sh tools/run_ab.sh [start-step] [review|full] [end-step]
 #
@@ -9,9 +11,10 @@
 # native frame size (streaming + memmap cache, so it needs disk and time).
 set -u
 cd "$(dirname "$0")/.." || exit 1
+ROOT=$(pwd)
 PY=.venv/bin/python
 BENCH=tools/bench_core.py
-OUT="/Users/liammecklenburg/Desktop/program test/outputs"
+OUT="${NIGHTSCAPE_OUT:-$ROOT/_runs/ab}"
 mkdir -p "$OUT"
 
 MODE="${2:-review}"
@@ -44,8 +47,8 @@ base_run() {
     echo "=== $label done $(date +%H:%M:%S)  free:$(df -g / | tail -1 | awk '{print $4}')G"
 }
 
-CORE="/Users/liammecklenburg/Desktop/program test/core test input"
-TRAIL="/Users/liammecklenburg/Desktop/program test/trail test input"
+CORE="${NIGHTSCAPE_CORE:-$ROOT/../program test/core test input}"
+TRAIL="${NIGHTSCAPE_TRAIL:-$ROOT/../program test/trail test input}"
 
 START=${1:-1}
 END=${3:-99}

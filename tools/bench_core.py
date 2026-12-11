@@ -33,8 +33,9 @@ from milkyway_stacker.export import save_image  # noqa: E402
 from milkyway_stacker.mask import SkyMask  # noqa: E402
 from milkyway_stacker.pipeline import StackJob, run_job  # noqa: E402
 
-DEFAULT_SRC = (
-    "/Users/liammecklenburg/Desktop/program test/core test input"
+DEFAULT_SRC = os.environ.get(
+    "NIGHTSCAPE_CORE_DIR",
+    os.path.join(os.path.dirname(ROOT), "program test", "core test input"),
 )
 
 

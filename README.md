@@ -14,6 +14,17 @@ workspace.
 
 ---
 
+## Get the project
+
+```sh
+git clone https://github.com/eno1dog/nightscape-studio.git
+cd nightscape-studio
+```
+
+Then continue with Quick start; `setup.sh` creates the local environment.
+
+---
+
 ## Quick start
 
 1. **Double-click `Nightscape Studio.command`** (or run `./setup.sh` then
@@ -66,7 +77,7 @@ The one-time setup installs:
 ### Manual setup
 
 ```sh
-cd "milkyway stacker"
+cd "nightscape-studio"
 ./setup.sh
 
 # or step by step
