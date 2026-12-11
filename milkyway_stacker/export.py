@@ -500,6 +500,60 @@ def _terminate(process: subprocess.Popen) -> str:
     return _read_stderr(process)
 
 
+def _read_still(path: str) -> np.ndarray:
+    """Read one saved frame as an RGB array suitable for video."""
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix in (".tif", ".tiff") and tifffile is not None:
+        data = tifffile.imread(path)
+        if data.ndim == 2:
+            data = np.repeat(data[..., None], 3, axis=2)
+        return data[..., :3]
+    with Image.open(path) as image:
+        return np.asarray(image.convert("RGB"))
+
+
+def encode_image_files(
+    paths: list[str],
+    path: str,
+    fps: int = 30,
+    codec: str = "h264",
+    resolution: str = "original",
+    quality: int = 95,
+    progress: ProgressFn | None = None,
+    cancel: CancelFn | None = None,
+) -> str:
+    """Encode an ordered list of already-written frames into a movie.
+
+    The time-lapse stack writes each finished window to disk, so assembling the
+    movie from those files lets a long sequence be interrupted and resumed
+    without holding every frame in RAM.
+    """
+    paths = [str(p) for p in paths if str(p)]
+    if not paths:
+        raise ExportError("No frames to encode.")
+
+    def frames() -> Iterable[np.ndarray]:
+        for index, frame_path in enumerate(paths):
+            if cancel is not None and cancel():
+                raise InterruptedError("Export cancelled.")
+            _progress(
+                progress,
+                _sequence_fraction(index, len(paths)) * 0.35,
+                f"Reading frame {index + 1} of {len(paths)}",
+            )
+            yield _read_still(frame_path)
+
+    # ``encode_video`` reports its own 0..1 progress for the encode half.
+    def encode_progress(fraction: float, message: str) -> None:
+        _progress(progress, 0.35 + 0.65 * max(0.0, min(1.0, fraction)),
+                  message)
+
+    return encode_video(
+        frames(), path, fps=fps, codec=codec, resolution=resolution,
+        quality=quality, progress=encode_progress, cancel=cancel,
+    )
+
+
 def encode_video(
     frames: Iterable[Any],
     path: str,

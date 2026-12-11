@@ -27,6 +27,7 @@ Rotation and crop are always global.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Iterable
 
 import numpy as np
@@ -244,21 +245,19 @@ def _feather_mask(alpha: np.ndarray, edge: float) -> np.ndarray:
     return np.clip(mask, 0.0, 1.0).astype(np.float32)
 
 
-def _auto_stretch(
+def auto_stretch_params(
     img: np.ndarray,
     valid: np.ndarray | None,
     sky_alpha: np.ndarray | None = None,
-) -> np.ndarray:
-    """Screen Transfer Function preview stretch for deep-sky data.
-
-    A shadow clip at ``median - 2.8 MAD`` and the MTF midtone that puts the
-    background on 0.25.  Unlike the old percentile-plus-gamma version nothing
-    is clipped at the top, so bright star cores keep their whole range and the
-    result is still linear data (the sRGB encode happens once, later).
+) -> tuple[float, float] | None:
+    """Return the ``(shadow, midtone)`` pair for the STF auto stretch.
 
     On a nightscape the frame median belongs to the lit foreground, so the
     background is measured on ``sky_alpha`` when a sky mask is available.
     Otherwise a bright landscape would darken the whole sky.
+
+    A time-lapse measures this once on a central window and reuses the pair,
+    so the sky does not pulse as the sliding window changes.
     """
     light = luma(img)
     sky = None
@@ -277,7 +276,7 @@ def _auto_stretch(
         values = light.reshape(-1)
     values = values[np.isfinite(values)]
     if values.size < 16:
-        return img
+        return None
 
     stride = max(1, values.size // 200_000)
     sample = values[::stride]
@@ -294,9 +293,33 @@ def _auto_stretch(
     # The chain returns scene-linear data and is sRGB-encoded once at the end,
     # so a display target of 0.25 needs the *linear* value that encodes to it.
     target = float(srgb_decode(np.float32(0.25)))
-    m = target_midtone(x0, target)
-    out = mtf_stretch(img, lo, 1.0, m)
-    return out.astype(np.float32)
+    return lo, target_midtone(x0, target)
+
+
+def apply_auto_stretch(
+    img: np.ndarray,
+    params: tuple[float, float] | None,
+) -> np.ndarray:
+    if params is None:
+        return img
+    lo, m = params
+    return mtf_stretch(img, lo, 1.0, m).astype(np.float32)
+
+
+def _auto_stretch(
+    img: np.ndarray,
+    valid: np.ndarray | None,
+    sky_alpha: np.ndarray | None = None,
+) -> np.ndarray:
+    """Screen Transfer Function preview stretch for deep-sky data.
+
+    A shadow clip at ``median - 2.8 MAD`` and the MTF midtone that puts the
+    background on 0.25.  Unlike the old percentile-plus-gamma version nothing
+    is clipped at the top, so bright star cores keep their whole range and the
+    result is still linear data (the sRGB encode happens once, later).
+    """
+    return apply_auto_stretch(
+        img, auto_stretch_params(img, valid, sky_alpha))
 
 
 def _linear_stage(img: np.ndarray, adj: Adjustments) -> np.ndarray:
@@ -319,21 +342,39 @@ def _poly_design(x: np.ndarray, y: np.ndarray, degree: int) -> np.ndarray:
     return np.stack(columns, axis=1).astype(np.float64)
 
 
-def subtract_background(
+@dataclass
+class BackgroundModel:
+    """A fitted sky background, reusable across frames.
+
+    A time-lapse must not re-fit and re-subtract a slightly different sky
+    surface for every window: the low-order fit moves by a fraction of a
+    percent and the whole sequence pumps.  Fitting once on the base frame and
+    reusing the surface keeps every step on the same pedestal while still
+    removing the lens vignetting and light-pollution gradient.
+    """
+
+    surface: np.ndarray            # coarse (grid_h, grid_w, 3) float32
+    pedestal: float
+    strength: float
+    gain_grid: np.ndarray | None = None   # coarse chromaticity gains
+
+
+def fit_background(
     img: np.ndarray,
     sky_alpha: np.ndarray | None = None,
     degree: int = 2,
     strength: float = 1.0,
     block: int = 64,
     chroma: float = 0.7,
-) -> np.ndarray:
-    """Fit and subtract a smooth per-channel sky background.
+) -> BackgroundModel | None:
+    """Fit a smooth per-channel sky background to one image.
 
     Block 20th percentiles are measured on a downsampled copy (bright-star
     blocks and non-sky blocks are rejected), a 2-D polynomial of ``degree`` is
-    fitted per channel, and the coarse surface is upsampled and subtracted, so
-    the sky becomes even and the exposure/black-point controls set its final
-    level.  A small pedestal keeps the background noise from clipping at zero.
+    fitted per channel, and the coarse surface is kept for later application,
+    so the sky becomes even and the exposure/black-point controls set its
+    final level.  A small pedestal keeps the background noise from clipping at
+    zero.
 
     ``chroma`` additionally flattens the *colour* of the fitted surface: a
     light-pollution dome tints one side of the sky and airglow the other, and
@@ -346,7 +387,7 @@ def subtract_background(
     height, width = rgb.shape[:2]
     gain = float(strength)
     if height < 8 or width < 8 or gain <= 0.0:
-        return rgb.astype(np.float32, copy=True)
+        return None
 
     alpha = _align_mask(sky_alpha, (height, width), smooth=True)
 
@@ -374,7 +415,7 @@ def subtract_background(
     grid_h = max(1, small_h // b)
     grid_w = max(1, small_w // b)
     if grid_h * grid_w < terms + 1:
-        return rgb.astype(np.float32, copy=True)
+        return None
 
     crop = small[: grid_h * b, : grid_w * b]
     blocks = (
@@ -400,7 +441,7 @@ def subtract_background(
         valid = np.ones(grid_h * grid_w, dtype=bool)
 
     if int(np.count_nonzero(valid)) < terms + 1:
-        return rgb.astype(np.float32, copy=True)
+        return None
 
     p20_light = (
         p20[:, 0] * _LUMA_WEIGHTS[0]
@@ -413,7 +454,7 @@ def subtract_background(
     if int(np.count_nonzero(quiet)) < terms + 1:
         quiet = valid
     if int(np.count_nonzero(quiet)) < terms + 1:
-        return rgb.astype(np.float32, copy=True)
+        return None
 
     xs = (np.arange(grid_w, dtype=np.float64) + 0.5) / grid_w * 2.0 - 1.0
     ys = (np.arange(grid_h, dtype=np.float64) + 0.5) / grid_h * 2.0 - 1.0
@@ -465,9 +506,8 @@ def subtract_background(
         pedestal = float(np.clip(-low, 1e-4, 0.02))
     else:
         pedestal = 1e-4
-    out = residual + pedestal
-
     chroma = float(np.clip(chroma, 0.0, 1.0))
+    gain_grid = None
     if chroma > 1e-3:
         luma_bg = coarse @ _LUMA_WEIGHTS.astype(np.float32)
         ratio = coarse / np.maximum(luma_bg, 1e-5)[..., None]
@@ -481,12 +521,54 @@ def subtract_background(
         gain_luma = gain_grid.reshape(-1, 3) @ _LUMA_WEIGHTS.astype(np.float32)
         gain_grid = gain_grid / np.maximum(
             gain_luma.reshape(grid_h, grid_w), 1e-4)[..., None]
-        gain_full = resize(gain_grid.astype(np.float32), width, height,
-                           area=False)
+        gain_grid = gain_grid.astype(np.float32)
+    return BackgroundModel(
+        surface=coarse,
+        pedestal=float(pedestal),
+        strength=gain,
+        gain_grid=gain_grid,
+    )
+
+
+def apply_background(
+    img: np.ndarray,
+    model: BackgroundModel,
+    sky_alpha: np.ndarray | None = None,
+) -> np.ndarray:
+    """Subtract a model returned by :func:`fit_background`."""
+    rgb = _as_rgb(img)
+    height, width = rgb.shape[:2]
+    alpha = _align_mask(sky_alpha, (height, width), smooth=True)
+    background = resize(model.surface, width, height, area=False)
+    out = rgb - float(model.strength) * background
+    out = out + float(model.pedestal)
+    if model.gain_grid is not None:
+        gain_full = resize(model.gain_grid, width, height, area=False)
         if alpha is not None:
             gain_full = 1.0 + (gain_full - 1.0) * alpha[..., None]
         out = out * gain_full
     return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def subtract_background(
+    img: np.ndarray,
+    sky_alpha: np.ndarray | None = None,
+    degree: int = 2,
+    strength: float = 1.0,
+    block: int = 64,
+    chroma: float = 0.7,
+    model: BackgroundModel | None = None,
+) -> np.ndarray:
+    """Fit (unless ``model`` is given) and subtract a sky background."""
+    rgb = _as_rgb(img)
+    if model is None:
+        model = fit_background(
+            rgb, sky_alpha, degree=degree, strength=strength,
+            block=block, chroma=chroma,
+        )
+    if model is None:
+        return rgb.astype(np.float32, copy=True)
+    return apply_background(rgb, model, sky_alpha)
 
 
 def _sky_pixels(
@@ -1076,64 +1158,22 @@ def apply_crop(
 
 
 # ------------------------------------------------------------------- render
-def render_develop(
-    linear: np.ndarray,
+def _linear_preprocess(
+    img: np.ndarray,
     settings: DevelopSettings,
-    sky_alpha: np.ndarray | None = None,
-    valid: np.ndarray | None = None,
-    max_dim: int | None = None,
+    alpha: np.ndarray | None,
     *,
-    background: bool = False,
-    neutralize: bool = False,
-    scnr: bool = False,
-    repair_cores: bool = False,
+    background: bool,
+    neutralize: bool,
+    scnr: bool,
+    repair_cores: bool,
     deconvolve: bool | None = None,
     star_balance: bool | None = None,
+    background_model: BackgroundModel | None = None,
 ) -> np.ndarray:
-    """Render a linear image through the non-destructive develop pipeline.
-
-    Parameters
-    ----------
-    linear:
-        Linear float32 (or convertible) RGB image in ``0..1``.
-    settings:
-        The complete develop state.
-    sky_alpha:
-        Optional sky mask (1 = sky) used for per-part adjustments.
-    valid:
-        Optional validity mask used when computing auto-stretch statistics.
-    max_dim:
-        If given, the input is downscaled so its longest side is ``max_dim``.
-        The reduced-size image is returned.
-    background, neutralize, scnr, repair_cores:
-        Optional linear pre-processing steps, run in that order before the
-        white-balance/exposure stage and the sRGB encode.  All default off.
-    deconvolve, star_balance:
-        Override the matching ``DevelopSettings`` switch.  ``None`` uses the
-        setting; the preview path passes ``False`` because it has already run
-        those steps on its cached linear base (and must not run them twice).
-    """
-    img = _as_rgb(linear)
-    if max_dim is not None:
-        limit = int(max_dim)
-        if limit > 0:
-            img, _ = resize_to_max(img, limit, area=True)
-
-    h, w = img.shape[:2]
-    alpha = _align_mask(sky_alpha, (h, w), smooth=True)
-    valid_mask = _align_mask(valid, (h, w), smooth=False)
-    valid_bool: np.ndarray | None = None
-    if valid_mask is not None:
-        valid_bool = valid_mask > 0.5
-        if not np.any(valid_bool):
-            valid_bool = None
-
-    # Linear pre-processing: background model, star white balance, sky
-    # neutralisation, SCNR and star-core repair.  These must see the linear
-    # data -- a stretch changes the noise and the shape of the gradient, so
-    # fitting the background on stretched data is not the same operation.
+    """The linear half of Develop, up to (not including) the stretch."""
     if background:
-        img = subtract_background(img, alpha)
+        img = subtract_background(img, alpha, model=background_model)
     # Deconvolution is linear-only: run it after the sky pedestal is gone and
     # before any stretch, so RL sharpens stars instead of noise.
     do_deconv = (int(getattr(settings, "deconvolve", 0) or 0) > 0
@@ -1158,10 +1198,108 @@ def render_develop(
         img = neutralize_sky_image(img, alpha)
     if repair_cores:
         img = repair_star_cores(img)
+    return img
+
+
+def prepare_develop_linear(
+    linear: np.ndarray,
+    settings: DevelopSettings,
+    sky_alpha: np.ndarray | None = None,
+    background_model: BackgroundModel | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Run Develop's linear pre-processing for measurement.
+
+    A time-lapse uses this to measure the stretch on exactly the pixels that
+    will be stretched, then hands the prepared image to
+    :func:`render_develop` with ``preprocessed=True``.
+    """
+    rgb = _as_rgb(linear)
+    h, w = rgb.shape[:2]
+    alpha = _align_mask(sky_alpha, (h, w), smooth=True)
+    return _linear_preprocess(
+        rgb, settings, alpha,
+        background=settings.background, neutralize=settings.neutralize,
+        scnr=settings.scnr, repair_cores=settings.repair_cores,
+        background_model=background_model,
+    ), alpha
+
+
+def render_develop(
+    linear: np.ndarray,
+    settings: DevelopSettings,
+    sky_alpha: np.ndarray | None = None,
+    valid: np.ndarray | None = None,
+    max_dim: int | None = None,
+    *,
+    background: bool = False,
+    neutralize: bool = False,
+    scnr: bool = False,
+    repair_cores: bool = False,
+    deconvolve: bool | None = None,
+    star_balance: bool | None = None,
+    stretch_params: tuple[float, float] | None = None,
+    background_model: BackgroundModel | None = None,
+    preprocessed: bool = False,
+) -> np.ndarray:
+    """Render a linear image through the non-destructive develop pipeline.
+
+    Parameters
+    ----------
+    linear:
+        Linear float32 (or convertible) RGB image in ``0..1``.
+    settings:
+        The complete develop state.
+    sky_alpha:
+        Optional sky mask (1 = sky) used for per-part adjustments.
+    valid:
+        Optional validity mask used when computing auto-stretch statistics.
+    max_dim:
+        If given, the input is downscaled so its longest side is ``max_dim``.
+        The reduced-size image is returned.
+    background, neutralize, scnr, repair_cores:
+        Optional linear pre-processing steps, run in that order before the
+        white-balance/exposure stage and the sRGB encode.  All default off.
+    background_model:
+        A surface from :func:`fit_background`.  A time-lapse fits it once and
+        passes the same model to every frame, so the sky pedestal cannot pump
+        from step to step.
+    deconvolve, star_balance:
+        Override the matching ``DevelopSettings`` switch.  ``None`` uses the
+        setting; the preview path passes ``False`` because it has already run
+        those steps on its cached linear base (and must not run them twice).
+    """
+    img = _as_rgb(linear)
+    if max_dim is not None:
+        limit = int(max_dim)
+        if limit > 0:
+            img, _ = resize_to_max(img, limit, area=True)
+
+    h, w = img.shape[:2]
+    alpha = _align_mask(sky_alpha, (h, w), smooth=True)
+    valid_mask = _align_mask(valid, (h, w), smooth=False)
+    valid_bool: np.ndarray | None = None
+    if valid_mask is not None:
+        valid_bool = valid_mask > 0.5
+        if not np.any(valid_bool):
+            valid_bool = None
+
+    # Linear pre-processing: background model, star white balance, sky
+    # neutralisation, SCNR and star-core repair.  These must see the linear
+    # data -- a stretch changes the noise and the shape of the gradient, so
+    # fitting the background on stretched data is not the same operation.
+    if not preprocessed:
+        img = _linear_preprocess(
+            img, settings, alpha,
+            background=background, neutralize=neutralize, scnr=scnr,
+            repair_cores=repair_cores, deconvolve=deconvolve,
+            star_balance=star_balance, background_model=background_model,
+        )
 
     # Deep-sky stretch, applied last so it operates on a calibrated image.
     if settings.auto_stretch:
-        img = _auto_stretch(img, valid_bool, alpha)
+        params = (stretch_params if stretch_params is not None
+                  else auto_stretch_params(img, valid_bool, alpha))
+        img = apply_auto_stretch(img, params)
     elif float(getattr(settings, "stretch", 0.0)) > 0.0:
         img = asinh_stretch(img, float(settings.stretch))
 

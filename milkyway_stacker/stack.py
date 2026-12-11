@@ -156,12 +156,14 @@ def _warp_frame(src: np.ndarray, al: Alignment) -> tuple[np.ndarray, np.ndarray]
     radial distortion (or unknown kinds) fall back to the tile assembler.
     """
     h, w = src.shape[:2]
-    if al.kind == "identity" and al.k1 == 0.0:
+    if (al.kind == "identity" and al.k1 == 0.0
+            and getattr(al, "inner", None) is None):
         return to_float(src), np.ones((h, w), bool)
 
     if (
         cv2 is not None
         and al.k1 == 0.0
+        and getattr(al, "inner", None) is None
         and al.kind in _WHOLE_FRAME_KINDS
         and al.H is not None
     ):
@@ -242,12 +244,14 @@ def _warp_frame_u16(
     if src.dtype != np.uint16:
         src = to_u16(src)
 
-    if al.kind == "identity" and al.k1 == 0.0:
+    if (al.kind == "identity" and al.k1 == 0.0
+            and getattr(al, "inner", None) is None):
         return src, None
 
     if (
         cv2 is not None
         and al.k1 == 0.0
+        and getattr(al, "inner", None) is None
         and al.kind in _WHOLE_FRAME_KINDS
         and al.H is not None
     ):
@@ -509,6 +513,40 @@ def _group_median(
 # ---------------------------------------------------------------------------
 # Streaming select
 # ---------------------------------------------------------------------------
+def _blend_ground_plate(
+    out: np.ndarray,
+    valid: np.ndarray,
+    sky_alpha: np.ndarray | None,
+    ground_plate: np.ndarray | None,
+    height: int,
+    width: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Composite a shared foreground plate under an aligned sky stack.
+
+    Used by both ``freeze`` and ``select``; the plate is built without
+    alignment so it stays pixel-identical, which is what a time-lapse needs.
+    """
+    if ground_plate is None or ground_plate.shape[:2] != (height, width):
+        return out, valid
+    alpha = (
+        np.ones((height, width), np.float32)
+        if sky_alpha is None
+        else np.asarray(sky_alpha, np.float32)
+    )
+    if _alpha_needs_feather(alpha):
+        alpha = gaussian_blur(alpha, 2.0)
+        np.clip(alpha, 0.0, 1.0, out=alpha)
+    if float(alpha.min()) >= 0.999:
+        return out, valid
+    ground = np.array(ground_plate, np.float32, copy=True)
+    np.multiply(out, alpha[..., None], out=out)
+    np.multiply(ground, (1.0 - alpha)[..., None], out=ground)
+    np.add(out, ground, out=out)
+    combined = np.ones((height, width), bool)
+    np.copyto(combined, valid, where=alpha >= 0.5)
+    return out, combined
+
+
 def _stack_select(
     arrays: list[np.ndarray],
     transforms: list[Alignment],
@@ -523,6 +561,7 @@ def _stack_select(
     p1: float = 0.98,
     weights: list[float] | None = None,
     preview: "_LivePreview | None" = None,
+    ground_plate: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     n = len(arrays)
     h, w = arrays[0].shape[:2]
@@ -651,6 +690,8 @@ def _stack_select(
     if not valid.all():
         acc[~valid] = centre[~valid]
     del weight, centre
+    acc, valid = _blend_ground_plate(
+        acc, valid, sky_alpha, ground_plate, h, w)
 
     valid_fraction = float(valid.mean()) if valid.size else 0.0
     rejected_fraction = (
@@ -689,6 +730,40 @@ def _alpha_needs_feather(alpha: np.ndarray) -> bool:
 # ---------------------------------------------------------------------------
 # Freeze ground
 # ---------------------------------------------------------------------------
+def build_ground_plate(
+    arrays: list[np.ndarray],
+    centre: int | None = None,
+    count: int = 3,
+    progress: ProgressFn | None = None,
+    cancel: CancelFn | None = None,
+) -> np.ndarray:
+    """Return a fixed, unaligned foreground plate for a freeze stack.
+
+    A time-lapse renders many windows over the same tripod shot.  Building the
+    plate once and reusing it keeps the foreground bit-identical from frame to
+    frame; rebuilding it per window would make branches and rocks shimmer as
+    the noise realisation changed.
+    """
+    n = len(arrays)
+    if n == 0:
+        raise ValueError("No images to build a foreground plate from.")
+    h, w = arrays[0].shape[:2]
+    count = max(1, min(int(count), n))
+    if centre is None or not (0 <= int(centre) < n):
+        centre = n // 2
+    lo = max(0, min(int(centre) - count // 2, n - count))
+    subset = arrays[lo:lo + count]
+    groups = max(1, min(_choose_groups(h, w, extra=3), len(subset)))
+    plate, _ = _group_median(
+        subset, [Alignment()] * len(subset), groups,
+        compute_sigma=False, sky_alpha=None,
+        progress=progress, cancel=cancel,
+        p0=0.0, p1=0.05,
+        label="Preparing foreground",
+    )
+    return plate
+
+
 def _stack_freeze(
     arrays: list[np.ndarray],
     transforms: list[Alignment],
@@ -700,6 +775,7 @@ def _stack_freeze(
     log: Callable[[str], None] | None = None,
     weights: list[float] | None = None,
     ground_index: int | None = None,
+    ground_plate: np.ndarray | None = None,
     preview: "_LivePreview | None" = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     n = len(arrays)
@@ -752,20 +828,25 @@ def _stack_freeze(
     else:
         centre = n // 2
         anchor = "middle"
-    ground_lo = max(0, min(centre - ground_count // 2, n - ground_count))
-    if ground_count < n:
-        ground_arrays = [arrays[i]
-                         for i in range(ground_lo, ground_lo + ground_count)]
+    if ground_plate is not None and ground_plate.shape[:2] == (h, w):
+        ground = np.array(ground_plate, np.float32, copy=True)
+        anchor = "shared plate"
+        ground_count = 0
     else:
-        ground_arrays = arrays
-    ground, _ = _group_median(
-        ground_arrays, [identity] * ground_count,
-        min(groups, ground_count),
-        compute_sigma=False, sky_alpha=None,
-        progress=progress, cancel=cancel,
-        p0=0.70, p1=0.95,
-        label="Analysing foreground",
-    )
+        ground_lo = max(0, min(centre - ground_count // 2, n - ground_count))
+        if ground_count < n:
+            ground_arrays = [arrays[i]
+                             for i in range(ground_lo, ground_lo + ground_count)]
+        else:
+            ground_arrays = arrays
+        ground, _ = _group_median(
+            ground_arrays, [identity] * ground_count,
+            min(groups, ground_count),
+            compute_sigma=False, sky_alpha=None,
+            progress=progress, cancel=cancel,
+            p0=0.70, p1=0.95,
+            label="Analysing foreground",
+        )
 
     inv = 1.0 - alpha
 
@@ -788,12 +869,18 @@ def _stack_freeze(
     stats["frames"] = n
     stats["valid_fraction"] = float(valid.mean()) if valid.size else 0.0
     if log is not None:
-        where = ("the reference frame" if anchor == "reference"
-                 else "the middle of the sequence")
-        log(
-            f"Froze foreground from the {ground_count} frames nearest "
-            f"{where} (streaming sky, {groups} groups)."
-        )
+        if anchor == "shared plate":
+            log(
+                f"Froze the foreground from one shared plate "
+                f"(streaming sky, {groups} groups)."
+            )
+        else:
+            where = ("the reference frame" if anchor == "reference"
+                     else "the middle of the sequence")
+            log(
+                f"Froze foreground from the {ground_count} frames nearest "
+                f"{where} (streaming sky, {groups} groups)."
+            )
     return out, valid, stats
 
 
@@ -812,6 +899,7 @@ def stack_images(
     bad_pixels: np.ndarray | None = None,
     weights: list[float] | None = None,
     ground_index: int | None = None,
+    ground_plate: np.ndarray | None = None,
     on_preview: PreviewFn | None = None,
     preview_every: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
@@ -870,11 +958,12 @@ def stack_images(
             return _stack_freeze(arrays, transforms, settings, sky_alpha,
                                  progress, cancel, bad_pixels=bad_pixels, log=log,
                                  weights=weights, ground_index=ground_index,
-                                 preview=preview)
+                                 ground_plate=ground_plate, preview=preview)
 
         return _stack_select(arrays, transforms, settings, sky_alpha,
                              progress, cancel, bad_pixels=bad_pixels, log=log,
-                             weights=weights, preview=preview)
+                             weights=weights, preview=preview,
+                             ground_plate=ground_plate)
     finally:
         # One 60 MP scratch frame must not outlive the stack that needed it.
         _release_ram_frame()

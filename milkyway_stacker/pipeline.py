@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -27,14 +29,23 @@ from .calibration import (
     master_meta,
     read_meta,
 )
-from .config import StackSettings
+from .config import APP_NAME, DevelopSettings, StackSettings
+from .develop import (
+    auto_stretch_params,
+    fit_background,
+    prepare_develop_linear,
+    preset_settings,
+    render_develop,
+)
 from .enhance import apply_enhancements
+from .export import encode_image_files, save_image, video_available
 from .imageops import (
     hot_pixel_clean,
     luma,
     preview_encode,
     preview_from_linear,
     resize,
+    resize_to_max,
     to_float,
 )
 from .mask import SkyMask
@@ -43,7 +54,7 @@ from .wcs import Wcs, homography as wcs_homography
 from .quality import screen_detections, summarize as summarize_quality
 from .rawio import ImageLoadError, decode_image
 from .segmentation import auto_sky_alpha
-from .stack import align_only_export, stack_images
+from .stack import align_only_export, build_ground_plate, stack_images
 from .stars import detect_stars
 from .trails import estimate_gap_length, fill_gaps, remove_streaks
 
@@ -75,6 +86,9 @@ class StackJob:
     preview_max_dim: int = 1500
     keep_image: bool = False
     streak_mask: np.ndarray | None = None
+    # Time-lapse frames are finished through Develop so the sequence and the
+    # still stack share one look.  Other jobs ignore this.
+    develop: DevelopSettings | None = None
 
 
 @dataclass
@@ -957,10 +971,169 @@ def _preview(image: np.ndarray, still_input: bool) -> np.ndarray:
     return preview_from_linear(image, max_dim=1400, stretch=True)
 
 
+def _display_preview(image: np.ndarray, max_dim: int = 1400) -> np.ndarray:
+    """Resize an already display-referred image for the canvas."""
+    small, _ = resize_to_max(image, max_dim, area=True)
+    if small.ndim == 2:
+        small = np.repeat(small[..., None], 3, axis=2)
+    return np.clip(small * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+
+def _sky_level(img: np.ndarray, alpha: np.ndarray | None) -> float | None:
+    """Robust median luminance of the sky, for time-lapse deflicker."""
+    if alpha is None:
+        return None
+    mask = np.asarray(alpha) > 0.5
+    if not np.any(mask):
+        return None
+    values = luma(img)[mask]
+    if values.size == 0:
+        return None
+    step = max(1, values.size // 250_000)
+    values = values[::step]
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        return None
+    return float(np.median(values))
+
+
+def _match_sky_level(
+    img: np.ndarray, alpha: np.ndarray | None, reference: float | None,
+) -> np.ndarray:
+    """Scale the sky so every step sits on the reference level.
+
+    A fixed background model and a fixed stretch already make the mapping
+    identical, but the stack's own residual level moves by a fraction of a
+    percent from window to window.  This small, sky-only gain removes that
+    without touching the foreground plate, which is what keeps a locked
+    landscape from pulsing.
+    """
+    if reference is None or alpha is None or reference <= 1e-7:
+        return img
+    level = _sky_level(img, alpha)
+    if level is None or level <= 1e-7:
+        return img
+    gain = float(np.clip(reference / level, 0.9, 1.1))
+    if abs(gain - 1.0) < 1e-4:
+        return img
+    return (img * (1.0 + (gain - 1.0) * alpha[..., None])).astype(np.float32)
+
+
 def _derive_timelapse_path(path: str, index: int, settings: StackSettings) -> str:
     root, _ = os.path.splitext(path)
     ext = format_extension(settings.output_format)
     return f"{root}_{index:04d}{ext}"
+
+
+def _timelapse_manifest_path(path: str) -> str:
+    root, _ = os.path.splitext(path)
+    return root + "_timelapse.json"
+
+
+def _timelapse_fingerprint(
+    job: StackJob, settings: StackSettings, develop: DevelopSettings,
+    frames: int, groups: int,
+) -> str:
+    """A stable description of everything that changes a rendered frame."""
+    stack = settings.to_dict()
+    # The movie toggle only affects the final encode, not the frames.
+    stack.pop("timelapse_video", None)
+    stack.pop("timelapse_fps", None)
+    streak = getattr(job, "streak_mask", None)
+    streak_sig = (
+        hashlib.sha1(np.ascontiguousarray(streak).tobytes()).hexdigest()
+        if isinstance(streak, np.ndarray) else ""
+    )
+    payload = {
+        "lights": [os.path.abspath(p) for p in job.star_paths],
+        "darks": [os.path.abspath(p) for p in job.dark_paths],
+        "flats": [os.path.abspath(p) for p in job.flat_paths],
+        "bias": [os.path.abspath(p) for p in job.bias_paths],
+        "base": int(job.base_index),
+        "mask": job.mask.to_dict() if job.mask is not None else {},
+        "streak": streak_sig,
+        "stack": stack,
+        "develop": develop.to_dict(),
+        "frames": int(frames),
+        "groups": int(groups),
+    }
+    text = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+def _load_timelapse_manifest(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_timelapse_manifest(path: str, data: dict) -> None:
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, default=str)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _timelapse_inset(
+    transforms: list[Alignment], ok_idx: list[int], frames: int,
+    groups: int, width: int, height: int,
+) -> int:
+    """Pixels to trim so every moving-sky step covers the same rectangle.
+
+    Each window is re-referenced onto its own centre frame.  The tiny rotation
+    between window centres leaves a different sliver of black at the corners,
+    which would flicker in a movie; trimming the worst-case corner shift once
+    gives every step an identical, fully-covered frame.
+    """
+    if groups <= 0 or frames <= 0:
+        return 0
+    points = np.array(
+        [[0.0, 0.0], [width - 1.0, 0.0],
+         [0.0, height - 1.0], [width - 1.0, height - 1.0]],
+        np.float64,
+    )
+    worst = 0.0
+    for g in range(groups):
+        centre = g + frames // 2
+        reference = transforms[ok_idx[centre]]
+        for index in range(g, min(g + frames, len(ok_idx))):
+            relative = transforms[ok_idx[index]].relative_to(reference)
+            mapped = relative.map_points(points)
+            if not np.all(np.isfinite(mapped)):
+                continue
+            worst = max(worst, float(np.max(np.abs(mapped - points))))
+    return max(0, int(np.ceil(worst)) + 2)
+
+
+def _timelapse_develop_settings(
+    job: StackJob, settings: StackSettings,
+) -> DevelopSettings:
+    develop = job.develop
+    if develop is None or develop.is_neutral():
+        develop = preset_settings(
+            "Milky Way" if settings.mode == "milky" else "Deep Sky")
+    return develop
+
+
+def _crop_timelapse(
+    image: np.ndarray, inset: int,
+) -> np.ndarray:
+    if inset <= 0:
+        return image
+    h, w = image.shape[:2]
+    inset = min(inset, max(0, min(h, w) // 4))
+    if inset <= 0:
+        return image
+    return image[inset:h - inset, inset:w - inset]
 
 
 def _save_result(out: np.ndarray, path: str, settings, still: bool) -> str:
@@ -1186,6 +1359,7 @@ def run_job(
         progress(0.56, "Stacking…")
         stack_started = time.perf_counter()
         linear_image = None
+        timelapse_display = False
         try:
             if settings.timelapse and not job.preview \
                     and settings.mode in ("stars", "milky") \
@@ -1199,37 +1373,232 @@ def run_job(
                 if not job.output_path:
                     raise PipelineError("Choose an output file for the time-lapse.")
                 groups = n_used - frames + 1
-                out_paths = []
+                moving = str(settings.timelapse_sky) != "fixed"
+                inset = (_timelapse_inset(
+                    transforms, ok_idx, frames, groups, w, h) if moving else 0)
+                if inset:
+                    log(
+                        f"Trimmed {inset}px from the edge so every moving-sky "
+                        "step covers the same frame."
+                    )
+
+                develop_settings = _timelapse_develop_settings(job, settings)
+                # Fit the sky background once, on the reference frame.  Fitting
+                # it inside every window lets the low-order surface wander by a
+                # fraction of a percent and the whole sequence pumps; one fixed
+                # surface keeps the pedestal still while still removing the
+                # lens vignetting and light-pollution gradient.
+                background_model = None
+                if develop_settings.background:
+                    progress(0.55, "Measuring the sky background…")
+                    background_model = fit_background(
+                        to_float(arrays[base]), alpha)
+                # One stretch for the whole sequence, measured on the prepared
+                # reference frame.  Re-measuring per window makes the slope of
+                # the mapping change with the stack's noise, which is visible
+                # as sky pumping and, worse, makes a locked foreground change
+                # brightness from step to step.
+                progress(0.55, "Measuring the develop profile…")
+                base_ready, base_alpha = prepare_develop_linear(
+                    to_float(arrays[base]), develop_settings, alpha,
+                    background_model)
+                reference_sky = _sky_level(base_ready, base_alpha)
+                shared_stretch = (
+                    auto_stretch_params(base_ready, None, base_alpha)
+                    if develop_settings.auto_stretch else None)
+                fingerprint = _timelapse_fingerprint(
+                    job, settings, develop_settings, frames, groups)
+                manifest_path = _timelapse_manifest_path(job.output_path)
+                manifest = _load_timelapse_manifest(manifest_path)
+                resume = manifest.get("fingerprint") == fingerprint
+                completed: set[int] = set()
+                if resume:
+                    try:
+                        completed = {
+                            int(v) for v in manifest.get("completed", [])
+                            if 1 <= int(v) <= groups
+                        }
+                    except (TypeError, ValueError):
+                        completed = set()
+                    if completed:
+                        log(
+                            f"Resuming the time-lapse: {len(completed)} of "
+                            f"{groups} frames are already saved."
+                        )
+                if not resume:
+                    manifest = {}
+
+                ground_plate = None
+                if (stack_settings.method in ("freeze", "select")
+                        and alpha is not None
+                        and float(alpha.min()) < 0.999):
+                    progress(0.56, "Preparing a fixed foreground plate…")
+                    ground_plate = build_ground_plate(
+                        arrays, centre=base, count=3,
+                        progress=_map_progress(progress, 0.56, 0.02),
+                        cancel=cancel,
+                    )
+
+                out_paths: list[str] = []
                 last_out = None
-                enhance_seconds = 0.0
+                last_linear = None
+                last_valid = None
+                develop_seconds = 0.0
+                rendered_any = False
                 for g in range(groups):
                     _check(cancel)
+                    path = _derive_timelapse_path(
+                        job.output_path, g + 1, settings)
+                    complete = (
+                        (g + 1) in completed and os.path.isfile(path)
+                        and os.path.getsize(path) > 0)
+                    # Re-render the final frame on an otherwise complete resume
+                    # so the job still returns a preview and a develop source.
+                    if complete and not (last_out is None and g == groups - 1):
+                        out_paths.append(path)
+                        continue
+
                     subset = ok_idx[g:g + frames]
                     sub_arrays = [arrays[i] for i in subset]
-                    sub_T = [transforms[i] for i in subset]
+                    if moving:
+                        reference = transforms[ok_idx[g + frames // 2]]
+                        sub_T = [
+                            transforms[i].relative_to(reference)
+                            for i in subset
+                        ]
+                    else:
+                        sub_T = [transforms[i] for i in subset]
                     out, valid, _st = stack_images(
                         sub_arrays, sub_T, stack_settings, alpha,
                         progress=_map_progress(
                             progress, 0.56 + 0.26 * g / groups, 0.26 / groups),
                         cancel=cancel, log=None,
-                        ground_index=(None if base_local is None
-                                      else base_local - g),
+                        ground_index=None,
+                        ground_plate=ground_plate,
                     )
-                    enhance_started = time.perf_counter()
-                    out = apply_enhancements(out, valid, alpha, tone_settings, log=None)
-                    enhance_seconds += time.perf_counter() - enhance_started
-                    path = _derive_timelapse_path(job.output_path, g + 1, settings)
-                    _save_result(out, path, settings, still_input)
+                    out = _crop_timelapse(out, inset)
+                    valid = _crop_timelapse(valid, inset)
+                    window_alpha = (
+                        _crop_timelapse(alpha, inset)
+                        if alpha is not None else None)
+
+                    # Run the linear half of Develop once, so the stretch is
+                    # measured on exactly the pixels it will be applied to.
+                    linear_ready, _ = prepare_develop_linear(
+                        out, develop_settings, window_alpha, background_model)
+                    linear_ready = _match_sky_level(
+                        linear_ready, window_alpha, reference_sky)
+
+                    stretch = shared_stretch
+
+                    develop_started = time.perf_counter()
+                    display = render_develop(
+                        linear_ready, develop_settings,
+                        sky_alpha=(window_alpha
+                                   if develop_settings.segmentation else None),
+                        valid=valid,
+                        max_dim=None,
+                        stretch_params=stretch,
+                        preprocessed=True,
+                    )
+                    develop_seconds += time.perf_counter() - develop_started
+                    save_image(
+                        display, path,
+                        fmt=settings.output_format,
+                        quality=int(settings.jpeg_quality),
+                        color_space="srgb",
+                        metadata=f"{APP_NAME} time-lapse {g + 1}/{groups}",
+                    )
+                    rendered_any = True
                     out_paths.append(path)
-                    last_out = out
-                    log(f"Time-lapse frame {g + 1}/{groups} → {os.path.basename(path)}")
+                    last_out = display
+                    last_linear = out
+                    last_valid = valid
+                    completed.add(g + 1)
+                    manifest.update({
+                        "version": 1,
+                        "fingerprint": fingerprint,
+                        "frames": frames,
+                        "groups": groups,
+                        "sky": settings.timelapse_sky,
+                        "inset": int(inset),
+                        "fps": int(settings.timelapse_fps),
+                        "completed": sorted(completed),
+                        "video": manifest.get("video", ""),
+                    })
+                    _write_timelapse_manifest(manifest_path, manifest)
+                    log(
+                        f"Time-lapse frame {g + 1}/{groups} → "
+                        f"{os.path.basename(path)}"
+                    )
+
+                # Remove stale frames from an earlier, longer run so the movie
+                # never mixes two sequences.
+                for old in range(groups + 1, 10000):
+                    stale = _derive_timelapse_path(job.output_path, old, settings)
+                    if not os.path.isfile(stale):
+                        break
+                    try:
+                        os.unlink(stale)
+                    except OSError:
+                        break
+
+                video_path = ""
+                if settings.timelapse_video:
+                    root, _ = os.path.splitext(job.output_path)
+                    video_path = root + ".mp4"
+                    video_fresh = (
+                        not rendered_any and resume
+                        and os.path.isfile(video_path)
+                        and int(manifest.get("fps", 0))
+                        == int(settings.timelapse_fps))
+                    if not video_available():
+                        log("ffmpeg was not found; frames were saved without a movie.")
+                        video_path = ""
+                    elif not video_fresh:
+                        progress(0.90, "Encoding the time-lapse movie…")
+                        try:
+                            video_path = encode_image_files(
+                                out_paths, video_path,
+                                fps=int(settings.timelapse_fps),
+                                codec="h264",
+                                resolution="original",
+                                quality=95,
+                                progress=_map_progress(progress, 0.90, 0.06),
+                                cancel=cancel,
+                            )
+                            log(f"Saved the time-lapse movie {video_path}")
+                        except InterruptedError:
+                            raise
+                        except Exception as exc:  # a movie is a convenience
+                            video_path = ""
+                            log(f"The movie could not be encoded: {exc}")
+                    manifest["video"] = video_path
+                    _write_timelapse_manifest(manifest_path, manifest)
+
+                if last_out is None:
+                    raise PipelineError(
+                        "The time-lapse finished but no frame could be read.")
                 image = last_out
-                valid = np.ones(image.shape[:2], bool)
-                stack_stats = {"method": "timelapse", "frames": frames,
-                               "groups": groups}
-                timings["stack"] = time.perf_counter() - stack_started - enhance_seconds
-                timings["enhance"] = enhance_seconds
-                progress(0.84, "Time-lapse complete.")
+                linear_image = last_linear
+                timelapse_display = True
+                if alpha is not None and inset:
+                    alpha = _crop_timelapse(alpha, inset)
+                valid = (last_valid if last_valid is not None
+                         else np.ones(image.shape[:2], bool))
+                stack_stats = {
+                    "method": "timelapse",
+                    "frames": frames,
+                    "groups": groups,
+                    "sky": settings.timelapse_sky,
+                    "inset": int(inset),
+                    "video": video_path,
+                    "resumed": bool(resume and completed),
+                }
+                timings["stack"] = (
+                    time.perf_counter() - stack_started - develop_seconds)
+                timings["enhance"] = develop_seconds
+                progress(0.96, "Time-lapse complete.")
             else:
                 out, valid, stack_stats = stack_images(
                     [arrays[i] for i in ok_idx],
@@ -1295,7 +1664,8 @@ def run_job(
         except InterruptedError as exc:
             raise CancelledError(str(exc)) from exc
 
-        preview = _preview(image, still_input)
+        preview = (_display_preview(image) if timelapse_display
+                   else _preview(image, still_input))
         sky_alpha = alpha
         if sky_alpha is not None and sky_alpha.shape[:2] != image.shape[:2]:
             sky_alpha = resize(sky_alpha, image.shape[1], image.shape[0])

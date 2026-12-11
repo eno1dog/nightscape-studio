@@ -189,6 +189,30 @@ def main():
         panel.enhance_amount.set_value(35)
         assert round(window.stack_panel.collect().enhance_strength, 2) == 0.35
 
+        # time-lapse options round-trip and reveal their sub-controls
+        panel.timelapse.setChecked(True)
+        spin(app)
+        assert panel.tl_frames.isEnabled()
+        assert panel.tl_sky.isEnabled()
+        pick(panel.tl_sky, "fixed")
+        panel.tl_video.setChecked(False)
+        panel.tl_fps.setValue(30)
+        spin(app)
+        assert not panel.tl_fps.isEnabled()
+        collected = window.stack_panel.collect()
+        assert collected.timelapse is True
+        assert collected.timelapse_sky == "fixed"
+        assert collected.timelapse_video is False
+        assert collected.timelapse_fps == 30
+        panel.tl_video.setChecked(True)
+        spin(app)
+        assert panel.tl_fps.isEnabled()
+        panel.timelapse.setChecked(False)
+        spin(app)
+        assert not panel.tl_sky.isEnabled()
+        assert not panel.tl_video.isEnabled()
+        assert not panel.tl_fps.isEnabled()
+
         # align-only disables enhancement controls
         pick(panel.method, "align_only")
         spin(app)

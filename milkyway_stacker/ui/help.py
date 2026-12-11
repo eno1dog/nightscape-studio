@@ -347,14 +347,37 @@ HELP: dict[str, HelpTopic] = {
     "output.timelapse": HelpTopic(
         "Time-lapse",
         "Write a sliding stack for every group of frames.",
-        "Each output image combines a window of consecutive frames, producing a "
-        "sequence that shows the stack evolving. Deep-sky mode only.",
+        "Each output image combines a window of consecutive frames, so the "
+        "sequence keeps the full stack's noise advantage while the scene moves. "
+        "Every step is saved as it finishes, and running the same job again "
+        "resumes from the frames already on disk. Deep-sky and Milky Way modes.",
     ),
     "output.tl_frames": HelpTopic(
         "Frames per step",
         "How many frames are combined into each time-lapse image.",
         "More frames means a smoother, cleaner sequence but fewer steps and a "
         "shorter video.",
+    ),
+    "output.tl_sky": HelpTopic(
+        "Sky per step",
+        "Whether the sky moves from step to step.",
+        "Moving sky is the natural time-lapse: each step is stacked around its "
+        "own moment, so the Milky Way core crosses the frame while the "
+        "foreground stays locked. Fixed field warps every step onto the "
+        "reference frame and keeps the stars still.",
+    ),
+    "output.tl_video": HelpTopic(
+        "Encode movie when done",
+        "Assemble the saved steps into an H.264 movie.",
+        "Each step is written to disk as it finishes, then the frames are "
+        "encoded into an MP4 beside them. If ffmpeg is missing the still "
+        "sequence is still saved.",
+    ),
+    "output.tl_fps": HelpTopic(
+        "Movie frame rate",
+        "Playback speed of the finished time-lapse.",
+        "24 fps is the usual cinematic rate. Lower values slow the sequence "
+        "down without dropping any frames.",
     ),
     "canvas.compare": HelpTopic(
         "Compare",

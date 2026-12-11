@@ -1677,6 +1677,8 @@ class MainWindow(QMainWindow):
             preview_max_dim=1500,
             keep_image=True,
             streak_mask=self._streak_mask,
+            develop=(self.develop_panel.collect()
+                     if self.stack_settings.timelapse else None),
         )
         self.log_view.clear()
         self.progress.setValue(0)
@@ -1787,6 +1789,17 @@ class MainWindow(QMainWindow):
             self.log(
                 f"Aligned {used} frame(s) in {elapsed:.1f}s → {out_dir}")
             self._show_workspace("stack")
+        elif (stats.get("stack") or {}).get("method") == "timelapse":
+            tl = stats.get("stack") or {}
+            groups = int(tl.get("groups", 0) or 0)
+            self.status_label.setText(
+                f"Time-lapse ready · {groups} steps")
+            self.log(
+                f"Time-lapse finished in {elapsed:.1f}s — {groups} steps "
+                f"of {tl.get('frames', 0)} frames.")
+            if tl.get("video"):
+                self.log(f"Movie: {tl['video']}")
+            self._adopt_result(result)
         else:
             self.status_label.setText(f"Stack ready · {used}/{total} frames")
             self.log(f"Stack finished in {elapsed:.1f}s — {used}/{total} frames.")

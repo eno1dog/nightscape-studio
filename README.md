@@ -98,7 +98,7 @@ The right-hand inspector collects:
 | Trails | six blend modes, comet tails, tail length, fade, align trail frames, gap filling (auto length, sensitivity, amount), auto sky/foreground, overlay, streak brush |
 | Align + sky | alignment model (rotation / lens / complex / off), sky region editor, reduce dynamic noise, unify exposure, weight by sky noise, homogenize flats |
 | Enhance | auto brightness, HDR tone mapping, light-pollution removal (deep / uneven) with strength and IAA, star light enhancement, merge pixels |
-| Output | direct-write format and colour space for time-lapse / align-only jobs |
+| Output | direct-write format and colour space, **time-lapse sequence** (frames/step, moving or fixed sky, automatic movie, frame rate) |
 
 **Methods**: *Select best pixels* (three-pass sigma clipping) is the default for
 deep-sky work; *Accumulation* averages frames; *Freeze ground* stacks the sky
@@ -174,6 +174,60 @@ Star trails is a first-class mode, not a side effect of stacking:
   button shows the result, and manual sky-region edits always override it.
 - **Streak removal**: brush over an aircraft or satellite trail on the canvas,
   then stack again. The painted region is repaired from the other frames.
+
+---
+
+## Time-lapse
+
+A nightscape is usually shot as a sequence, not as one long exposure. Turn on
+**Time-lapse sequence** in the Output group and choose how many frames make one
+step. The stack then runs a sliding window over the frames: frame 1 is the stack
+of frames 1..N, frame 2 is 2..N+1, and so on, so every step keeps the whole
+stack's noise advantage while the scene moves.
+
+- **Sky per step — Moving sky (core time-lapse).** Each step is aligned around
+  its *own* centre frame, so the Milky Way keeps its natural rotation and the
+  core crosses the frame exactly as it did on the night. This is the mode that
+  makes a real time-lapse; the old behaviour (warping every step onto one global
+  base) froze the sky and only changed the noise.
+- **Sky per step — Fixed field.** Every step is warped onto the reference frame,
+  so the stars stay still and only the integrated content changes. Useful for a
+  clean star-field sequence.
+- **Locked foreground.** When the sky mask finds a landscape, one foreground
+  plate is built once from the frames nearest the reference frame and reused for
+  every step, in both *Freeze ground* and *Select* stacking. The landscape is
+  therefore bit-identical from frame to frame instead of shimmering as each
+  window picks a slightly different three-frame median.
+- **One develop profile.** The sky background is fitted once on the reference
+  frame, and one STF stretch is measured on the prepared reference data and
+  applied to every step; a small sky-only gain then matches each window to the
+  reference level. Without this, re-fitting a low-order background or
+  re-measuring the stretch per window makes the whole sequence pump by several
+  percent even when nothing in the scene changed — and a locked foreground
+  flickers with it.
+- **Clean edges.** A moving-sky sequence re-references frames onto different
+  window centres; the tiny rotation leaves a different black sliver in each
+  corner. The job measures the worst-case corner shift once and trims that many
+  pixels from every step, so the movie has one stable rectangle.
+- **Per-step saves and resume.** Each step is written atomically as soon as it
+  finishes. A `<stem>_timelapse.json` manifest records the settings fingerprint
+  and the completed step numbers; running the same job again skips the steps
+  that are already on disk. A cancelled job loses at most the step in flight.
+- **Movie.** With **Encode movie when done** on, the saved steps are assembled
+  into an H.264 MP4 beside them at the chosen frame rate and the saved frame
+  size — no proxy downscale. If `ffmpeg` is not installed the still sequence is
+  still saved and the log says so.
+
+The same path runs from the terminal:
+
+```bash
+.venv/bin/python tools/stack_folder.py ~/Pictures/MilkyWay \
+    --mode milky --timelapse 3 --fps 24 --out _runs/mw_timelapse
+```
+
+`--timelapse-sky moving|fixed` selects the sky behaviour and `--no-video` keeps
+just the numbered frames. The job prints one line per saved step and a final
+summary with the movie path.
 
 ---
 
@@ -345,6 +399,7 @@ tripod — stacks unedited through Milky Way + Freeze ground:
 | Alignment | rotation model, 0.20–0.32 px RMS |
 | Sky noise | 0.0026 → 0.00086 (3.0× lower; √11 = 3.3×) |
 | Output | 5796 × 3870, full-resolution stack in 72 s, 16-bit TIFF |
+| Time-lapse | 9 sliding-window steps, sky level spread 0.96 % (0.0016), 24 fps MP4 |
 | Segmentation | no horizon in the frame, correctly reported as all sky |
 
 The corners of that set carry a red/magenta cast in the RAW frames themselves —
@@ -400,6 +455,7 @@ tests/
   test_wcs.py      FITS WCS parsing, scaling and seeded alignment tests
   test_weighting.py  inverse-variance frame weighting
   test_narrowband.py  HOO/SHO/HSO combination and channel registration
+  test_timelapse.py  moving / fixed sky, foreground lock, resume, tone
   test_ui.py       offscreen GUI tests
 tools/
   bench_core.py    A/B runner: stack, score and develop one frame set

@@ -159,6 +159,20 @@ OUTPUT_FORMATS = {
     "fits": "FITS (32-bit float)",
 }
 
+TIMELAPSE_SKIES = {
+    "moving": "Moving sky (core time-lapse)",
+    "fixed": "Fixed field",
+}
+
+TIMELAPSE_SKY_TIPS = {
+    "moving": "Each step keeps the sky at its own moment, so the Milky Way "
+              "core crosses the frame while the foreground stays locked. This "
+              "is the natural time-lapse.",
+    "fixed": "Every step is warped onto the reference frame, so the stars stay "
+             "still and only the stacked content changes. Useful for a clean "
+             "star-field sequence.",
+}
+
 OUTPUT_FORMAT_TIPS = {
     "tiff": "16-bit TIFF keeps the full tonality for further editing. "
             "Recommended for finished work.",
@@ -242,6 +256,9 @@ class StackSettings:
     # ---- performance / workflow
     timelapse: bool = False
     timelapse_frames: int = 10
+    timelapse_sky: str = "moving"       # moving | fixed
+    timelapse_video: bool = True        # encode the frames to a movie
+    timelapse_fps: int = 24
     preview_max_images: int = 8
 
     def validate(self) -> list[str]:
@@ -260,6 +277,10 @@ class StackSettings:
             problems.append("Time-lapse is only available for stacked scenes.")
         if self.timelapse and self.method == "align_only":
             problems.append("Time-lapse is not available in Align only mode.")
+        if self.timelapse_sky not in TIMELAPSE_SKIES:
+            problems.append("Unknown time-lapse sky behaviour.")
+        if not (1 <= int(self.timelapse_fps) <= 120):
+            problems.append("Time-lapse frame rate must be between 1 and 120 fps.")
         if self.mode in ("stars", "milky") and self.method == "align_only" \
                 and self.timelapse:
             problems.append("Align only cannot also render a time-lapse.")
@@ -303,6 +324,8 @@ class StackSettings:
             values["color_space"] = "srgb"
         if values.get("output_format") not in OUTPUT_FORMATS:
             values["output_format"] = "tiff"
+        if values.get("timelapse_sky") not in TIMELAPSE_SKIES:
+            values["timelapse_sky"] = "moving"
         if values.get("trail_blend") not in TRAIL_BLENDS:
             values["trail_blend"] = "lighten"
         if values.get("trail_fade") not in TRAIL_FADES:

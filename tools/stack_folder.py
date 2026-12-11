@@ -22,6 +22,8 @@ Examples
     .venv/bin/python tools/stack_folder.py ~/Pictures/Trails --mode trails \\
         --darks ~/Pictures/Trails/darks
     .venv/bin/python tools/stack_folder.py ~/Pictures/MilkyWay --preview
+    .venv/bin/python tools/stack_folder.py ~/Pictures/MilkyWay --timelapse 3 \\
+        --fps 24
 """
 
 from __future__ import annotations
@@ -221,6 +223,11 @@ def build_settings(args) -> StackSettings:
         light_pollution=args.light_pollution,
         light_pollution_strength=args.light_pollution_strength,
         enhance_stars=args.enhance_stars,
+        timelapse=bool(args.timelapse),
+        timelapse_frames=max(2, int(args.timelapse or 10)),
+        timelapse_sky=args.timelapse_sky,
+        timelapse_video=not args.no_video,
+        timelapse_fps=max(1, int(args.fps)),
     )
     return settings
 
@@ -257,6 +264,15 @@ def main(argv: list[str] | None = None) -> int:
                         choices=("off", "deep", "uneven"))
     parser.add_argument("--light-pollution-strength", type=float, default=0.5)
     parser.add_argument("--enhance-stars", action="store_true")
+    parser.add_argument("--timelapse", type=int, metavar="N",
+                        help="render a sliding stack every N frames")
+    parser.add_argument("--timelapse-sky", default="moving",
+                        choices=("moving", "fixed"),
+                        help="moving sky (core time-lapse) or fixed field")
+    parser.add_argument("--fps", type=int, default=24,
+                        help="frame rate for the time-lapse movie")
+    parser.add_argument("--no-video", action="store_true",
+                        help="write time-lapse frames without encoding a movie")
     args = parser.parse_args(argv)
 
     started = time.time()
@@ -291,16 +307,25 @@ def main(argv: list[str] | None = None) -> int:
     os.makedirs(out_dir, exist_ok=True)
 
     settings = build_settings(args)
+    output_path = ""
+    if settings.timelapse and not args.preview:
+        ext = {"tiff": ".tif", "tiff8": ".tif", "jpeg": ".jpg",
+               "png": ".png", "fits": ".fits"}.get(
+                   settings.output_format, ".tif")
+        output_path = os.path.join(out_dir, f"{slug or 'timelapse'}_timelapse{ext}")
     job = StackJob(
         star_paths=lights,
         base_index=max(-1, min(args.base, len(lights) - 1)),
         dark_paths=darks,
         flat_paths=flats,
         bias_paths=bias,
+        output_path=output_path,
         settings=settings,
         preview=args.preview,
         preview_max_dim=1500,
         keep_image=True,
+        develop=(preset_settings(PRESET_FOR_MODE[args.mode])
+                 if settings.timelapse else None),
     )
 
     print("Nightscape Studio · headless stack")
@@ -482,6 +507,11 @@ def main(argv: list[str] | None = None) -> int:
             path = saved[key]
             size = human_bytes(os.path.getsize(path))
             print(f"  {key:<8} {path}  ({size})")
+    if result.output_paths:
+        print(f"  {'steps':<8} {len(result.output_paths)} file(s)")
+        video = (result.stats.get("stack") or {}).get("video") or ""
+        if video:
+            print(f"  movie    {video}  ({human_bytes(os.path.getsize(video))})")
     print(f"\nDone in {time.time() - started:.0f} s.")
     return 0
 

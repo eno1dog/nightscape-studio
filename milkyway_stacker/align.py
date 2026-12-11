@@ -55,6 +55,11 @@ class Alignment:
     rms: float = 0.0
     success: bool = True
     note: str = ""
+    # When set, this transform first maps through ``inner``'s inverse.  A
+    # time-lapse window uses it to re-reference the pre-computed global
+    # transforms onto the window's own centre frame, so the sky keeps its
+    # natural rotation from step to step without re-running star matching.
+    inner: "Alignment | None" = None
 
     # ------------------------------------------------------------------ maps
     def _radial(self, x: np.ndarray, y: np.ndarray, inverse: bool):
@@ -77,31 +82,123 @@ class Alignment:
             dx, dy = dx * f, dy * f
         return self.cx + dx, self.cy + dy
 
+    def _apply_homography(
+        self, H: np.ndarray, x: np.ndarray, y: np.ndarray,
+        projective: bool,
+    ):
+        if projective:
+            den = H[2, 0] * x + H[2, 1] * y + H[2, 2]
+            ok = np.abs(den) > 1e-9
+            safe = np.where(ok, den, 1.0)
+            sx = (H[0, 0] * x + H[0, 1] * y + H[0, 2]) / safe
+            sy = (H[1, 0] * x + H[1, 1] * y + H[1, 2]) / safe
+        else:
+            sx = H[0, 0] * x + H[0, 1] * y + H[0, 2]
+            sy = H[1, 0] * x + H[1, 1] * y + H[1, 2]
+            ok = np.ones_like(sx, bool)
+        return sx, sy, ok
+
+    def _projective(self, H: np.ndarray | None = None) -> bool:
+        matrix = np.asarray(self.H if H is None else H, np.float64)
+        return bool(
+            self.kind in ("homography", "rotation")
+            or not np.allclose(matrix[2], (0.0, 0.0, 1.0))
+        )
+
     def map_xy(self, x: np.ndarray, y: np.ndarray):
         x = np.asarray(x, np.float64)
         y = np.asarray(y, np.float64)
+        ok0 = None
+        if self.inner is not None:
+            x, y, ok0 = self.inner.inverse_xy(x, y)
         new_order = bool(self.k1) and self.radial_order != "distort_first"
         if new_order:
             x, y = self._radial(x, y, inverse=True)
         elif self.k1:
             x, y = self._radial(x, y, inverse=False)
-        if self.kind in ("homography", "rotation"):
-            den = self.H[2, 0] * x + self.H[2, 1] * y + self.H[2, 2]
-            ok = np.abs(den) > 1e-9
-            safe = np.where(ok, den, 1.0)
-            sx = (self.H[0, 0] * x + self.H[0, 1] * y + self.H[0, 2]) / safe
-            sy = (self.H[1, 0] * x + self.H[1, 1] * y + self.H[1, 2]) / safe
-        else:
-            sx = self.H[0, 0] * x + self.H[0, 1] * y + self.H[0, 2]
-            sy = self.H[1, 0] * x + self.H[1, 1] * y + self.H[1, 2]
-            ok = np.ones_like(sx, bool)
+        sx, sy, ok = self._apply_homography(
+            np.asarray(self.H, np.float64), x, y, self._projective())
         if new_order:
             sx, sy = self._radial(sx, sy, inverse=False)
+        if ok0 is not None:
+            ok = ok & ok0
+        return sx, sy, ok
+
+    def inverse_xy(self, x: np.ndarray, y: np.ndarray):
+        """Map source pixels back into this transform's reference frame.
+
+        The forward map is ``D(H * D^-1(p))`` (or ``H * D(p)`` for legacy
+        lens fits).  Inverting it swaps the distortion and homography order,
+        which is what lets a window re-reference a global transform without
+        re-fitting the stars.
+        """
+        x = np.asarray(x, np.float64)
+        y = np.asarray(y, np.float64)
+        try:
+            Hinv = np.linalg.inv(np.asarray(self.H, np.float64))
+        except np.linalg.LinAlgError:
+            return x, y, np.zeros(np.broadcast(x, y).shape, bool)
+        new_order = bool(self.k1) and self.radial_order != "distort_first"
+        if new_order:
+            x, y = self._radial(x, y, inverse=True)
+        sx, sy, ok = self._apply_homography(
+            Hinv, x, y, self._projective(Hinv))
+        if new_order:
+            sx, sy = self._radial(sx, sy, inverse=False)
+        elif self.k1:
+            sx, sy = self._radial(sx, sy, inverse=True)
+        if self.inner is not None:
+            sx, sy, ok2 = self.inner.map_xy(sx, sy)
+            ok = ok & ok2
         return sx, sy, ok
 
     def map_points(self, pts: np.ndarray) -> np.ndarray:
         sx, sy, _ = self.map_xy(pts[:, 0], pts[:, 1])
         return np.stack([sx, sy], axis=1)
+
+    def relative_to(self, reference: "Alignment") -> "Alignment":
+        """Return the transform from ``reference`` pixels into this frame.
+
+        Both inputs map the stack's base frame to their own source pixels, so
+        composing this with the inverse of ``reference`` gives the window
+        transform used by a moving-sky time-lapse.
+        """
+        if reference is None:
+            return self
+        if (self.k1 == 0.0 and reference.k1 == 0.0
+                and self.inner is None and reference.inner is None):
+            try:
+                H = (np.asarray(self.H, np.float64)
+                     @ np.linalg.inv(np.asarray(reference.H, np.float64)))
+            except np.linalg.LinAlgError:
+                return self
+            return Alignment(
+                H=H,
+                kind=self.kind,
+                inliers=self.inliers,
+                matches=self.matches,
+                rms=self.rms,
+                success=self.success,
+                note=self.note,
+            )
+        composed = Alignment(
+            H=np.asarray(self.H, np.float64).copy(),
+            kind=self.kind,
+            k1=self.k1,
+            cx=self.cx,
+            cy=self.cy,
+            rn=self.rn,
+            focal=self.focal,
+            rotvec=self.rotvec,
+            radial_order=self.radial_order,
+            inliers=self.inliers,
+            matches=self.matches,
+            rms=self.rms,
+            success=self.success,
+            note=self.note,
+            inner=reference,
+        )
+        return composed
 
     def scaled(self, f: float) -> "Alignment":
         """Convert a transform between two resolutions."""
@@ -122,6 +219,7 @@ class Alignment:
             rms=self.rms * f,
             success=self.success,
             note=self.note,
+            inner=(self.inner.scaled(f) if self.inner is not None else None),
         )
 
     def summary(self) -> str:

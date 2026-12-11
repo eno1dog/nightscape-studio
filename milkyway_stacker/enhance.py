@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from .imageops import (
@@ -94,11 +96,34 @@ def enhance_stars(
     return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 
+def brightness_gain(
+    img: np.ndarray,
+    alpha: np.ndarray,
+    valid: np.ndarray,
+    target: float = 0.034,
+) -> float | None:
+    """Return the sky gain :func:`auto_brightness` would apply."""
+    mask = (alpha > 0.5) & valid
+    if not np.any(mask):
+        mask = valid
+    if not np.any(mask):
+        return None
+    step = max(1, int(np.count_nonzero(mask)) // 250000)
+    vals = luma(img)[mask][::step]
+    if vals.size == 0:
+        return None
+    med = float(np.median(vals))
+    if med <= 1e-7:
+        return None
+    return float(np.clip(target / med, 0.25, 20.0))
+
+
 def auto_brightness(
     img: np.ndarray,
     alpha: np.ndarray,
     valid: np.ndarray,
     target: float = 0.034,
+    gain: float | None = None,
 ) -> np.ndarray:
     """Scale the sky to a display-referred brightness.
 
@@ -107,42 +132,52 @@ def auto_brightness(
     The old 0.16 linear target displayed as ~0.437 (a washed-out grey) and the
     gain it needed clipped about 0.1 % of the frame to pure white, which is
     irreversible.
+
+    A time-lapse passes one ``gain`` measured on a central window so every
+    frame has exactly the same exposure; measuring per frame would make the
+    sky pulse as the sliding window changes.
     """
-    mask = (alpha > 0.5) & valid
-    if not np.any(mask):
-        mask = valid
-    if not np.any(mask):
+    if gain is None:
+        gain = brightness_gain(img, alpha, valid, target)
+    if gain is None:
         return img
-    step = max(1, int(np.count_nonzero(mask)) // 250000)
-    vals = luma(img)[mask][::step]
-    if vals.size == 0:
-        return img
-    med = float(np.median(vals))
-    if med <= 1e-7:
-        return img
-    gain = float(np.clip(target / med, 0.25, 20.0))
     if 0.9 < gain < 1.1:
         return img
     return np.clip(img * gain, 0.0, 1.0).astype(np.float32)
+
+
+def hdr_levels(
+    img: np.ndarray,
+    alpha: np.ndarray,
+    valid: np.ndarray,
+) -> tuple[float, float] | None:
+    """Return the shadow and highlight levels used by :func:`hdr_tonemap`."""
+    mask = (alpha > 0.3) & valid
+    if not np.any(mask):
+        mask = valid
+    if not np.any(mask):
+        return None
+    step = max(1, int(np.count_nonzero(mask)) // 300000)
+    vals = luma(img)[mask][::step]
+    if vals.size == 0:
+        return None
+    lo, hi = np.percentile(vals, [0.1, 99.9])
+    if hi - lo < 1e-6:
+        return None
+    return float(lo), float(hi)
 
 
 def hdr_tonemap(
     img: np.ndarray,
     alpha: np.ndarray,
     valid: np.ndarray,
+    levels: tuple[float, float] | None = None,
 ) -> np.ndarray:
-    mask = (alpha > 0.3) & valid
-    if not np.any(mask):
-        mask = valid
-    if not np.any(mask):
+    if levels is None:
+        levels = hdr_levels(img, alpha, valid)
+    if levels is None:
         return img
-    step = max(1, int(np.count_nonzero(mask)) // 300000)
-    vals = luma(img)[mask][::step]
-    if vals.size == 0:
-        return img
-    lo, hi = np.percentile(vals, [0.1, 99.9])
-    if hi - lo < 1e-6:
-        return img
+    lo, hi = levels
     x = np.clip((img - lo) / (hi - lo), 0.0, 1.0)
     # gentle highlight shoulder keeps bright stars from flattening, and maps
     # the 99.9th percentile to exactly 1.0 so highlights are not capped at grey
@@ -159,7 +194,15 @@ def hdr_tonemap(
     return x.astype(np.float32)
 
 
-def apply_enhancements(
+@dataclass
+class EnhancementProfile:
+    """Global tone values shared by every frame of a time-lapse."""
+
+    hdr: tuple[float, float] | None = None
+    gain: float | None = None
+
+
+def _pre_tone(
     img: np.ndarray,
     valid: np.ndarray,
     alpha: np.ndarray,
@@ -179,15 +222,53 @@ def apply_enhancements(
             if log is not None:
                 log("Enhancing star light.")
             out = enhance_stars(out, alpha, settings.enhance_strength)
+    return out
+
+
+def measure_enhancement_profile(
+    img: np.ndarray,
+    valid: np.ndarray,
+    alpha: np.ndarray,
+    settings,
+) -> EnhancementProfile:
+    """Measure HDR levels and brightness gain on a reference window.
+
+    The sliding-window time-lapse reuses these values for every output frame,
+    so global tone changes come from the scene, not from re-measuring each
+    window's slightly different noise and content.
+    """
+    reference = _pre_tone(img, valid, alpha, settings)
+    return EnhancementProfile(
+        hdr=hdr_levels(reference, alpha, valid) if settings.hdr else None,
+        gain=(brightness_gain(reference, alpha, valid)
+              if settings.auto_brightness else None),
+    )
+
+
+def apply_enhancements(
+    img: np.ndarray,
+    valid: np.ndarray,
+    alpha: np.ndarray,
+    settings,
+    log=None,
+    profile: EnhancementProfile | None = None,
+) -> np.ndarray:
+    out = _pre_tone(img, valid, alpha, settings, log=log)
 
     if settings.hdr:
         if log is not None:
             log("Applying HDR tone mapping.")
-        out = hdr_tonemap(out, alpha, valid)
+        out = hdr_tonemap(
+            out, alpha, valid,
+            levels=(profile.hdr if profile is not None else None),
+        )
     if settings.auto_brightness:
         if log is not None:
             log("Matching brightness.")
-        out = auto_brightness(out, alpha, valid)
+        out = auto_brightness(
+            out, alpha, valid,
+            gain=(profile.gain if profile is not None else None),
+        )
 
     if settings.merge_pixels:
         if log is not None:

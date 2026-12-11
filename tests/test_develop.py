@@ -20,12 +20,16 @@ from milkyway_stacker.config import DevelopSettings  # noqa: E402
 from milkyway_stacker.develop import (  # noqa: E402
     PRESETS,
     apply_crop,
+    auto_stretch_params,
+    fit_background,
     histogram,
     neutralize_sky,
+    prepare_develop_linear,
     preset_settings,
     render_develop,
     render_preview,
     srgb_encode,
+    subtract_background,
 )
 
 
@@ -177,6 +181,33 @@ def test_presets() -> None:
     assert neutral.whole.is_neutral()
 
 
+def test_shared_background_model() -> None:
+    linear = _random_linear(64, 96, seed=13)
+    yy, xx = np.mgrid[0:64, 0:96].astype(np.float32)
+    linear = linear + 0.08 * (xx / 96.0)[..., None]
+    model = fit_background(linear)
+    assert model is not None
+    first = subtract_background(linear, model=model)
+    second = subtract_background(linear, model=model)
+    assert np.array_equal(first, second), "the shared model is not deterministic"
+
+    # Pre-processing once and rendering the prepared image must reproduce the
+    # normal path, which is what keeps a time-lapse's stretch honest.
+    settings = preset_settings("Deep Sky")
+    settings.auto_stretch = True
+    normal = render_develop(
+        linear, settings,
+        background=True, neutralize=True, scnr=True, repair_cores=True,
+    )
+    ready, alpha = prepare_develop_linear(linear, settings)
+    params = auto_stretch_params(ready, None, alpha)
+    fast = render_develop(
+        ready, settings, preprocessed=True, stretch_params=params,
+    )
+    error = float(np.max(np.abs(normal - fast)))
+    assert error < 1e-3, f"prepared path differs by {error:.6f}"
+
+
 def main() -> None:
     test_neutral_is_unchanged()
     test_exposure_contrast_and_white_balance()
@@ -184,6 +215,7 @@ def main() -> None:
     test_crop_and_rotation()
     test_per_part_sky_adjustment()
     test_presets()
+    test_shared_background_model()
     print("ALL DEVELOP TESTS PASSED")
 
 

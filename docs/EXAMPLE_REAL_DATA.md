@@ -102,6 +102,49 @@ max 0.99. 2.47 % of the frame sits above 0.4 (the band and the star field),
 **Segmentation.** The bottom strip is within a few percent of the sky level, so
 the frame is correctly reported as all sky and no ground plate is built.
 
+## The time-lapse pass
+
+The same 11 frames also exercise the sequence mode. Three-frame windows give
+nine steps:
+
+```sh
+PYTHONPATH=. .venv/bin/python tools/stack_folder.py _runs/mw_homework/raw \
+    --mode milky --timelapse 3 --out _runs/mw_timelapse
+```
+
+Each step is a full three-frame stack, then developed with the reference
+frame's background model and one shared stretch. The measured result:
+
+| Measurement | Result |
+| --- | --- |
+| Steps | 9, sliding window over 11 frames |
+| Edges | 22 px trimmed so every rotated step covers the same rectangle |
+| Sky pitch | median 0.1686–0.1702, spread 0.0016 (0.96 % relative) |
+| Sky colour | R/G 1.040–1.048, B/G 0.927–0.937 |
+| Timing | 189 s total: 97 s stacking, 83 s developing |
+| Movie | `raw_timelapse.mp4`, 9 frames at 24 fps, 5752 × 3826, 21.8 MB |
+
+The spread fell from **6.1 %** with a per-window background and a per-window
+stretch to **0.96 %** here — about 0.014 stop, far below the ~1 % where a
+sequence starts to shimmer. Most of what is left is real sky change, not
+processing: the colour ratios and the band position move with the frames.
+
+The same command with `--timelapse-sky fixed` pins the stars instead. On these
+frames the band's brightest row stays within 0.0003 of the frame height
+(compared with 0.0081 for the moving-sky run), the sky spread is 0.43 %, and no
+edge trim is needed because every step shares one reference.
+
+Resume is checked by running the identical command again: it reports
+`Resuming the time-lapse: 9 of 9 frames are already saved`, re-renders only the
+final step (so the job still returns a preview and a develop source) and
+finishes in 41 s of stacking/developing instead of 180 s.
+
+This set has no landscape, so the locked-foreground path is covered by the
+synthetic test instead: a textured band is pasted into the bottom quarter of
+every frame, and the test asserts the saved foreground is identical across
+steps, for both *Freeze ground* and *Select* (peak difference under 0.3 % after
+the 16-bit quantisation of the whole-frame display stages).
+
 ## What this run fixed
 
 The first pass on this data looked wrong, and the numbers said why. Each item

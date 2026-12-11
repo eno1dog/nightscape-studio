@@ -24,6 +24,8 @@ from ..config import (
     METHODS,
     OUTPUT_FORMAT_TIPS,
     OUTPUT_FORMATS,
+    TIMELAPSE_SKIES,
+    TIMELAPSE_SKY_TIPS,
     TRAIL_BLEND_TIPS,
     TRAIL_BLENDS,
     TRAIL_FADE_TIPS,
@@ -274,6 +276,34 @@ class StackPanel(QScrollArea):
         self.tl_frames.setFixedWidth(78)
         row.addWidget(self.tl_frames)
         section.add_layout(row)
+
+        self.tl_sky = ComboField(
+            "Sky per step", "output.tl_sky", TIMELAPSE_SKIES,
+            TIMELAPSE_SKY_TIPS)
+        self.tl_sky.set_key(self.settings.timelapse_sky)
+        section.add(self.tl_sky)
+
+        self.tl_video = ToggleField(
+            "Encode movie when done", "output.tl_video",
+            self.settings.timelapse_video)
+        section.add(self.tl_video)
+
+        fps_row = QHBoxLayout()
+        fps_row.setSpacing(6)
+        fps_label = QLabel("Movie frame rate")
+        fps_label.setStyleSheet(f"color: {TEXT_DIM};")
+        fps_row.addWidget(fps_label)
+        fps_row.addWidget(HelpButton("output.tl_fps"))
+        fps_row.addStretch(1)
+        self.tl_fps = QSpinBox()
+        self.tl_fps.setRange(1, 120)
+        self.tl_fps.setValue(int(self.settings.timelapse_fps))
+        self.tl_fps.setSuffix(" fps")
+        self.tl_fps.setFixedWidth(92)
+        fps_row.addWidget(self.tl_fps)
+        self.tl_fps_widget = QWidget()
+        self.tl_fps_widget.setLayout(fps_row)
+        section.add(self.tl_fps_widget)
         return section
 
     # ------------------------------------------------------------- wiring
@@ -284,17 +314,20 @@ class StackPanel(QScrollArea):
         ):
             widget.changed.connect(self._changed)
         for combo in (self.method, self.trail_blend, self.trail_fade,
-                      self.distortion, self.lp, self.format, self.color):
+                      self.distortion, self.lp, self.format, self.color,
+                      self.tl_sky):
             combo.changed.connect(self._changed)
         for toggle in (
             self.trail_comet, self.trail_align, self.gap_fill, self.gap_auto,
             self.auto_segment, self.show_mask, self.noise, self.wcs, self.unify,
             self.homogenize, self.auto_brightness, self.hdr, self.iaa,
             self.enhance_stars, self.merge_pixels, self.timelapse,
+            self.tl_video,
         ):
             toggle.changed.connect(self._changed)
         self.mode.changed.connect(self._mode_changed)
         self.tl_frames.valueChanged.connect(self._changed)
+        self.tl_fps.valueChanged.connect(self._changed)
         self.gap_fill.changed.connect(self._update_enabled)
         self.gap_auto.changed.connect(self._update_enabled)
         self.trail_align.changed.connect(self._update_enabled)
@@ -377,7 +410,11 @@ class StackPanel(QScrollArea):
         self.enhance_amount.setEnabled(star_ops and self.enhance_stars.isChecked())
         self.merge_pixels.setEnabled(not align_only)
         self.timelapse.setEnabled(star_ops)
-        self.tl_frames.setEnabled(star_ops and self.timelapse.isChecked())
+        timelapse_on = star_ops and self.timelapse.isChecked()
+        self.tl_frames.setEnabled(timelapse_on)
+        self.tl_sky.setEnabled(timelapse_on)
+        self.tl_video.setEnabled(timelapse_on)
+        self.tl_fps.setEnabled(timelapse_on and self.tl_video.isChecked())
 
         # Keep irrelevant controls out of sight so the inspector stays calm.
         self.distortion.setVisible(stars or self.trail_align.isChecked())
@@ -388,6 +425,10 @@ class StackPanel(QScrollArea):
         self.iaa.setVisible(stars and lp_on)
         self.enhance_amount.setVisible(stars and self.enhance_stars.isChecked())
         self.tl_frames.setVisible(stars and self.timelapse.isChecked())
+        self.tl_sky.setVisible(stars and self.timelapse.isChecked())
+        self.tl_video.setVisible(stars and self.timelapse.isChecked())
+        self.tl_fps_widget.setVisible(
+            stars and self.timelapse.isChecked() and self.tl_video.isChecked())
 
     # --------------------------------------------------------------- state
     def set_settings(self, settings: StackSettings):
@@ -429,6 +470,9 @@ class StackPanel(QScrollArea):
         self.color.set_key(settings.color_space)
         self.timelapse.setChecked(settings.timelapse)
         self.tl_frames.setValue(int(settings.timelapse_frames))
+        self.tl_sky.set_key(settings.timelapse_sky)
+        self.tl_video.setChecked(settings.timelapse_video)
+        self.tl_fps.setValue(int(settings.timelapse_fps))
         self._loading = False
         self._update_enabled()
 
@@ -479,6 +523,9 @@ class StackPanel(QScrollArea):
             output_format=self.format.key() or "tiff",
             timelapse=False if trails else self.timelapse.isChecked(),
             timelapse_frames=int(self.tl_frames.value()),
+            timelapse_sky=self.tl_sky.key() or "moving",
+            timelapse_video=self.tl_video.isChecked(),
+            timelapse_fps=int(self.tl_fps.value()),
             # The single "Sigma clip" slider drives both rejection tails.  It
             # used to write a ``sigma`` field that the stacker never read, so
             # moving it changed nothing.  Keep an independently loaded high
