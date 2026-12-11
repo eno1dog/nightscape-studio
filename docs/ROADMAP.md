@@ -29,7 +29,7 @@ pass scale by 2.72.
 | Clear All confirms and drops the stale recipe association; inert Format/Colour disabled; help and tour match behaviour | `a497f91` | `test_ui.py`, `test_ui_audit.py` |
 | FITS exports the untouched linear plate and carries the reference WCS | `a05991e`, `3f5475d` | `test_output.py`, `test_wcs.py` |
 | Frame plus working-plane memory budget decides the disk cache | `aa63bb2` | `test_pipeline.py` (`test_memmap_budget_includes_working_planes`) |
-| Automatic satellite/aircraft trail detection and removal, opt-in | `18152b4` | `test_trails_gap.py` (`test_auto_streak_detection`), `test_pipeline.py` (`test_auto_streaks_are_removed`) |
+| Automatic satellite/aircraft trail detection and removal, opt-in | `12218ee` | `test_trails_gap.py` (`test_auto_streak_detection`), `test_pipeline.py` (`test_auto_streaks_are_removed`) |
 | The implicit middle-frame alignment base is marked with ★ | `67cadbc` | `test_ui.py` |
 
 The audit itself is in [`AUDIT.md`](AUDIT.md); the UI-specific pass is in
