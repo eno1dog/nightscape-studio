@@ -1522,10 +1522,7 @@ class MainWindow(QMainWindow):
             return
         image = None
         if self._workspace == "develop" and self._dev_linear is not None:
-            image = render_preview(
-                self._dev_linear,
-                DevelopSettings(segmentation=False, auto_stretch=False),
-                max_dim=1200)
+            image = preview_from_linear(self._dev_linear, max_dim=1200)
         if image is None and self._result is not None:
             image = self._result.preview
         if image is None:
@@ -1970,11 +1967,19 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- develop
     def _ensure_develop_source(self) -> bool:
-        if self._result is None or self._result.image is None:
+        if self._result is None:
             return False
         if self._dev_source_id == id(self._result) and self._dev_linear is not None:
             return True
-        image = self._result.image
+        # Develop starts from the un-enhanced stack.  HDR tone mapping and
+        # auto brightness already stretch the finished preview; stretching
+        # that result again here amplified the sky noise and made an
+        # 11-frame stack look noisier than a single frame.
+        image = getattr(self._result, "linear_image", None)
+        if image is None:
+            image = self._result.image
+        if image is None:
+            return False
         proxy, _ = resize_to_max(image, 1500, area=True)
         if proxy.ndim == 2:
             proxy = np.repeat(proxy[..., None], 3, axis=2)
@@ -2074,10 +2079,12 @@ class MainWindow(QMainWindow):
                     iterations=int(settings.deconvolve))
             if getattr(settings, "star_balance", False):
                 img = star_white_balance(img, alpha)
-            if settings.neutralize:
-                img = neutralize_sky_image(img, alpha)
+            # Same order as render_develop: SCNR first, then the background
+            # balance, so the two steps cannot undo each other.
             if settings.scnr:
                 img = remove_green(img, alpha)
+            if settings.neutralize:
+                img = neutralize_sky_image(img, alpha)
             if settings.repair_cores:
                 img = repair_star_cores(img)
         except Exception as exc:
@@ -2103,9 +2110,13 @@ class MainWindow(QMainWindow):
 
     def _render_detail(self):
         """Render a full-resolution window around the pointer, then show it 1:1."""
-        if self._result is None or self._result.image is None:
+        if self._result is None:
             return
-        image = self._result.image
+        image = getattr(self._result, "linear_image", None)
+        if image is None:
+            image = self._result.image
+        if image is None:
+            return
         h, w = image.shape[:2]
         original = self.develop_panel.collect()
         self.develop_settings = original
@@ -2176,7 +2187,7 @@ class MainWindow(QMainWindow):
                tuple(settings.crop) if settings.crop else None)
         if self._before_display is None or key != self._before_key:
             neutral = DevelopSettings(
-                segmentation=False, auto_stretch=False,
+                segmentation=False, auto_stretch=True,
                 rotation=settings.rotation, crop=settings.crop)
             try:
                 self._before_display = render_preview(
@@ -2874,8 +2885,14 @@ class MainWindow(QMainWindow):
                 alpha = None
                 if result is not None and result.sky_alpha is not None:
                     alpha = result.sky_alpha
+                # Develop is defined on the linear stack.  Only fall back to
+                # the enhanced image when Develop is switched off, so the
+                # export matches what the Develop workspace showed.
+                source = result.image
+                if settings.apply_develop and result.linear_image is not None:
+                    source = result.linear_image
                 display = render_develop(
-                    result.image, develop,
+                    source, develop,
                     sky_alpha=alpha if develop.segmentation else None,
                     valid=result.valid,
                     background=develop.background,

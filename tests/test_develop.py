@@ -168,9 +168,10 @@ def test_presets() -> None:
     second = preset_settings("Milky Way")
     assert first is not second
     assert first.whole is not second.whole
-    first.whole.exposure = 4.0
-    assert second.whole.exposure == 0.15
-    assert PRESETS["Milky Way"].whole.exposure == 0.15
+    original = second.whole.exposure
+    first.whole.exposure = original + 4.0
+    assert second.whole.exposure == original
+    assert PRESETS["Milky Way"].whole.exposure == original
 
     neutral = preset_settings("does-not-exist")
     assert neutral.whole.is_neutral()

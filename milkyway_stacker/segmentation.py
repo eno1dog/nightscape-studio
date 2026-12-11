@@ -108,6 +108,14 @@ def auto_sky_alpha(
         # sky quadrants as foreground and leaves star trails in the freeze
         # composite.
         bottom_level = float(np.median(med[int(0.85 * h_s):, :]))
+        # A real horizon steps away from the sky level: a silhouette is much
+        # darker, lit ground much brighter.  A gradient that differs by a few
+        # percent is not a landscape, and seeding on it paints the bright half
+        # of the sky as foreground (a false mask that then freezes a blurred
+        # copy of the sky onto itself).
+        step = abs(bottom_level - sky_level) / max(sky_level, 1e-9)
+        if step < 0.25:
+            return np.ones((full_h, full_w), np.float32)
         dark_ground = bottom_level <= 0.90 * sky_level
         if dark_ground:
             seed = (m < 0.35 * sky_level).astype(np.uint8)

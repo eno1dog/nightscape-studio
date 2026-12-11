@@ -714,6 +714,27 @@ def _stack_freeze(
     )
     _check_cancel(cancel)
 
+    alpha = (
+        np.ones((h, w), np.float32)
+        if sky_alpha is None
+        else np.asarray(sky_alpha, np.float32)
+    )
+    if _alpha_needs_feather(alpha):
+        alpha = gaussian_blur(alpha, 2.0)
+        np.clip(alpha, 0.0, 1.0, out=alpha)
+
+    if float(alpha.min()) >= 0.999:
+        # No foreground was found (a sky-only frame, or a manual all-sky
+        # mask).  Building a ground plate would only mix an unaligned copy of
+        # the stars back in at zero weight, so skip it.
+        stats = dict(stats)
+        stats["method"] = "freeze"
+        stats["streaming"] = True
+        stats["groups"] = groups
+        stats["frames"] = n
+        stats["valid_fraction"] = float(sky_valid.mean()) if sky_valid.size else 0.0
+        return sky, sky_valid, stats
+
     # Ground: a short block of adjacent frames, with no alignment so the
     # treeline stays sharp.  A median over the *whole* sequence is tempting
     # but the wind moves every branch between frames, so that median is an
@@ -746,14 +767,6 @@ def _stack_freeze(
         label="Analysing foreground",
     )
 
-    alpha = (
-        np.ones((h, w), np.float32)
-        if sky_alpha is None
-        else np.asarray(sky_alpha, np.float32)
-    )
-    if _alpha_needs_feather(alpha):
-        alpha = gaussian_blur(alpha, 2.0)
-        np.clip(alpha, 0.0, 1.0, out=alpha)
     inv = 1.0 - alpha
 
     out = sky

@@ -277,6 +277,14 @@ def main():
         assert window._workspace == "develop"
         assert window.develop_panel.isEnabled()
         assert window._dev_linear is not None
+        # Develop starts from the un-enhanced stack; if the stack was
+        # brightened, re-stretching the brightened copy doubles the noise.
+        assert window._result.linear_image is not None
+        assert (window._result.linear_image.shape
+                == window._result.image.shape)
+        assert np.allclose(float(window._dev_linear.mean()),
+                           float(window._result.linear_image.mean()),
+                           rtol=1e-3, atol=1e-5)
         assert window._history and window._history_index == 0
         assert window.canvas.has_image()
         # With only the original step, neither Edit-menu history entry applies.

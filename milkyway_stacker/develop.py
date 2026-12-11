@@ -244,16 +244,34 @@ def _feather_mask(alpha: np.ndarray, edge: float) -> np.ndarray:
     return np.clip(mask, 0.0, 1.0).astype(np.float32)
 
 
-def _auto_stretch(img: np.ndarray, valid: np.ndarray | None) -> np.ndarray:
+def _auto_stretch(
+    img: np.ndarray,
+    valid: np.ndarray | None,
+    sky_alpha: np.ndarray | None = None,
+) -> np.ndarray:
     """Screen Transfer Function preview stretch for deep-sky data.
 
     A shadow clip at ``median - 2.8 MAD`` and the MTF midtone that puts the
     background on 0.25.  Unlike the old percentile-plus-gamma version nothing
     is clipped at the top, so bright star cores keep their whole range and the
     result is still linear data (the sRGB encode happens once, later).
+
+    On a nightscape the frame median belongs to the lit foreground, so the
+    background is measured on ``sky_alpha`` when a sky mask is available.
+    Otherwise a bright landscape would darken the whole sky.
     """
     light = luma(img)
-    if valid is not None:
+    sky = None
+    if sky_alpha is not None and sky_alpha.shape[:2] == light.shape[:2]:
+        candidate = np.asarray(sky_alpha) >= 0.85
+        # Ignore a mask that is all sky or almost all foreground: the plain
+        # valid mask already describes those frames.
+        share = float(candidate.mean())
+        if candidate.any() and 0.05 < share < 0.98:
+            sky = candidate
+    if sky is not None:
+        values = light[sky]
+    elif valid is not None:
         values = light[valid]
     else:
         values = light.reshape(-1)
@@ -1130,16 +1148,20 @@ def render_develop(
                 if star_balance is None else bool(star_balance))
     if do_stars:
         img = star_white_balance(img, alpha)
-    if neutralize:
-        img = neutralize_sky_image(img, alpha)
+    # Remove any green excess first, then set the final background balance.
+    # The other order double-corrects: neutralising on the brighter part of a
+    # graded sky leaves the dark background slightly green, and SCNR then
+    # pulls that green out again, leaving a magenta cast over the whole frame.
     if scnr:
         img = remove_green(img, alpha)
+    if neutralize:
+        img = neutralize_sky_image(img, alpha)
     if repair_cores:
         img = repair_star_cores(img)
 
     # Deep-sky stretch, applied last so it operates on a calibrated image.
     if settings.auto_stretch:
-        img = _auto_stretch(img, valid_bool)
+        img = _auto_stretch(img, valid_bool, alpha)
     elif float(getattr(settings, "stretch", 0.0)) > 0.0:
         img = asinh_stretch(img, float(settings.stretch))
 
@@ -1342,20 +1364,19 @@ PRESETS: dict[str, DevelopSettings] = {
     "Milky Way": _new_preset(
         "Milky Way",
         Adjustments(
-            exposure=0.15,
-            contrast=15.0,
-            highlights=-25.0,
-            shadows=25.0,
-            whites=10.0,
-            blacks=-8.0,
-            saturation=10.0,
-            vibrance=26.0,
-            clarity=15.0,
+            contrast=12.0,
+            highlights=-12.0,
+            shadows=8.0,
+            whites=6.0,
+            saturation=8.0,
+            vibrance=22.0,
+            clarity=10.0,
             denoise=20.0,
-            black_point=0.02,
-            white_point=0.98,
-            midtone=1.45,
+            black_point=0.12,
+            white_point=0.99,
+            midtone=1.0,
         ),
+        auto_stretch=True,
     ),
     # A lighten blend keeps every trail pixel, so the frame carries far more
     # light than a single exposure: the sky background sits about twice as

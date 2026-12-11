@@ -85,6 +85,11 @@ class StackResult:
     sky_alpha: np.ndarray | None = None
     stats: dict = field(default_factory=dict)
     output_paths: list[str] = field(default_factory=list)
+    # The stack before HDR / auto-brightness / star boost.  Develop starts
+    # here: those enhancements are a display-ready finish, and stretching
+    # their output again in Develop amplifies the sky noise.  ``image`` keeps
+    # them so the stack workspace and a direct Stack & Save look finished.
+    linear_image: np.ndarray | None = None
 
 
 @dataclass
@@ -1086,7 +1091,7 @@ def run_job(
                 cancel=cancel,
             )
             if np.all(alpha > 0.999):
-                log("Sky and foreground could not be separated automatically.")
+                log("No foreground found; treating the whole frame as sky.")
             else:
                 log("Sky and foreground separated automatically.")
 
@@ -1180,6 +1185,7 @@ def run_job(
 
         progress(0.56, "Stacking…")
         stack_started = time.perf_counter()
+        linear_image = None
         try:
             if settings.timelapse and not job.preview \
                     and settings.mode in ("stars", "milky") \
@@ -1267,6 +1273,10 @@ def run_job(
                     stack_stats["gap_pixels"] = int(np.count_nonzero(trail_mask))
                     log(f"Filled trail gaps {gap_length}px wide.")
                 timings["stack"] = time.perf_counter() - stack_started
+                # Keep a private copy: the enhancement stage is allowed to
+                # work in place, and Develop must always see the untouched
+                # linear stack.
+                linear_image = out.copy()
                 progress(0.84, "Enhancing…")
                 enhance_started = time.perf_counter()
                 out = apply_enhancements(out, valid, alpha, tone_settings, log=log)
@@ -1332,6 +1342,8 @@ def run_job(
             sky_alpha=sky_alpha,
             stats=stats,
             output_paths=out_paths,
+            linear_image=(linear_image
+                          if (job.keep_image or job.preview) else None),
         )
     except CalibrationError as exc:
         if "cancel" in str(exc).lower():
