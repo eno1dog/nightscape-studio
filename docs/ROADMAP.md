@@ -1,7 +1,7 @@
 # Roadmap — what to build next, and what not to build
 
-Date: 2026-12-10
-Baseline: `a497f91` (19 test files green, `pyflakes`/`compileall` clean)
+Date: 2026-12-11
+Baseline: `e91dc39` (19 test files green, `pyflakes`/`compileall` clean)
 
 This roadmap synthesises five independent research passes over the same HEAD:
 astro-imaging methods, remaining code gaps, performance and memory, robustness
@@ -39,7 +39,7 @@ The audit itself is in [`AUDIT.md`](AUDIT.md); the UI-specific pass is in
 
 ## Priority table
 
-Ordered by user value per unit of risk. “State” is what exists at `a497f91`.
+Ordered by user value per unit of risk. “State” is what exists at `e91dc39`.
 
 | # | Improvement | Why it matters | Where it lands | Effort | Numerical risk | Extra RAM | State | Test plan |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -104,35 +104,40 @@ to a global polynomial per frame.
 
 ### 2. Transient detection and meteor composite
 
-Reuse the existing contour/length/width logic in `trails._streak_mask` and the
-temporal-median helper:
+**Landed (`12218ee`): detection and removal.** `trails.detect_streaks`
+downsamples to a 1600 px cap, reuses `remove_streaks_frames(..., replace=False)`
+so the connected-component/length/width test runs on a cheap copy, maps the
+mask back with a one-pixel dilation and applies it at full resolution. Detection
+must stay cheap: a satellite track is only a few pixels wide but is long and
+present in one frame, so the reduction keeps the evidence. `replace_streaks`
+works band by band and only reads the masked sub-bounding-boxes, so a diagonal
+track never forces seven full frames into memory. On the 11 real frames a
+clean run finds nothing; an injected 2 px track is found in exactly one frame
+and removed.
+
+**Remaining: classification and the meteor composite.** Detection currently
+returns a mask, not a label. A satellite, meteor and aircraft strobe are all
+thin transients:
 
 ```python
-L_i = luma(resize_to_max(frame_i, 2000))
-M_i = median(neighbour luma, k=7, excluding i)
-R   = L_i - M_i
+# per-frame residual on the detection copy
+R = L_i - median(neighbour luma, k=7, excluding i)
 sigma = 1.4826 * MAD(R[sky])
 B = (R > max(6 * sigma, 2e-3))
-lines = cv2.HoughLinesP(B, 1, pi/180, threshold=20,
-                        minLineLength=0.03 * diag, maxLineGap=4)
 ```
 
-Accept a line only when a total-least-squares fit gives length ≥ 3 % of the
-diagonal, thickness ≤ 4 px at detection scale, residual RMS ≤ 1.5 px, and the
-total mask area ≤ 2 % of the frame. Reject compact blobs (cosmic rays, hot
-pixels) and wide cloud edges. Classify across frames by `(theta, rho)`: the
-same track in two or more frames with monotonic motion is a satellite; one
-frame with no collinear neighbour is a meteor candidate; several collinear
-segments in one frame are an aircraft strobe.
+Classify across frames by `(theta, rho)`: the same track in two or more frames
+with monotonic motion is a satellite; one frame with no collinear neighbour is
+a meteor candidate; several collinear segments in one frame are an aircraft
+strobe. Reject compact blobs (cosmic rays, hot pixels), wide cloud edges and
+star chains. Do not allocate a full-frame meteor layer. Store `(frame_index,
+bbox, full-res mask)` per meteor, warp only the padded bbox after the normal
+stack, feather the mask 2–3 px, and choose RGB from the frame where luma is
+maximum along the line so the meteor colour does not shift.
 
-Do not allocate a full-frame meteor layer. Store `(frame_index, bbox,
-full-res mask)` per meteor, warp only the padded bbox after the normal stack,
-feather the mask 2–3 px, and choose RGB from the frame where luma is maximum
-along the line so the meteor colour does not shift.
-
-Ship detection + report first; ship the composite only after the sample
-sequence flags exactly the airplane and satellite and no clean frame. Label
-results “transient” with confidence, not “satellite” or “meteor”.
+Label results “transient” with confidence, not “satellite” or “meteor”, until
+the sample sequence flags exactly the airplane and satellite and no clean
+frame. Ship the composite only after that test passes.
 
 ### 3. Holy-grail exposure matching / deflicker
 

@@ -151,6 +151,26 @@ def test_base_resolves_by_path(app):
     print("base frame path ok")
 
 
+def test_auto_streak_toggle_round_trips(app):
+    """The checkbox must reach settings and never leak into a refused mode."""
+    panel = StackPanel(StackSettings())
+    assert panel.collect().auto_streaks is False
+    panel.auto_streaks.setChecked(True)
+    assert panel.collect().auto_streaks is True
+
+    panel.set_settings(StackSettings(auto_streaks=True))
+    assert panel.auto_streaks.isChecked(), "a saved recipe did not restore it"
+
+    panel.mode.set_key("trails")
+    assert panel.collect().auto_streaks is False, "trails must drop the setting"
+
+    panel.set_settings(StackSettings(auto_streaks=True))
+    panel.method.set_key("align_only")
+    assert panel.collect().auto_streaks is False, "align only drops the setting"
+    panel.close()
+    print("auto satellite toggle ok")
+
+
 def test_display_to_source_uses_source_pixels(app):
     """The loupe/picker must address full-resolution pixels, not the proxy."""
     adj = DevelopSettings()
@@ -179,6 +199,7 @@ def main():
     test_timelapse_disables_inert_controls(app)
     test_gap_length_bounds_match_engine(app)
     test_base_resolves_by_path(app)
+    test_auto_streak_toggle_round_trips(app)
     test_display_to_source_uses_source_pixels(app)
     print("\nALL UI AUDIT TESTS PASSED")
 

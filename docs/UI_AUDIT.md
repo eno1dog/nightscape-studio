@@ -21,7 +21,7 @@ PYTHONPATH=. QT_QPA_PLATFORM=offscreen .venv/bin/python tools/audit_ui.py
 
 | Area | Assessment | Evidence |
 | --- | --- | --- |
-| On-ramp | **Strong** | Empty-state canvas, sample project, hint strip with one-click fixes, 98 help topics behind 93 ⓘ buttons |
+| On-ramp | **Strong** | Empty-state canvas, sample project, hint strip with one-click fixes, 102 help topics behind 106 ⓘ buttons |
 | Information architecture | **Strong** | Two explicit workspaces (Stack, Develop); the frame list disappears in Develop so the photograph gets the space |
 | Inspector | **Strong** | Progressive disclosure: sections collapse, irrelevant controls hide rather than just disable, every slider has a reset |
 | Canvas | **Good → strong** | Zoom, pan, split compare, crop with Shift-square, mask overlay, streak brush; previously keyboard-poor |
@@ -363,7 +363,7 @@ window owns one commit dock, and every idle moment says something useful.
   (seven topics, up to 90 px of text missing). The body now lives in a
   scroll area sized from `totalHeightForWidth`, so every card shows its whole
   story; on a short screen it scrolls instead of spilling off the display.
-  A regression test checks all 98 topics label-by-label.
+  A regression test checks all 102 topics label-by-label.
 - **Guided tour.** A seven-step walkthrough (frames → scene → stack → develop
   → export → help) opens once on first start, is skippable, remembers that it
   has been seen, and stays reachable from Help ▸ Guided Tour (⌘⇧T) and the

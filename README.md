@@ -7,8 +7,8 @@ developer and export a still, a numbered sequence or a movie.
 Nightscape Studio keeps the Sequator-style workflow it grew from — star
 alignment, dark/flat calibration, sigma clipping, freeze ground, align only,
 light-pollution removal, HDR, star enhancement, merge pixels and time-lapse —
-and adds StarStaX-style trail blending plus a Lightroom-shaped Develop
-workspace.
+and adds StarStaX-style trail blending, automatic satellite-trail removal and a
+Lightroom-shaped Develop workspace.
 
 ![Nightscape Studio](assets/screenshot.png)
 
@@ -468,13 +468,13 @@ milkyway_stacker/
   sequence.py      trail build-up and source-frame generators
   stack.py         accumulation, sigma clipping, freeze, trail delegation
   stars.py         star detection
-  trails.py        six trail blends, comet tails, gap fill, streak removal
+  trails.py        trail blends, comet tails, gap fill, automatic trail removal
   ui/              Qt interface (gallery, canvas, inspectors, help, export)
 tests/
   test_core.py     alignment and stacking unit tests
   test_pipeline.py end-to-end disk-based pipeline test
   test_trails.py   trail blends, segmentation, gaps and streaks
-  test_trails_gap.py  gap detection and filling
+  test_trails_gap.py  gap detection and filling, automatic satellite removal
   test_develop.py  developer maths, presets and white balance
   test_export.py   still, sequence, video and sample generation
   test_quality.py  star detection screening (margin, empty frames)
@@ -487,7 +487,7 @@ tests/
   test_narrowband.py  HOO/SHO/HSO combination and channel registration
   test_timelapse.py  moving / fixed sky, foreground lock, resume, tone
   test_ui.py       offscreen GUI tests
-  test_ui_audit.py  loupe mapping, crop overlay, time-lapse control gating
+  test_ui_audit.py  loupe mapping, crop overlay, control gating
   test_export_audit.py  trail borders, sequence cleanup, CLI roles, comet tail
   test_io_audit.py  FITS/TIFF shapes, recipe safety, atomic writes, caps
 tools/
@@ -635,7 +635,7 @@ is ordered by dependency. Items marked **done** are implemented and covered by
 | DSO-2 | **Registration quality** | partial | FITS plate solutions (TAN) are read and used to seed star matching, so a sparse or widely rotated field aligns on the first pass; a frame that still fails is retried from its nearest aligned neighbour. Missing: SIP distortion terms, a mosaic canvas larger than one frame, and explicit meridian-flip handling. |
 | DSO-3 | **Multi-session integration** | partial | Frames are weighted by inverse sky noise (1/σ² from row differences, so a gradient cannot fake the measurement) and by star FWHM, so soft focus is down-weighted too; both are capped at 16:1 and the per-frame multiplier is reported. Still missing: per-session sky/transparency normalisation and drizzle for undersampled rigs. |
 | DSO-4 | **Narrowband** | partial | **File → Combine Narrowband Masters…** reads Hα/OIII/SII masters, star-aligns them (filter wheels shift the field and refocusing changes the scale), levels each sky to Hα, and maps the filters onto RGB with HOO, SHO or HSO. Still missing: continuum subtraction (needs a matching broadband channel) and a filter-wheel shift model that also corrects rotation. |
-| DSO-5 | **Rejection tuned for DSO** | partial | Sigma clipping already rejects satellites and cosmic rays, and the optional weighting now folds in star size. Still missing: local normalisation before clipping and a per-frame weight map instead of one scalar. |
+| DSO-5 | **Rejection tuned for DSO** | partial | Sigma clipping rejects cosmic rays, and the opt-in satellite-trail pass finds long one-frame transients before clipping. The optional weighting also folds in star size. Still missing: local normalisation before clipping and a per-frame weight map instead of one scalar. |
 | DSO-6 | **Sensor defects in linear data** | partial | Hot pixels are mapped from the master dark and repaired with a 3×3 median; whole stuck columns and rows are detected separately and rebuilt by interpolating their clean neighbours (a median cannot fix a one-pixel-wide line). Still missing: adaptive debanding and amp-glow modelling. |
 | DSO-7 | **Export and interchange** | done | FITS read/write (8/16/32-bit, BZERO, WCS keywords preserved), 32-bit float FITS output, the reference plate solution written into a stacked FITS, linear 16-bit TIFF with a linear transfer tag, and a linear JPG/PNG refusal so a tone curve cannot be faked by the format. |
 

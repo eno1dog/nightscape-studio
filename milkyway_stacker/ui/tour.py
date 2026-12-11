@@ -56,8 +56,10 @@ STEPS: list[tuple[str, str, str]] = [
         "Preview runs a small, fast stack so you can check framing and "
         "alignment before committing. Stack processes every frame at full "
         "resolution and keeps the result in memory; use Export to write a "
-        "file. Progress, time left and messages appear in the dock under the "
-        "canvas; Details opens the full log and Cancel stops a job cleanly.",
+        "file. If a satellite crossed a light frame, Remove satellite trails "
+        "in Align + sky replaces it from the other frames. Progress, time "
+        "left and messages appear in the dock under the canvas; Details opens "
+        "the full log and Cancel stops a job cleanly.",
         "A live preview updates in the canvas while the stack runs.",
     ),
     (

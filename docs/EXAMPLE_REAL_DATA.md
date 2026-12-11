@@ -24,6 +24,11 @@ PYTHONPATH=. .venv/bin/python tools/stack_folder.py _runs/mw_homework/raw \
     --mode milky --out _runs/mw_homework/full
 ```
 
+This run leaves satellite-trail removal off, which is the default. The frames
+contain no airplane or satellite track, so adding `--remove-streaks` (or
+turning on **Remove satellite trails** in the app) reports nothing to remove
+and produces the same stack.
+
 ## The log
 
 ```
