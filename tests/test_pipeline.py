@@ -294,6 +294,35 @@ def test_estimate_stack():
     print("cost estimate:", f"{gb:.1f} GB", f"{seconds:.0f} s")
 
 
+def test_fits_export_is_the_linear_plate(paths, darks, flats, tmp_root: str):
+    """FITS is the interchange master: it must not carry the display finish."""
+    from milkyway_stacker.fitsio import read_fits
+
+    out = os.path.join(tmp_root, "linear_master.fits")
+    settings = StackSettings(
+        method="select", output_format="fits", color_space="linear",
+        auto_brightness=True, hdr=True,
+    )
+    job = StackJob(
+        star_paths=paths[:3], base_index=1,
+        dark_paths=darks, flat_paths=flats, output_path=out,
+        settings=settings, keep_image=True,
+    )
+    res = run_job(job)
+    assert res.linear_image is not None and res.image is not None
+    data, header = read_fits(out)
+    want = np.clip(res.linear_image.astype(np.float32), 0.0, 1.0)
+    assert data.shape == want.shape, (data.shape, want.shape)
+    err = float(np.max(np.abs(data - want)))
+    assert err < 2e-6, f"FITS is not the linear plate (max err {err})"
+    # The finished look is deliberately different; otherwise this test would
+    # pass even if the enhanced copy were written.
+    delta = float(np.mean(np.abs(res.image - res.linear_image)))
+    assert delta > 1e-3, f"enhancements did not change the image ({delta})"
+    assert int(header.get("BITPIX")) == -32
+    print("FITS export is the linear plate: ok")
+
+
 def main():
     with tempfile.TemporaryDirectory() as root:
         paths, darks, flats = make_dataset(root)
@@ -301,6 +330,7 @@ def main():
         test_memmap_cache_cleanup(root)
         test_still_preview_matches_the_saved_curve()
         test_base_survives_a_skipped_frame(root)
+        test_fits_export_is_the_linear_plate(paths, darks, flats, root)
         test_bias_frames(root)
         test_frame_weighting(root)
         test_live_preview(root)

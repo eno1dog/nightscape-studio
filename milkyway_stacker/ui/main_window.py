@@ -559,6 +559,7 @@ class MainWindow(QMainWindow):
         self.brush_slider.setValue(28)
         self.brush_slider.setFixedWidth(62)
         self.brush_slider.setToolTip("Streak brush size")
+        self.brush_slider.setAccessibleName("Streak brush size")
         self.brush_slider.valueChanged.connect(self._brush_size_changed)
         row.addWidget(self.brush_slider)
 

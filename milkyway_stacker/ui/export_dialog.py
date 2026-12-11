@@ -62,7 +62,8 @@ class ExportDialog(QDialog):
         title.setObjectName("title")
         outer.addWidget(title)
         subtitle = QLabel(
-            "Write the finished frame, a numbered still sequence, or a movie.")
+            "Write the finished image. Sequence and video re-render the "
+            "original source frames, not the stack.")
         subtitle.setObjectName("subtitle")
         subtitle.setWordWrap(True)
         outer.addWidget(subtitle)

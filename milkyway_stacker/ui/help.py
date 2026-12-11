@@ -340,7 +340,8 @@ HELP: dict[str, HelpTopic] = {
     ),
     "output.format": HelpTopic(
         "Output format",
-        "The file type written by Stack & Save.",
+        "The file type used when you export an image.",
+        "Stack keeps the result in memory; use Export to write a file. "
         "16-bit TIFF keeps the full tonality for further editing. 8-bit JPEG and "
         "PNG are smaller and easier to share. Choose TIFF if you plan to develop "
         "the result in another app.",

@@ -1733,14 +1733,23 @@ def run_job(
                     if base < len(wcs_list):
                         output_wcs = wcs_list[base]
                     if job.output_path:
+                        # FITS is the interchange master, so it must stay
+                        # scene-linear: writing the auto-brightened, HDR,
+                        # star-boosted display copy would clip every highlight
+                        # before a downstream tool stretched it.  The raster
+                        # formats keep the finished look.
+                        save_data = out
+                        if (str(getattr(settings, "output_format", "")).lower()
+                                == "fits" and linear_image is not None):
+                            save_data = linear_image
                         path = _save_result(
-                            out, job.output_path, settings, still_input,
+                            save_data, job.output_path, settings, still_input,
                             wcs=output_wcs)
                         out_paths = [path]
                         log(f"Saved {path}")
                     elif not job.keep_image:
                         raise PipelineError(
-                            "Choose an output file, then press Stack & Save.")
+                            "Choose an output file before stacking.")
         except InterruptedError as exc:
             raise CancelledError(str(exc)) from exc
 
