@@ -55,6 +55,7 @@ def _refine_full(
     stars: np.ndarray,
     scale: float,
     max_refine: int = 600,
+    with_shape: bool = False,
 ) -> np.ndarray:
     """Map detections to full-resolution coordinates and refine centroids.
 
@@ -62,11 +63,16 @@ def _refine_full(
     window.  The old code left the outer stars (and every star rejected by the
     border test) in preview coordinates inside a full-resolution list, which
     displaced them by thousands of pixels and poisoned triangle matching.
+
+    With ``with_shape`` the result gains a fourth column: the star's FWHM in
+    full-resolution pixels, measured from the same refinement patch.  Zero
+    means the star was too near the edge or too faint to measure.
     """
     if len(stars) == 0:
-        return stars
+        return np.zeros((0, 4 if with_shape else 3), np.float32)
     full_h, full_w = rgb.shape[:2]
     stars = stars.copy()
+    fwhm = np.zeros(len(stars), np.float32)
     half = 5
     safe_scale = max(float(scale), 1e-6)
     count = min(len(stars), max_refine)
@@ -93,7 +99,44 @@ def _refine_full(
         if abs(dx) <= half and abs(dy) <= half:
             stars[i, 0] = xi + dx
             stars[i, 1] = yi + dy
-    return stars
+            # Second moments about the measured centroid.  For a Gaussian
+            # the covariance eigenvalues are the squared axis widths, so the
+            # geometric-mean sigma gives a stable scalar FWHM; pixel
+            # integration adds only 1/12 px^2, negligible at these sizes.
+            # A lower background percentile than the centroid uses keeps the
+            # star's wings, which would otherwise bias the width narrow.
+            bg_shape = float(np.percentile(lum, 5))
+            wgt_shape = np.clip(lum - bg_shape, 0.0, None)
+            total_shape = float(wgt_shape.sum())
+            if total_shape > 1e-9:
+                sxx = float((wgt_shape * xx * xx).sum() / total_shape) - dx * dx
+                syy = float((wgt_shape * yy * yy).sum() / total_shape) - dy * dy
+                sigma2 = max(0.5 * (sxx + syy), 0.0)
+                if sigma2 > 0.0:
+                    fwhm[i] = min(max(2.3548 * sigma2 ** 0.5, 0.5), 50.0)
+    if not with_shape:
+        return stars
+    out = np.zeros((len(stars), 4), np.float32)
+    out[:, :3] = stars
+    out[:, 3] = fwhm
+    return out
+
+
+def star_fwhm(stars: np.ndarray, minimum: int = 5) -> float | None:
+    """Median FWHM of a detection list produced with ``with_shape=True``.
+
+    Returns ``None`` when the list has no shape column or too few measurable
+    stars.  A scalar is all the weighting needs, and it is deliberately robust
+    to the handful of blended or edge-clipped stars in every field.
+    """
+    if stars is None or len(stars) == 0 or np.ndim(stars) != 2 \
+            or stars.shape[1] < 4:
+        return None
+    values = np.asarray(stars[:, 3], np.float64)
+    values = values[np.isfinite(values) & (values > 0.0)]
+    if values.size < minimum:
+        return None
+    return float(np.median(values))
 
 
 GRID_X = 12
@@ -154,17 +197,21 @@ def detect_stars(
     max_dim: int = 2000,
     threshold_sigma: float = 5.0,
     refine: bool = True,
+    with_shape: bool = False,
 ) -> np.ndarray:
     """Detect stars from an RGB image.
 
     Returns an ``(N, 3)`` float32 array of ``(x, y, flux)`` sorted by flux.
     ``mask`` is a 0..1 sky weight map at full image resolution (or None).
+    With ``with_shape`` the array has a fourth column holding each star's
+    full-resolution FWHM in pixels (0 when it could not be measured).
 
     Detection runs on a preview limited to ``max_dim`` pixels, then the
     centroids of up to 600 stars are refined on the full-resolution image.
     Candidates are stratified over a 12x8 grid before the global cut so the
     Milky Way core cannot consume the whole star list.
     """
+    empty = np.zeros((0, 4 if with_shape else 3), np.float32)
     if rgb.ndim == 2:
         rgb3 = np.repeat(rgb[..., None], 3, axis=2)
     else:
@@ -194,7 +241,7 @@ def detect_stars(
     res = lum - bg
     vals = res[valid]
     if vals.size < 100:
-        return np.zeros((0, 3), np.float32)
+        return empty
     med = float(np.median(vals))
     mad = float(np.median(np.abs(vals - med)))
     noise = max(1.4826 * mad, 1e-5)
@@ -209,16 +256,16 @@ def detect_stars(
     peaks = (res >= mx) & (res > thresh) & valid
     ys, xs = np.nonzero(peaks)
     if len(ys) == 0:
-        return np.zeros((0, 3), np.float32)
+        return empty
 
     cand = _centroids(res, ys, xs)
     if len(cand) == 0:
-        return np.zeros((0, 3), np.float32)
+        return empty
 
     # reject very faint detections and plateaus of noise
     cand = cand[cand[:, 2] > thresh * 2.0]
     if len(cand) == 0:
-        return np.zeros((0, 3), np.float32)
+        return empty
 
     # keep the brightest candidate per small grid cell (removes doubled peaks)
     order = np.argsort(cand[:, 2])[::-1]
@@ -234,5 +281,10 @@ def detect_stars(
 
     cand = _stratify(cand, lum.shape[1], lum.shape[0], max_stars)
     if refine:
-        cand = _refine_full(rgb3, cand, scale, max_refine=min(max_stars, 600))
+        cand = _refine_full(rgb3, cand, scale, max_refine=min(max_stars, 600),
+                            with_shape=with_shape)
+    if with_shape and cand.shape[1] < 4:
+        shaped = np.zeros((len(cand), 4), np.float32)
+        shaped[:, :3] = cand
+        cand = shaped
     return cand[:max_stars].astype(np.float32)

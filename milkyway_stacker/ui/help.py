@@ -221,13 +221,16 @@ HELP: dict[str, HelpTopic] = {
     ),
     "align.weight": HelpTopic(
         "Weight by sky noise",
-        "Give noisier frames less say in the final average.",
+        "Give noisier or softer frames less say in the final average.",
         "Each frame is scored by the variation of its own sky, and the "
         "integration weights it by 1/σ². A frame twice as noisy therefore "
         "counts a quarter as much, up to a 16:1 limit so one mis-measured "
-        "frame cannot take over. Frames that already pass the quality screen "
-        "usually differ by only a few percent; this helps most when exposure "
-        "times, transparency or sensor temperature changed during the night. "
+        "frame cannot take over. The same score also compares star size: a "
+        "frame with twice the FWHM counts a quarter as much, so a slightly "
+        "soft or trailed exposure cannot spread its own blur over sharp "
+        "frames. Frames that already pass the quality screen usually differ "
+        "by only a few percent; this helps most when exposure times, "
+        "transparency, focus or sensor temperature changed during the night. "
         "All three star-stacking methods use it; star trails blend instead. "
         "A time-lapse ignores it: every step is finished by the Develop profile.",
     ),

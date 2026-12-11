@@ -77,6 +77,45 @@ def test_degenerate_inputs():
     print("uniform or unmeasurable noise falls back to no weighting")
 
 
+def test_star_fwhm_matches_a_gaussian():
+    """The measured FWHM must track a known Gaussian width."""
+    from milkyway_stacker.stars import _refine_full, star_fwhm
+
+    size = 61
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    for sigma in (1.0, 1.5, 2.0):
+        img = np.exp(-((xx - 30.0) ** 2 + (yy - 30.0) ** 2)
+                     / (2.0 * sigma * sigma))[..., None].repeat(3, axis=2)
+        img = np.clip(img + 0.01, 0, 1).astype(np.float32)
+        stars = np.array([[30.0, 30.0, 1.0]], np.float32)
+        out = _refine_full(img, stars, 1.0, with_shape=True)
+        assert out.shape == (1, 4), out.shape
+        measured = float(out[0, 3])
+        want = 2.3548 * sigma
+        assert abs(measured - want) / want < 0.10, (sigma, measured, want)
+        assert abs(star_fwhm(out, minimum=1) - measured) < 1e-6
+    # Without the flag the shape is unchanged, so existing callers are safe.
+    plain = _refine_full(img, stars.copy(), 1.0)
+    assert plain.shape == (1, 3), plain.shape
+    print("star FWHM matches known Gaussian widths")
+
+
+def test_shape_weighting_downweights_soft_frames():
+    uniform = [0.010] * 4
+    soft = _frame_weights(uniform, [0, 1, 2, 3],
+                          [2.0, 4.0, 2.0, 2.0])
+    assert soft is not None
+    soft = np.asarray(soft)
+    # Twice the FWHM means a quarter of the weight; the median stays 1.
+    assert abs(soft[1] - 0.25) < 0.02, soft
+    assert abs(np.median(soft) - 1.0) < 1e-6, soft
+    # A missing or degenerate shape measurement is neutral, not a revision.
+    assert _frame_weights(uniform, [0, 1, 2, 3],
+                          [None, 3.0, None, 3.0]) is None
+    assert _frame_weights(uniform, [0, 1], [1e-9, 0.0]) is None
+    print("star-size weighting down-weights soft frames only")
+
+
 def test_weighted_mean_beats_plain_mean():
     # A mixed-exposure night: σ falls with the square root of exposure time,
     # so every frame is legitimate but they are not equally informative.
@@ -141,6 +180,8 @@ def test_every_integration_method_uses_the_weights():
 def main():
     test_weights_follow_inverse_variance()
     test_weights_track_indices()
+    test_star_fwhm_matches_a_gaussian()
+    test_shape_weighting_downweights_soft_frames()
     test_degenerate_inputs()
     test_weighted_mean_beats_plain_mean()
     test_every_integration_method_uses_the_weights()

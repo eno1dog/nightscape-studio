@@ -234,7 +234,7 @@ def test_frame_weighting(root: str):
     stack = result.stats["stack"]
     assert stack.get("weighted") is True, stack
     assert stack["weight_max"] / stack["weight_min"] > 3.0, stack
-    assert any("inverse sky noise" in line for line in logs), logs
+    assert any("sky noise and star size" in line for line in logs), logs
     assert os.path.isfile(os.path.join(root, "weighted.tif"))
 
     # Every frame's report row carries the measured noise and the weight it

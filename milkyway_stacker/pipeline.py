@@ -55,7 +55,7 @@ from .quality import screen_detections, summarize as summarize_quality
 from .rawio import ImageLoadError, decode_image
 from .segmentation import auto_sky_alpha
 from .stack import align_only_export, build_ground_plate, stack_images
-from .stars import detect_stars
+from .stars import detect_stars, star_fwhm
 from .trails import estimate_gap_length, fill_gaps, remove_streaks
 
 ProgressFn = Callable[[float, str], None]
@@ -211,14 +211,21 @@ def _sky_median_sigma(arr: np.ndarray, alpha: np.ndarray) -> tuple[float, float]
     return med, sigma
 
 
-def _frame_weights(noise: list[float], idx: list[int]) -> list[float] | None:
-    """Inverse-variance weights for the frames that will be integrated.
+def _frame_weights(noise: list[float], idx: list[int],
+                   fwhm: list[float | None] | None = None) -> list[float] | None:
+    """Inverse-variance weights, optionally sharpened by star size.
 
     ``1/σ²`` is the minimum-variance mean for independent frames.  The raw
     weights are clamped to a 16:1 range, so a frame four times noisier than
     the cleanest still contributes, but cannot dominate the sum.  Values are
     then divided by the median frame's weight, which makes 1.0 the typical
     frame and leaves the log read as a multiplier.
+
+    ``fwhm`` (one entry per frame, ``None`` where unmeasurable) adds a
+    ``(median_fwhm / fwhm)²`` factor: a soft or slightly trailed frame is
+    still integrated, but it no longer spreads its own PSF over the sharp
+    frames.  The shape factor is clamped to 4:1 before it is combined, so one
+    odd measurement cannot take over.
     """
     if not noise or len(idx) < 2:
         return None
@@ -231,6 +238,18 @@ def _frame_weights(noise: list[float], idx: list[int]) -> list[float] | None:
     fill = float(np.median(sig[finite]))
     sig = np.where(finite, sig, fill)
     w = 1.0 / (sig * sig)
+
+    if fwhm:
+        shape = np.array(
+            [fwhm[i] if 0 <= i < len(fwhm) and fwhm[i] else np.nan
+             for i in idx], np.float64
+        )
+        good = np.isfinite(shape) & (shape > 0.0)
+        if int(good.sum()) >= 2:
+            shape = np.where(good, shape, float(np.median(shape[good])))
+            ratio = float(np.median(shape)) / shape
+            w = w * np.clip(ratio * ratio, 0.25, 4.0)
+
     top = float(w.max())
     if not np.isfinite(top) or top <= 0.0:
         return None
@@ -617,25 +636,28 @@ def _detect_all(
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     n = len(arrays)
-    detections: list[np.ndarray] = [np.zeros((0, 3), np.float32) for _ in range(n)]
+    detections: list[np.ndarray] = [np.zeros((0, 4), np.float32) for _ in range(n)]
+    fwhm: list[float | None] = [None] * n
     workers = max(1, min(6, os.cpu_count() or 4, n))
     if workers == 1:
         for i in range(n):
             _check(cancel)
             try:
                 detections[i] = detect_stars(
-                    arrays[i], alpha, max_stars=max_stars, max_dim=max_dim
+                    arrays[i], alpha, max_stars=max_stars, max_dim=max_dim,
+                    with_shape=True,
                 )
             except Exception:
-                detections[i] = np.zeros((0, 3), np.float32)
+                detections[i] = np.zeros((0, 4), np.float32)
+            fwhm[i] = star_fwhm(detections[i])
             progress(0.36 + 0.10 * (i + 1) / n, f"Finding stars {i + 1}/{n}")
-        return detections
+        return detections, fwhm
 
     pool = ThreadPoolExecutor(max_workers=workers)
     futures = {
         pool.submit(
             detect_stars, arrays[i], alpha,
-            max_stars=max_stars, max_dim=max_dim,
+            max_stars=max_stars, max_dim=max_dim, with_shape=True,
         ): i
         for i in range(n)
     }
@@ -649,7 +671,8 @@ def _detect_all(
             except Exception:
                 # One unreadable or degenerate frame must not discard the
                 # whole sequence; it stays empty and is skipped as unaligned.
-                detections[i] = np.zeros((0, 3), np.float32)
+                detections[i] = np.zeros((0, 4), np.float32)
+            fwhm[i] = star_fwhm(detections[i])
             done += 1
             if cancel is not None and cancel():
                 # Queued work is dropped; the few frames already in flight
@@ -664,7 +687,7 @@ def _detect_all(
     finally:
         if not abandoned:
             pool.shutdown(wait=True)
-    return detections
+    return detections, fwhm
 
 
 def _align_one(payload):
@@ -758,14 +781,14 @@ def _align_arrays(
 
     if settings.mode == "trails" and not settings.trail_align:
         transforms = [identity_alignment() for _ in range(n)]
-        return transforms, list(range(n)), [], [], [], base
+        return transforms, list(range(n)), [], [], [], base, [None] * n
 
     h, w = arrays[0].shape[:2]
     spots_alpha = _detection_alpha(alpha)
 
     progress(0.36, "Finding stars…")
     detect_started = time.perf_counter()
-    detections = _detect_all(
+    detections, fwhm = _detect_all(
         arrays, spots_alpha, max_stars, max_dim, progress, cancel
     )
     if timings is not None:
@@ -912,7 +935,7 @@ def _align_arrays(
         )
     if timings is not None:
         timings["align"] = time.perf_counter() - align_started
-    return transforms, ok, failed, base_stars, quality, base
+    return transforms, ok, failed, base_stars, quality, base, fwhm
 
 
 def _map_progress(progress: ProgressFn, base: float, span: float) -> ProgressFn:
@@ -1326,7 +1349,7 @@ def run_job(
                 log("The painted streak region did not need correction.")
 
         progress(0.36, "Preparing alignment…")
-        transforms, ok_idx, failed_idx, _base_stars, quality, base = _align_arrays(
+        transforms, ok_idx, failed_idx, _base_stars, quality, base, fwhm = _align_arrays(
             arrays, alpha, base, settings, job.preview, progress, log, cancel,
             timings=timings, wcs_list=getattr(loaded, "wcs", None),
         )
@@ -1348,14 +1371,15 @@ def run_job(
                 and settings.mode in ("stars", "milky")
                 and settings.method in ("select", "freeze", "accumulate")):
             frame_weights = _frame_weights(
-                getattr(loaded, "noise", []), ok_idx)
+                getattr(loaded, "noise", []), ok_idx, fwhm)
             if frame_weights is not None:
                 log(
-                    "Weighted the integration by inverse sky noise "
+                    "Weighted the integration by sky noise and star size "
                     f"({min(frame_weights):.2f}-{max(frame_weights):.2f}×)."
                 )
             else:
-                log("Sky noise is uniform; frame weighting changed nothing.")
+                log("Sky noise and star size are uniform; frame weighting "
+                    "changed nothing.")
 
         # ---------------------------------------------------------- align only
         if settings.method == "align_only" and not job.preview:
