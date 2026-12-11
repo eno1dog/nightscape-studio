@@ -85,9 +85,9 @@ def _dark_level(luma_image: np.ndarray) -> np.ndarray:
     """Blur before tiling so resampling does not bias the dark level.
 
     Warping a frame to the reference grid resamples it with bilinear
-    interpolation, which smooths faint pixel-to-pixel noise and raises the 20th
-    percentile by a few percent of the sky level.  Comparing an interpolated
-    frame against an untouched reference would therefore darken every frame.
+    interpolation, which smooths faint pixel-to-pixel noise and shifts the tile
+    level by a few percent of the sky level.  Comparing an interpolated frame
+    against an untouched reference would therefore darken every frame.
     Blurring both sides with the same kernel makes that difference negligible.
     """
     if cv2 is not None:

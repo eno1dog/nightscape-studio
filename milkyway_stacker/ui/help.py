@@ -198,13 +198,13 @@ HELP: dict[str, HelpTopic] = {
     ),
     "align.localnorm": HelpTopic(
         "Normalise sky background",
-        "Match each frame's sky gradient and transparency to the reference.",
-        "A twilight gradient or a mid-sequence change in transparency makes "
+        "Match each frame's sky background level and gradient to the reference.",
+        "A twilight gradient or a mid-sequence change in sky brightness makes "
         "frames disagree, so clipping keeps the gradient and a mosaic can seam. "
-        "Each frame is measured against the reference on a coarse sky grid: the "
-        "percentile spread gives a gain and the dark level gives an offset. The "
-        "smooth correction is clamped and feathered out of the foreground. It "
-        "runs on still stacks only, not star trails or a time-lapse.",
+        "Each frame's dark-sky level is measured against the reference on a "
+        "coarse sky grid and the smooth additive correction is clamped and "
+        "feathered out of the foreground. It runs on still stacks only, not "
+        "star trails or a time-lapse.",
     ),
     "align.wcs": HelpTopic(
         "Plate solution",

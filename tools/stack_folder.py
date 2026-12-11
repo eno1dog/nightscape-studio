@@ -374,8 +374,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="detect and remove satellite/aircraft trails "
                              "(still stacks only)")
     parser.add_argument("--normalize-background", action="store_true",
-                        help="match each frame's sky gradient and "
-                             "transparency to the reference (still stacks only)")
+                        help="match each frame's sky background level and "
+                             "gradient to the reference (still stacks only)")
     # Taken straight from the engine so the CLI cannot accept a blend the
     # stack rejects (or refuse one it supports).
     parser.add_argument("--trail-blend", default="lighten",

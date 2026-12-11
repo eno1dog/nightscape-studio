@@ -1450,7 +1450,7 @@ def run_job(
                 log(
                     f"Normalised the sky background on {len(fitted)} of "
                     f"{len(ok_idx)} aligned frames "
-                    f"(correction {min(spans):.1f}-{max(spans):.1f}% of "
+                    f"(correction {min(spans):.2f}-{max(spans):.2f}% of "
                     "full scale)."
                 )
             else:

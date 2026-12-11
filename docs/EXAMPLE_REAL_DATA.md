@@ -30,11 +30,15 @@ turning on **Remove satellite trails** in the app) reports nothing to remove
 and produces the same stack.
 
 Sky-background normalisation is opt-in too, and for the same reason: these
-frames come from one dark session, so their dark levels already agree. Running
-with `--normalize-background` measures a correction under 0.05 % of full scale
-and moves the stack by less than 1/255. It matters for a twilight gradient or a
-mixed-transparency sequence; the controlled-gradient check on these same frames
-is written to `_runs/localnorm_real/report.txt`.
+frames come from one dark session, so their dark levels already agree. Measured
+on a five-frame, half-resolution average of these frames, each correction is
+0.02–0.04 % of full scale and the linear stack moves by 3.1 × 10⁻⁵ RMS (max
+1.0 × 10⁻⁴) — well under one 8-bit level (3.9 × 10⁻³). The final display can
+still shift by a fraction of a percent because auto brightness and HDR
+re-measure the (now very slightly different) sky, and a handful of star-core
+pixels can flip a sigma-clipping decision. It matters for a twilight gradient
+or a mixed-brightness sequence; the controlled-gradient check on these same
+frames is written to `_runs/localnorm_real/report.txt`.
 
 ## The log
 
