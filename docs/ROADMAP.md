@@ -28,7 +28,7 @@ pass scale by 2.72.
 | CLI file names and calibration-only folders are classified safely; `--out` output is not re-scanned | `6266522` | `test_export_audit.py` (`test_cli_scan_ignores_its_own_outputs`) |
 | Clear All confirms and drops the stale recipe association; inert Format/Colour disabled; help and tour match behaviour | `a497f91` | `test_ui.py`, `test_ui_audit.py` |
 | FITS exports the untouched linear plate and carries the reference WCS | `a05991e`, `3f5475d` | `test_output.py`, `test_wcs.py` |
-| Frame plus working-plane memory budget decides the disk cache | `d28a304` | `test_pipeline.py` (`test_memmap_budget_includes_working_planes`) |
+| Frame plus working-plane memory budget decides the disk cache | `aa63bb2` | `test_pipeline.py` (`test_memmap_budget_includes_working_planes`) |
 | The implicit middle-frame alignment base is marked with ★ | `67cadbc` | `test_ui.py` |
 
 The audit itself is in [`AUDIT.md`](AUDIT.md); the UI-specific pass is in
@@ -42,7 +42,7 @@ Ordered by user value per unit of risk. “State” is what exists at `a497f91`.
 
 | # | Improvement | Why it matters | Where it lands | Effort | Numerical risk | Extra RAM | State | Test plan |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | **Memory budget that includes the stack working set** | A 60 MP, 19 frame select stack can hold ~6.9 GB of frames plus ~8 GB of group planes in 16 GB. The old check compared frames alone with 40 % of RAM, so memmap started only at n ≥ 20. | `pipeline._load_arrays`, `estimate_stack` | S–M | Low (more disk cache is slower, not wrong) | −4 to −6 GB peak | **Done** in `d28a304` | Synthetic 60 MP decision table in `test_pipeline.py`; `test_memmap_cache_cleanup` still forces the disk path |
+| 1 | **Memory budget that includes the stack working set** | A 60 MP, 19 frame select stack can hold ~6.9 GB of frames plus ~8 GB of group planes in 16 GB. The old check compared frames alone with 40 % of RAM, so memmap started only at n ≥ 20. | `pipeline._load_arrays`, `estimate_stack` | S–M | Low (more disk cache is slower, not wrong) | −4 to −6 GB peak | **Done** in `aa63bb2` | Synthetic 60 MP decision table in `test_pipeline.py`; `test_memmap_cache_cleanup` still forces the disk path |
 | 2 | **Local background normalisation** | Twilight gradients, moonlit vs dark sky and multi-session transparency differ across the frame. Sigma clipping then treats the gradient as signal, and mosaic panels seam. | New `localnorm.py`; `pipeline.run_job`; `stack._group_median`/`_stack_select` | M | Medium (nebulosity fitted as sky, tile seams) | <100 MB | Not started | Two frames with different linear gradients: post-stack gradient RMS > 50 % lower, star flux within 1 %, no seam > 1/255; identical frames are identity; a large nebula survives |
 | 3 | **Transient detection and a meteor composite** | Satellites are routine and meteors are the thing nightscape users want. The app can already remove a painted streak, but not find one or keep the meteor. | Refactor `trails._streak_mask`; new `transients.py`; `pipeline.run_job` | M | Medium (star chains, diffraction spikes, satellite vs meteor) | <100 MB (ROI composite) | Detection helpers exist; classification and composite do not | `samples` sequence flags the airplane and satellite and nothing else; an injected meteor is found in exactly one frame (IoU > 0.6); cleaned stack matches the clean baseline; composite does not duplicate stars |
 | 4 | **Holy-grail exposure matching / deflicker** | `unify_exposure` is a global median gain with no temporal smoothing, and `_match_sky_level` is a ±10 % post-develop gain. A real day-to-night ramp pumps or clips. | `pipeline._load_arrays`, time-lapse loop, manifest | M | Medium (noise amplification, clipped highlights, over-smoothing) | ~0 (scalars) | Partial (`unify_exposure`, `_match_sky_level`) | 40 synthetic frames with a known ramp: sky medians within 1 %, log-gain slope within 3 %, injected flicker removed while the ramp survives; resume reproduces the same curve |
@@ -63,7 +63,7 @@ Ordered by user value per unit of risk. “State” is what exists at `a497f91`.
 
 1. **#14 pytest/CI** — the 19-file suite is good; it needs one command and a
    remote gate so a contributor cannot merge a red tree.  The 60 MP memory
-   budget (#1) landed in `d28a304`.
+   budget (#1) landed in `aa63bb2`.
 
 WCS provenance (#6) is not a live defect: Export currently writes no WCS, so
 it cannot be wrong, and Stack & Save writes the reference grid. Add WCS to
