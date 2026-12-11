@@ -782,13 +782,18 @@ def remove_streaks_frames(
     max_width: float = 4.0,
     progress: ProgressFn | None = None,
     cancel: CancelFn | None = None,
+    *,
+    replace: bool = True,
 ) -> list[np.ndarray]:
     """Find and remove thin satellite/airplane lines frame by frame.
 
     Each frame is compared with the temporal median of its nearest neighbours;
     bright thin components inside ``roi`` are replaced with that median.  The
     final stack is never inpainted.  Arrays are modified in place and a
-    boolean replacement mask is returned for every frame.
+    boolean replacement mask is returned for every frame.  With
+    ``replace=False`` the masks are returned and the arrays are left untouched,
+    which lets callers detect on a small copy and apply the result at full
+    resolution.
     """
     n = len(arrays)
     if n < 2:
@@ -800,6 +805,7 @@ def remove_streaks_frames(
         return masks
 
     tile = min(_TILE_HEIGHT, h)
+    action = "Removing" if replace else "Finding"
     for i in range(n):
         others = _neighbour_indices(n, i, 7)
         if not others:
@@ -816,14 +822,155 @@ def remove_streaks_frames(
                                 k, min_length, max_width)
             if not keep.any():
                 continue
-            target = arrays[i][y0:y1]
-            values = _values_for_dtype(median, target.dtype)
-            target[keep] = values[keep]
+            if replace:
+                target = arrays[i][y0:y1]
+                values = _values_for_dtype(median, target.dtype)
+                target[keep] = values[keep]
             keep_full[y0:y1] |= keep
         masks[i] = keep_full
         _report(progress, 0.05 + 0.90 * (i + 1) / n,
-                f"Removing streaks · frame {i + 1}/{n}")
+                f"{action} streaks · frame {i + 1}/{n}")
     return masks
+
+
+def detect_streaks(
+    arrays: list[np.ndarray],
+    roi: np.ndarray | tuple | None = None,
+    max_dim: int = 1600,
+    k: float = 6.0,
+    min_length: int = 50,
+    max_width: float = 10.0,
+    progress: ProgressFn | None = None,
+    cancel: CancelFn | None = None,
+) -> list[np.ndarray]:
+    """Return full-resolution masks of thin transient lines in each frame.
+
+    Detection runs on a copy no larger than ``max_dim``: a satellite track is
+    only a few pixels wide at 22–60 MP, but the evidence that separates it
+    from the repeated sky is a long, thin, one-frame feature, which survives
+    the reduction.  The seven-frame median is therefore cheap while the mask
+    is mapped back and applied at the original resolution.
+
+    ``max_width`` is measured at the detection scale; the default of 10 px
+    accepts a track that merged with a moving-star residual without turning
+    into a cloud edge.
+    """
+    n = len(arrays)
+    if n < 2 or cv2 is None:
+        height, width = (arrays[0].shape[:2] if arrays else (1, 1))
+        return [np.zeros((height, width), bool) for _ in range(n)]
+    h, w = arrays[0].shape[:2]
+    limit = max(64, int(max_dim))
+    long_side = max(h, w)
+    if long_side <= limit:
+        small = arrays
+        sh, sw = h, w
+    else:
+        scale = long_side / float(limit)
+        sw = max(2, int(round(w / scale)))
+        sh = max(2, int(round(h / scale)))
+        small = [resize(array, sw, sh, area=True) for array in arrays]
+
+    small_roi = _normalise_roi(roi, h, w)
+    if (sh, sw) != (h, w):
+        small_roi = cv2.resize(
+            small_roi.astype(np.uint8), (sw, sh),
+            interpolation=cv2.INTER_NEAREST) != 0
+    small_masks = remove_streaks_frames(
+        small, roi=small_roi, k=k, min_length=min_length,
+        max_width=max_width, progress=progress, cancel=cancel, replace=False,
+    )
+    if (sh, sw) == (h, w):
+        return small_masks
+
+    kernel = np.ones((3, 3), np.uint8)
+    masks: list[np.ndarray] = []
+    for mask in small_masks:
+        if not mask.any():
+            masks.append(np.zeros((h, w), bool))
+            continue
+        grown = cv2.resize(mask.astype(np.uint8), (w, h),
+                           interpolation=cv2.INTER_NEAREST)
+        grown = cv2.dilate(grown, kernel, iterations=1).astype(bool)
+        masks.append(grown)
+    return masks
+
+
+def replace_streaks(
+    arrays: list[np.ndarray],
+    masks: list[np.ndarray],
+    progress: ProgressFn | None = None,
+    cancel: CancelFn | None = None,
+    pad: int = 8,
+) -> int:
+    """Replace masked pixels with the temporal median of nearby frames.
+
+    Only the bands and columns that a mask actually touches are read, so a
+    diagonal track does not force seven full frames into memory.  Returns the
+    number of frames changed.
+    """
+    n = len(arrays)
+    if n < 2 or not masks or cv2 is None:
+        return 0
+    h, w = arrays[0].shape[:2]
+    tile = min(_TILE_HEIGHT, h)
+    changed = 0
+    for i in range(n):
+        if i >= len(masks):
+            break
+        mask = np.asarray(masks[i])
+        if mask.shape[:2] != (h, w):
+            mask = cv2.resize(mask.astype(np.uint8), (w, h),
+                              interpolation=cv2.INTER_NEAREST) != 0
+        else:
+            mask = mask != 0
+        if not mask.any():
+            continue
+        others = _neighbour_indices(n, i, 7)
+        if not others:
+            continue
+        changed += 1
+        for y0 in range(0, h, tile):
+            _check_cancel(cancel)
+            y1 = min(h, y0 + tile)
+            band = mask[y0:y1]
+            rows = np.flatnonzero(band.any(axis=1))
+            if rows.size == 0:
+                continue
+            cols = np.flatnonzero(band.any(axis=0))
+            ry0 = max(0, y0 + int(rows[0]) - pad)
+            ry1 = min(h, y0 + int(rows[-1]) + 1 + pad)
+            cx0 = max(0, int(cols[0]) - pad)
+            cx1 = min(w, int(cols[-1]) + 1 + pad)
+            sample = np.stack(
+                [to_float(arrays[j][ry0:ry1, cx0:cx1]) for j in others],
+                axis=0,
+            )
+            median = np.median(sample, axis=0).astype(np.float32, copy=False)
+            target = arrays[i][ry0:ry1, cx0:cx1]
+            values = _values_for_dtype(median, target.dtype)
+            sub = mask[ry0:ry1, cx0:cx1]
+            target[sub] = values[sub]
+        _report(progress, 0.05 + 0.90 * (i + 1) / n,
+                f"Removing satellite trails · frame {i + 1}/{n}")
+    return changed
+
+
+def remove_streaks_auto(
+    arrays: list[np.ndarray],
+    roi: np.ndarray | tuple | None = None,
+    max_dim: int = 1600,
+    progress: ProgressFn | None = None,
+    cancel: CancelFn | None = None,
+) -> tuple[int, list[np.ndarray]]:
+    """Detect and replace thin transients; returns ``(frames changed, masks)``."""
+    masks = detect_streaks(
+        arrays, roi=roi, max_dim=max_dim, progress=progress, cancel=cancel,
+    )
+    changed = replace_streaks(
+        arrays, masks, progress=progress, cancel=cancel,
+    )
+    return changed, masks
 
 
 def remove_streaks(

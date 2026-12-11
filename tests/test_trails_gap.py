@@ -16,9 +16,12 @@ import cv2
 
 from milkyway_stacker.imageops import luma
 from milkyway_stacker.trails import (
+    detect_streaks,
     fill_gaps,
     remove_streaks,
+    remove_streaks_auto,
     remove_streaks_frames,
+    replace_streaks,
 )
 
 
@@ -159,6 +162,42 @@ def test_remove_streaks_per_frame():
     print(f"  streak coverage {coverage:.2f}, changed frames {changed_frames}")
 
 
+def test_auto_streak_detection():
+    """A line found on a reduced copy must be removable at full resolution."""
+    frames, line, roi = _streak_set()
+    h, w = line.shape
+    # Force the reduction path with a detection cap below the frame size.
+    masks = detect_streaks(frames, roi=roi, max_dim=max(h, w) // 2)
+    assert len(masks) == len(frames)
+    coverage = float(masks[5][line > 0].mean())
+    assert coverage > 0.85, coverage
+    assert sum(1 for mask in masks if mask.any()) == 1
+    assert masks[5].shape == (h, w)
+
+    # Detection alone must not touch a pixel.
+    untouched = [frame.copy() for frame in frames]
+    detect_streaks(untouched, roi=roi, max_dim=max(h, w) // 2)
+    assert all(np.array_equal(a, b) for a, b in zip(untouched, frames))
+
+    changed = replace_streaks(frames, masks)
+    assert changed == 1, changed
+    out = luma(np.max(np.stack(frames, axis=0), axis=0))
+    assert float(out[line > 0].mean()) < 0.15, float(out[line > 0].mean())
+    assert float(out[line > 0].max()) < 0.25, float(out[line > 0].max())
+    # Pixels outside the mask are untouched, including the static stars.
+    outside = ~masks[5]
+    assert np.array_equal(frames[5][outside], _streak_set()[0][5][outside])
+
+    # The one-call entry point reports the frame and returns the same kind of
+    # mask for a caller that wants to show what it found.
+    fresh, _line, _roi = _streak_set()
+    count, found = remove_streaks_auto(
+        fresh, roi=_roi, max_dim=max(h, w) // 2)
+    assert count == 1, count
+    assert sum(1 for mask in found if mask.any()) == 1
+    print(f"  auto streak coverage {coverage:.2f}")
+
+
 def main():
     print("1. Directional gap filling")
     test_gap_fill_directional()
@@ -166,6 +205,8 @@ def main():
     test_gap_fill_dense_field()
     print("3. Per-frame streak removal")
     test_remove_streaks_per_frame()
+    print("4. Automatic streak detection")
+    test_auto_streak_detection()
     print("\nALL TRAILS GAP TESTS PASSED")
 
 

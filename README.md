@@ -114,7 +114,7 @@ The right-hand inspector collects:
 | --- | --- |
 | Stack | **Deep sky / Star trails**, method, sigma clip |
 | Trails | six blend modes, comet tails, tail length, fade, align trail frames, gap filling (auto length, sensitivity, amount), auto sky/foreground, overlay, streak brush |
-| Align + sky | alignment model (rotation / lens / complex / off), sky region editor, reduce dynamic noise, unify exposure, weight by sky noise, homogenize flats |
+| Align + sky | alignment model (rotation / lens / complex / off), sky region editor, reduce dynamic noise, remove satellite trails, unify exposure, weight by sky noise, homogenize flats |
 | Enhance | auto brightness, HDR tone mapping, light-pollution removal (deep / uneven) with strength and IAA, star light enhancement, merge pixels |
 | Output | export defaults (format, colour space), **time-lapse sequence** (frames/step, moving or fixed sky, automatic movie, frame rate) |
 
@@ -192,6 +192,11 @@ Star trails is a first-class mode, not a side effect of stacking:
   button shows the result, and manual sky-region edits always override it.
 - **Streak removal**: brush over an aircraft or satellite trail on the canvas,
   then stack again. The painted region is repaired from the other frames.
+  Or turn on **Remove satellite trails** and the stack finds thin lines that
+  cross one frame and replaces them from the neighbouring frames automatically;
+  the detection runs on a 1600 px copy and the mask is applied at full
+  resolution. It is deliberately off by default and is not used for star
+  trails or a time-lapse.
 
 ---
 
@@ -546,7 +551,8 @@ PYTHONPATH=. .venv/bin/python tools/stack_folder.py ~/Pictures/M31 \
 ```
 
 Inputs are never modified; outputs go to a new `_runs/` folder unless `--out`
-says otherwise.
+says otherwise. Add `--remove-streaks` to strip satellite or aircraft trails
+from a still stack automatically (it is not used for time-lapse or trails).
 
 ### Benchmarking a real frame set
 

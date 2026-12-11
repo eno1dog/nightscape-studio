@@ -56,7 +56,9 @@ from .rawio import ImageLoadError, decode_image
 from .segmentation import auto_sky_alpha
 from .stack import align_only_export, build_ground_plate, stack_images
 from .stars import detect_stars, star_fwhm
-from .trails import estimate_gap_length, fill_gaps, remove_streaks
+from .trails import (
+    estimate_gap_length, fill_gaps, remove_streaks, remove_streaks_auto,
+)
 
 ProgressFn = Callable[[float, str], None]
 LogFn = Callable[[str], None]
@@ -1392,12 +1394,28 @@ def run_job(
 
         timings["segment"] = time.perf_counter() - segment_started
 
+        # ------------------------------------------ automatic transient trails
+        if settings.auto_streaks:
+            progress(0.34, "Finding satellite trails…")
+            changed, _trail_masks = remove_streaks_auto(
+                arrays, roi=alpha,
+                progress=_map_progress(progress, 0.34, 0.01),
+                cancel=cancel,
+            )
+            if changed:
+                log(
+                    "Removed satellite or aircraft trails from "
+                    f"{changed} frame(s)."
+                )
+            else:
+                log("No satellite or aircraft trails found.")
+
         # -------------------------------------------------- painted streak mask
         if job.streak_mask is not None:
-            progress(0.34, "Removing painted streaks…")
+            progress(0.35, "Removing painted streaks…")
             changed = remove_streaks(
                 arrays, job.streak_mask, alpha,
-                progress=_map_progress(progress, 0.34, 0.02),
+                progress=_map_progress(progress, 0.35, 0.01),
                 cancel=cancel,
             )
             if changed:

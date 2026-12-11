@@ -229,6 +229,17 @@ HELP: dict[str, HelpTopic] = {
         "three star-stacking methods use it; star trails blend instead, and a "
         "time-lapse ignores it because every step is finished by Develop.",
     ),
+    "align.streaks": HelpTopic(
+        "Remove satellite trails",
+        "Detect thin lines that cross one frame and replace them with the sky.",
+        "Each frame is compared with the median of its nearest neighbours. A "
+        "thin, long feature present in only one frame is replaced by that "
+        "median; stars, nebulosity and the landscape repeat and are left "
+        "alone. Detection runs on a 1600 px copy and the mask is applied at "
+        "full resolution. Faint tracks, or ones crossing the bright core, can "
+        "be missed. Still stacks only: star trails and time-lapse frames are "
+        "not touched.",
+    ),
     "combine.intro": HelpTopic(
         "Combine narrowband masters",
         "Turn Hα, OIII and SII stacks into one linear colour image.",

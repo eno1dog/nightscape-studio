@@ -331,6 +331,7 @@ def build_settings(args) -> StackSettings:
         auto_segment=not args.no_segment,
         trail_blend=args.trail_blend,
         quality_screen=not args.no_screen,
+        auto_streaks=bool(args.remove_streaks),
         light_pollution=args.light_pollution,
         light_pollution_strength=args.light_pollution_strength,
         enhance_stars=args.enhance_stars,
@@ -368,6 +369,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="do not look for a foreground; stack the whole frame")
     parser.add_argument("--no-screen", action="store_true",
                         help="accept every frame, even blurry or trailed ones")
+    parser.add_argument("--remove-streaks", action="store_true",
+                        help="detect and remove satellite/aircraft trails "
+                             "(still stacks only)")
     # Taken straight from the engine so the CLI cannot accept a blend the
     # stack rejects (or refuse one it supports).
     parser.add_argument("--trail-blend", default="lighten",

@@ -204,6 +204,24 @@ def test_cli_scan_ignores_its_own_outputs() -> None:
     print("  CLI scan ignores its own outputs: ok")
 
 
+def test_cli_auto_streak_flag() -> None:
+    """The opt-in flag reaches StackSettings and its invalid modes are refused."""
+    parser = stack_folder.build_parser()
+    settings = stack_folder.build_settings(parser.parse_args(["frames"]))
+    assert settings.auto_streaks is False
+    settings = stack_folder.build_settings(
+        parser.parse_args(["frames", "--remove-streaks"]))
+    assert settings.auto_streaks is True
+
+    trails = stack_folder.build_settings(
+        parser.parse_args(["frames", "--mode", "trails", "--remove-streaks"]))
+    assert any("star trails" in problem for problem in trails.validate())
+    lapse = stack_folder.build_settings(
+        parser.parse_args(["frames", "--remove-streaks", "--timelapse", "5"]))
+    assert any("time-lapse" in problem for problem in lapse.validate())
+    print("CLI auto-streak flag: ok")
+
+
 def test_report_provenance_is_share_safe() -> None:
     names = stack_folder._provenance_names
     assert names(["/a/b/c.CR2", "/a/cal/darks/e.fits"]) == ["c.CR2", "e.fits"]
@@ -267,6 +285,7 @@ def main() -> None:
     test_sequence_cleanup_is_non_destructive()
     test_role_classification()
     test_cli_scan_ignores_its_own_outputs()
+    test_cli_auto_streak_flag()
     test_report_provenance_is_share_safe()
     test_trail_blend_choices_match_engine()
     test_movie_comet_matches_still_tail()

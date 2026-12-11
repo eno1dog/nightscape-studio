@@ -206,6 +206,10 @@ class StackPanel(QScrollArea):
         self.noise = ToggleField(
             "Reduce dynamic noise", "align.noise", self.settings.reduce_dynamic_noise)
         section.add(self.noise)
+        self.auto_streaks = ToggleField(
+            "Remove satellite trails", "align.streaks",
+            self.settings.auto_streaks)
+        section.add(self.auto_streaks)
         self.wcs = ToggleField(
             "Use FITS plate solution", "align.wcs", self.settings.wcs_align)
         section.add(self.wcs)
@@ -409,6 +413,7 @@ class StackPanel(QScrollArea):
         stars = not trails
         star_ops = stars and not align_only
         timelapse_on = star_ops and self.timelapse.isChecked()
+        self.auto_streaks.setEnabled(star_ops and not timelapse_on)
         self.frame_weight.setEnabled(
             not trails and method in ("select", "freeze", "accumulate")
             and not timelapse_on)
@@ -475,6 +480,7 @@ class StackPanel(QScrollArea):
         self.distortion.set_key(
             settings.align_model or _legacy_model(settings.distortion))
         self.noise.setChecked(settings.reduce_dynamic_noise)
+        self.auto_streaks.setChecked(settings.auto_streaks)
         self.wcs.setChecked(settings.wcs_align)
         self.unify.setChecked(settings.unify_exposure)
         self.frame_weight.setChecked(settings.frame_weight)
@@ -527,6 +533,10 @@ class StackPanel(QScrollArea):
             auto_brightness=False if trails else self.auto_brightness.isChecked(),
             hdr=False if trails else self.hdr.isChecked(),
             reduce_dynamic_noise=self.noise.isChecked(),
+            auto_streaks=False if (
+                trails or method == "align_only"
+                or self.timelapse.isChecked()
+            ) else self.auto_streaks.isChecked(),
             wcs_align=self.wcs.isChecked(),
             unify_exposure=self.unify.isChecked(),
             frame_weight=self.frame_weight.isChecked(),

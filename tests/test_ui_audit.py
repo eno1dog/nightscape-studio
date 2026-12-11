@@ -91,7 +91,7 @@ def test_timelapse_disables_inert_controls(app):
     panel = StackPanel(StackSettings(timelapse=True))
     for widget in (panel.lp, panel.hdr, panel.auto_brightness,
                    panel.enhance_stars, panel.merge_pixels,
-                   panel.frame_weight, panel.color):
+                   panel.frame_weight, panel.auto_streaks, panel.color):
         assert not widget.isEnabled(), f"{widget} should be inert in a time-lapse"
     for widget in (panel.format, panel.tl_frames, panel.tl_sky,
                    panel.tl_video):
@@ -100,9 +100,18 @@ def test_timelapse_disables_inert_controls(app):
     panel.timelapse.setChecked(False)
     for widget in (panel.lp, panel.hdr, panel.auto_brightness,
                    panel.enhance_stars, panel.merge_pixels,
-                   panel.frame_weight, panel.color):
+                   panel.frame_weight, panel.auto_streaks, panel.color):
         assert widget.isEnabled(), f"{widget} should re-enable when off"
     panel.close()
+
+    # The per-frame median cannot tell a satellite from a moving star, so the
+    # control is inert for trails, and align-only writes no stack.
+    trails = StackPanel(StackSettings(mode="trails", method="select"))
+    assert not trails.auto_streaks.isEnabled()
+    trails.close()
+    align = StackPanel(StackSettings(method="align_only"))
+    assert not align.auto_streaks.isEnabled()
+    align.close()
     print("timelapse gating ok")
 
 

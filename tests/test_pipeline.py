@@ -342,6 +342,37 @@ def test_fits_export_is_the_linear_plate(paths, darks, flats, tmp_root: str):
     print("FITS export is the linear plate: ok")
 
 
+def test_auto_streaks_are_removed():
+    """The opt-in setting must run before alignment and report the frames."""
+    with tempfile.TemporaryDirectory() as root:
+        paths, darks, flats = make_dataset(root)
+        image = tifffile.imread(paths[2]).astype(np.float32)
+        h, w = image.shape[:2]
+        yy, xx = np.mgrid[0:h, 0:w]
+        line = np.abs(yy - (0.15 * h + 0.35 * xx)) < 1.5
+        line &= (xx > 0.1 * w) & (xx < 0.9 * w)
+        image[line] = 65535.0
+        tifffile.imwrite(
+            paths[2], np.clip(image, 0, 65535).astype(np.uint16),
+            photometric="rgb")
+
+        settings = StackSettings(
+            method="select", auto_streaks=True,
+            auto_brightness=False, hdr=False)
+        job = StackJob(
+            star_paths=paths, base_index=2, dark_paths=darks,
+            flat_paths=flats,
+            output_path=os.path.join(root, "auto_streaks.tif"),
+            settings=settings, mask=SkyMask(),
+        )
+        logs: list[str] = []
+        run_job(job, log=logs.append)
+        assert any("Removed satellite or aircraft trails" in line
+                   for line in logs), logs
+        assert os.path.isfile(job.output_path)
+        print("automatic satellite removal: ok")
+
+
 def main():
     with tempfile.TemporaryDirectory() as root:
         paths, darks, flats = make_dataset(root)
@@ -355,6 +386,7 @@ def main():
         test_live_preview(root)
         test_estimate_stack()
         test_memmap_budget_includes_working_planes()
+        test_auto_streaks_are_removed()
         out = os.path.join(root, "stacked.tif")
         mask = SkyMask(kind="gradient", line=0.72, gradient=0.08)
         settings = StackSettings(

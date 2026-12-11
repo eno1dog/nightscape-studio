@@ -287,6 +287,7 @@ class StackSettings:
     reduce_dynamic_noise: bool = False
     unify_exposure: bool = False
     frame_weight: bool = False          # inverse-variance frame weights
+    auto_streaks: bool = False          # remove satellite/aircraft trails
     homogenize_flats: bool = True
     distortion: str = "off"             # off | lens | complex
     align_model: str = "rotation"       # rotation | similarity | lens | complex
@@ -335,6 +336,15 @@ class StackSettings:
             problems.append("Time-lapse is only available for stacked scenes.")
         if self.timelapse and self.method == "align_only":
             problems.append("Time-lapse is not available in Align only mode.")
+        if self.auto_streaks and self.mode == "trails":
+            problems.append(
+                "Remove satellite trails is not available for star trails.")
+        if self.auto_streaks and self.method == "align_only":
+            problems.append(
+                "Remove satellite trails is not available in Align only mode.")
+        if self.auto_streaks and self.timelapse:
+            problems.append(
+                "Remove satellite trails is not available in a time-lapse.")
         if self.timelapse_sky not in TIMELAPSE_SKIES:
             problems.append("Unknown time-lapse sky behaviour.")
         if not (1 <= int(self.timelapse_fps) <= 120):
