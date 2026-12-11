@@ -200,7 +200,7 @@ compete with the astro-specific pipeline.
 | Fit read-out | Zoom label says “Fit 23%” instead of just “23%” | `ui/main_window.py` |
 | Refresh audit tool | `tools/audit_ui.py` makes the structural checks repeatable | `tools/audit_ui.py` |
 
-Verification: all 15 test files pass; `pyflakes`, `compileall` and
+Verification: all 19 test files pass; `pyflakes`, `compileall` and
 `git diff --check` are clean. The UI test now asserts the 1080 px layout, field
 tooltips/accessible names, the shortcut sheet, canvas keys, clipping colours
 and last-session restore.
@@ -300,7 +300,7 @@ shows.
 - 3 controls still lack tooltips (two self-labelled workspace segments and Qt’s
   internal spin-box line edit); one lacks an accessible name (the same line
   edit). No label is clipped and neither inspector scrolls horizontally.
-- All 15 test files pass, including new checks for the live-preview callback,
+- All 19 test files pass, including new checks for the live-preview callback,
   the cost estimate, JSON copy/paste and the 1:1 loupe. `pyflakes`,
   `compileall` and `git diff --check` are clean.
 
@@ -354,7 +354,7 @@ window owns one commit dock, and every idle moment says something useful.
 - A new regression guard walks every visible `QPushButton`, `QToolButton` and
   menu `QAction` and fails if one has no click, toggle or trigger slot, so a
   layout change cannot leave a decorative control behind.
-- All 15 test files pass, plus `pyflakes`, `compileall` and `git diff --check`.
+- All 19 test files pass, plus `pyflakes`, `compileall` and `git diff --check`.
 
 ### Fourth pass: readable help and a first-run tour
 

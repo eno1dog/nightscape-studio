@@ -116,7 +116,7 @@ The right-hand inspector collects:
 | Trails | six blend modes, comet tails, tail length, fade, align trail frames, gap filling (auto length, sensitivity, amount), auto sky/foreground, overlay, streak brush |
 | Align + sky | alignment model (rotation / lens / complex / off), sky region editor, reduce dynamic noise, unify exposure, weight by sky noise, homogenize flats |
 | Enhance | auto brightness, HDR tone mapping, light-pollution removal (deep / uneven) with strength and IAA, star light enhancement, merge pixels |
-| Output | direct-write format and colour space, **time-lapse sequence** (frames/step, moving or fixed sky, automatic movie, frame rate) |
+| Output | export defaults (format, colour space), **time-lapse sequence** (frames/step, moving or fixed sky, automatic movie, frame rate) |
 
 **Methods**: *Select best pixels* (three-pass sigma clipping) is the default for
 deep-sky work; *Accumulation* averages frames; *Freeze ground* stacks the sky
@@ -266,9 +266,9 @@ The **Export…** dialog offers three destinations:
   Uses the system **ffmpeg**; if it is missing, the dialog explains how to
   install it and still-sequence export remains available.
 
-The finished image is rendered at full resolution. Sequence and movie frames
-render at up to 2560 px (sequence) or 1920 px (video) on the long edge to keep
-encoding practical.
+The finished image is rendered at full resolution. Sequence frames keep the
+source resolution (use the Resize control to scale them); a movie renders at its
+chosen 1080p or 720p delivery size, or at source resolution for 4K.
 
 ---
 

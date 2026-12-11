@@ -424,7 +424,10 @@ class StackPanel(QScrollArea):
         self.enhance_amount.setEnabled(
             star_ops and self.enhance_stars.isChecked() and not timelapse_on)
         self.merge_pixels.setEnabled(not align_only and not timelapse_on)
-        self.color.setEnabled(not timelapse_on)
+        # Align only always writes 16-bit linear TIFFs; format and colour are
+        # only Export-dialog defaults, so leaving them live would lie.
+        self.format.setEnabled(not align_only)
+        self.color.setEnabled(not timelapse_on and not align_only)
         # The time-lapse is rendered through the Develop profile, so the
         # stack-time Enhance stage and the colour-space choice never run.
         self.tl_note.setVisible(timelapse_on)

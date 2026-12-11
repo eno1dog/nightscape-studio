@@ -246,6 +246,7 @@ class MainWindow(QMainWindow):
 
         self._recipe_path: str | None = None
         self._recipe_dirty = False
+        self._export_folder = ""
 
         self._streak_mask: np.ndarray | None = None
         self._base_preview: np.ndarray | None = None
@@ -1903,7 +1904,10 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.status_label.setText("Cancelled")
         self._status("Cancelled")
-        self.canvas.set_message("Cancelled", "No files were written.")
+        self.canvas.set_message(
+            "Cancelled",
+            "A normal stack keeps nothing until it finishes; Align only and "
+            "Time-lapse keep frames already saved.")
         self.log("Cancelled.")
 
     def _set_running(self, running: bool):
@@ -2834,7 +2838,7 @@ class MainWindow(QMainWindow):
             flat_paths=self.flat_panel.paths(),
             bias_paths=self.bias_panel.paths(),
             base_index=self.gallery.base_index(),
-            output_path="",
+            output_path=self._export_folder,
             mask=self.mask,
             stack=self.stack_panel.collect(),
             develop=self.develop_panel.collect(),
@@ -2842,7 +2846,7 @@ class MainWindow(QMainWindow):
         )
         try:
             path = recipe.save(path)
-        except OSError as exc:
+        except (OSError, RecipeError) as exc:
             QMessageBox.critical(self, "Could not save the recipe", str(exc))
             return False
         self._recipe_path = path
@@ -2873,6 +2877,8 @@ class MainWindow(QMainWindow):
             return
         self._recipe_path = path
         self._recipe_dirty = False
+        if recipe.output_path:
+            self._export_folder = recipe.output_path
         # The recipe's develop settings are an explicit choice, so a later
         # stack must not replace them with the mode's automatic preset.
         self._dev_user_edited = True
@@ -2917,6 +2923,8 @@ class MainWindow(QMainWindow):
         else:
             folder = os.path.expanduser("~")
             stem = "nightscape"
+        if self._export_folder:
+            folder = self._export_folder
         if kind == "sequence":
             return os.path.join(folder, f"{stem}_sequence")
         if kind == "video":
@@ -2952,6 +2960,10 @@ class MainWindow(QMainWindow):
         self.stack_panel.color.set_key(self.export_settings.color_space)
         path = dialog.path()
         kind = self.export_settings.kind
+        # Remember the destination for the recipe and the next Export.  A
+        # sequence path is the folder itself; stills and movies name a file.
+        self._export_folder = (
+            path if os.path.splitext(path)[1] == "" else os.path.dirname(path))
         if kind == "image" and (self._result is None
                                 or self._result.image is None):
             QMessageBox.information(
@@ -3116,9 +3128,13 @@ class MainWindow(QMainWindow):
         if isinstance(payload, list):
             text = f"Exported {len(payload)} frames"
             detail = payload[0] if payload else ""
+            shown = os.path.basename(os.path.dirname(detail)) if detail else ""
         else:
             text = "Export complete"
             detail = str(payload)
+            shown = os.path.basename(detail.rstrip(os.sep)) if detail else ""
+        if shown:
+            text = f"{text} · {shown}"
         self.status_label.setText(text)
         self._status(text, 6000)
         self.log(f"{text}: {detail}")
@@ -3179,8 +3195,30 @@ class MainWindow(QMainWindow):
         self.gallery.add_paths(paths)
         event.acceptProposedAction()
 
+    def _confirm_clear(self) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle("Clear all")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("Clear all frames, calibration and edits?")
+        box.setInformativeText(
+            "The source files on disk are not touched, but the current "
+            "recipe association, stack and develop edits are discarded.")
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Cancel
+            | QMessageBox.StandardButton.Yes)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
     def _clear_all(self):
         if self._busy:
+            return
+        has_content = bool(
+            self.gallery.count()
+            or self.dark_panel.paths()
+            or self.flat_panel.paths()
+            or self.bias_panel.paths()
+            or self._result is not None)
+        if has_content and not self._confirm_clear():
             return
         self.gallery.clear()
         self.bias_panel.set_paths([])
@@ -3191,6 +3229,11 @@ class MainWindow(QMainWindow):
         self.canvas.clear("Add frames to begin",
                           "Drop RAW or TIFF photos here — or open a sample project.")
         self._invalidate_result()
+        # Do not leave the title claiming a recipe and Ctrl+S pointed at it.
+        self._recipe_path = None
+        self._recipe_dirty = False
+        self._export_folder = ""
+        self._update_title()
         self._refresh_hints()
 
     def _quick_start(self):

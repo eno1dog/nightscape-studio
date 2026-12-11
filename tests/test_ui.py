@@ -1098,6 +1098,10 @@ def main():
         window.gallery.set_paths(paths[:2])
         window.dark_panel.set_paths(darks[:1])
         spin(app, 0.2)
+        window._confirm_clear = lambda: False
+        window._clear_all()
+        assert window.gallery.count() == 2, "Clear All cleared after Cancel"
+        window._confirm_clear = lambda: True
         window._clear_all()
         spin(app, 0.2)
         assert window.gallery.count() == 0
@@ -1105,6 +1109,7 @@ def main():
         assert window.flat_panel.count() == 0
         assert not window.canvas.has_image()
         assert window.status_label.text()
+        assert window._recipe_path is None
         print("clear all ok")
 
         # ------------------------------------------------------------ cleanup

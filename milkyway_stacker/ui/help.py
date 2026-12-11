@@ -222,17 +222,12 @@ HELP: dict[str, HelpTopic] = {
     "align.weight": HelpTopic(
         "Weight by sky noise",
         "Give noisier or softer frames less say in the final average.",
-        "Each frame is scored by the variation of its own sky, and the "
-        "integration weights it by 1/σ². A frame twice as noisy therefore "
-        "counts a quarter as much, up to a 16:1 limit so one mis-measured "
-        "frame cannot take over. The same score also compares star size: a "
-        "frame with twice the FWHM counts a quarter as much, so a slightly "
-        "soft or trailed exposure cannot spread its own blur over sharp "
-        "frames. Frames that already pass the quality screen usually differ "
-        "by only a few percent; this helps most when exposure times, "
-        "transparency, focus or sensor temperature changed during the night. "
-        "All three star-stacking methods use it; star trails blend instead. "
-        "A time-lapse ignores it: every step is finished by the Develop profile.",
+        "Each frame is scored by the variation of its own sky and weighted by "
+        "1/σ²: a frame twice as noisy counts a quarter as much, up to a 16:1 "
+        "limit. The same score compares star size, so a frame with twice the "
+        "FWHM also counts a quarter as much and cannot blur sharp frames. All "
+        "three star-stacking methods use it; star trails blend instead, and a "
+        "time-lapse ignores it because every step is finished by Develop.",
     ),
     "combine.intro": HelpTopic(
         "Combine narrowband masters",
@@ -397,9 +392,9 @@ HELP: dict[str, HelpTopic] = {
     "canvas.compare": HelpTopic(
         "Compare",
         "See the developed image against the neutral version.",
-        "Split shows the neutral image on the left and the edit on the right; "
-        "drag the divider to compare. Hold temporarily shows the neutral image "
-        "while the button is pressed.",
+        "After shows the edit, Before shows the neutral image and Split shows "
+        "them side by side with a divider you can drag. The Space key toggles "
+        "the neutral image too; press it again to return.",
     ),
     "canvas.zoom": HelpTopic(
         "Zoom and pan",
@@ -677,7 +672,8 @@ HELP: dict[str, HelpTopic] = {
         "History",
         "Every edit is a step you can return to.",
         "Click a step to jump back. Undo and redo move through the same list. "
-        "History is kept with the recipe for the session.",
+        "History lasts until the frame set or the stack changes; it is not "
+        "saved in the recipe.",
     ),
     # ---------------------------------------------------------------- export
     "export.kind": HelpTopic(
@@ -694,9 +690,10 @@ HELP: dict[str, HelpTopic] = {
     ),
     "export.quality": HelpTopic(
         "Quality",
-        "JPEG quality and video bitrate.",
-        "Higher is better and larger. 90-95 is visually transparent for JPEG. For "
-        "video, the value maps to a lower CRF (higher quality).",
+        "JPEG quality and video quality.",
+        "Higher is better and larger. 90-95 is visually transparent for JPEG. "
+        "For video the value maps to a lower CRF (constant quality), so higher "
+        "still means better.",
     ),
     "export.resize": HelpTopic(
         "Resize",
