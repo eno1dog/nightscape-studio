@@ -301,6 +301,68 @@ def test_pipeline_locks_the_foreground() -> None:
             )
 
 
+def test_edited_input_re_renders_the_sequence() -> None:
+    """Changing a frame's pixels must not resume stacks made from the old one."""
+    root = _tempdir()
+    lights, _, _ = make_dataset(root)
+    job, _ = _timelapse_job(root, lights, "fixed")
+    first = run_job(job, log=lambda message: None)
+    assert first.stats["stack"]["resumed"] is False
+
+    # Same path and dimensions, different pixels: "replace the frame" in place.
+    changed = tifffile.imread(lights[1]).astype(np.int32) + 100
+    tifffile.imwrite(
+        lights[1], np.clip(changed, 0, 65535).astype(np.uint16),
+        photometric="rgb")
+
+    second = run_job(job, log=lambda message: None)
+    assert second.stats["stack"]["resumed"] is False, (
+        "a frame edited in place resumed stacks made from the old pixels")
+    assert second.stats["stack"]["groups"] == 4, second.stats["stack"]
+    stamps = [os.stat(path).st_mtime_ns for path in first.output_paths]
+    assert all(os.stat(path).st_mtime_ns >= stamps[index]
+               for index, path in enumerate(second.output_paths))
+
+
+def test_stale_cleanup_only_touches_recorded_outputs() -> None:
+    """A shorter re-run may remove its own old frames, never a user's file."""
+    root = _tempdir()
+    lights, _, _ = make_dataset(root)
+    job, out = _timelapse_job(root, lights, "fixed", frames=3)
+    first = run_job(job, log=lambda message: None)
+    assert len(first.output_paths) == 4
+    folder = os.path.dirname(out)
+    foreign = os.path.join(folder, "user_0004.tif")
+    with open(foreign, "wb") as handle:
+        handle.write(b"not ours")
+
+    job.settings.timelapse_frames = 5
+    second = run_job(job, log=lambda message: None)
+    assert len(second.output_paths) == 2
+    assert os.path.isfile(foreign), "a user file was deleted as a stale frame"
+    with open(foreign, "rb") as handle:
+        assert handle.read() == b"not ours"
+    assert not os.path.isfile(first.output_paths[-1]), (
+        "the earlier run's own stale frame survived")
+
+
+def test_corrupt_manifest_completion_is_recovered() -> None:
+    """An out-of-range manifest value must re-render, not abort the job."""
+    root = _tempdir()
+    lights, _, _ = make_dataset(root)
+    job, out = _timelapse_job(root, lights, "moving")
+    run_job(job, log=lambda message: None)
+    manifest_path = os.path.splitext(out)[0] + "_timelapse.json"
+    with open(manifest_path, encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    manifest["completed"] = [1, float("inf")]
+    with open(manifest_path, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle)          # Infinity is deliberately invalid
+    result = run_job(job, log=lambda message: None)
+    assert len(result.output_paths) == 4
+    assert all(os.path.isfile(path) for path in result.output_paths)
+
+
 def test_resume_ignores_inert_settings_and_rejects_real_changes() -> None:
     root = _tempdir()
     lights, _, _ = make_dataset(root)
@@ -422,6 +484,9 @@ def main() -> None:
     test_fixed_sky_locks_the_stars()
     print("fixed sky locks stars: ok")
     test_resume_skips_finished_steps()
+    test_edited_input_re_renders_the_sequence()
+    test_stale_cleanup_only_touches_recorded_outputs()
+    test_corrupt_manifest_completion_is_recovered()
     print("resume skips finished steps: ok")
     test_resume_ignores_inert_settings_and_rejects_real_changes()
     print("fingerprint ignores inert settings: ok")

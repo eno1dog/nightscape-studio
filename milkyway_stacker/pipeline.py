@@ -1067,7 +1067,26 @@ def _timelapse_manifest_path(path: str) -> str:
     return root + "_timelapse.json"
 
 
-_TIMELAPSE_VERSION = 2
+_TIMELAPSE_VERSION = 3
+
+
+def _source_signature(paths: list[str]) -> list[list]:
+    """Identity of the input files, not only their names.
+
+    Editing a frame in place keeps the path identical, so a path-only
+    fingerprint resumed a time-lapse made from the old pixels.  Size and
+    modification time catch that without hashing gigabytes of RAW data.
+    """
+    signature = []
+    for path in paths:
+        absolute = os.path.abspath(path)
+        try:
+            stat = os.stat(absolute)
+            signature.append([absolute, int(stat.st_size),
+                              int(stat.st_mtime_ns)])
+        except OSError:
+            signature.append([absolute, None, None])
+    return signature
 
 
 def _timelapse_fingerprint(
@@ -1102,6 +1121,12 @@ def _timelapse_fingerprint(
         "darks": [os.path.abspath(p) for p in job.dark_paths],
         "flats": [os.path.abspath(p) for p in job.flat_paths],
         "bias": [os.path.abspath(p) for p in job.bias_paths],
+        "source": [
+            _source_signature(job.star_paths),
+            _source_signature(job.dark_paths),
+            _source_signature(job.flat_paths),
+            _source_signature(job.bias_paths),
+        ],
         "base": int(job.base_index),
         "mask": job.mask.to_dict() if job.mask is not None else {},
         "streak": streak_sig,
@@ -1119,7 +1144,7 @@ def _load_timelapse_manifest(path: str) -> dict:
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
         return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -1487,7 +1512,7 @@ def run_job(
                 def _as_int(value, default: int) -> int:
                     try:
                         return int(value)
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, OverflowError):
                         return default
 
                 resume = (
@@ -1499,8 +1524,16 @@ def run_job(
                 if manifest.get("fingerprint") and not resume:
                     log(
                         "The saved time-lapse was made with different "
-                        "settings or an older version; rendering it again."
+                        "settings, inputs or an older version; rendering it "
+                        "again."
                     )
+                # Only files this export recorded may ever be removed as stale.
+                previous_outputs = [
+                    name for name in ((manifest.get("outputs") or [])
+                                      if isinstance(manifest.get("outputs"), list)
+                                      else [])
+                    if isinstance(name, str) and os.path.basename(name) == name
+                ]
                 completed: set[int] = set()
                 if resume:
                     try:
@@ -1508,7 +1541,7 @@ def run_job(
                             int(v) for v in manifest.get("completed", [])
                             if 1 <= int(v) <= groups
                         }
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, OverflowError):
                         completed = set()
                     if completed:
                         log(
@@ -1621,6 +1654,7 @@ def run_job(
                         "inset": int(inset),
                         "fps": int(settings.timelapse_fps),
                         "completed": sorted(completed),
+                        "outputs": [os.path.basename(p) for p in out_paths],
                         "video": manifest.get("video", ""),
                     })
                     _write_timelapse_manifest(manifest_path, manifest)
@@ -1629,16 +1663,22 @@ def run_job(
                         f"{os.path.basename(path)}"
                     )
 
-                # Remove stale frames from an earlier, longer run so the movie
-                # never mixes two sequences.
-                for old in range(groups + 1, 10000):
-                    stale = _derive_timelapse_path(job.output_path, old, settings)
+                # Remove frames an earlier, longer run wrote into this folder so
+                # the movie never mixes two sequences.  Only names recorded in
+                # that run's manifest are touched: a user's own stack_0004.tif
+                # in the same folder must survive.
+                keep = {os.path.basename(p) for p in out_paths}
+                out_folder = os.path.dirname(os.path.abspath(job.output_path))
+                for name in previous_outputs:
+                    if name in keep:
+                        continue
+                    stale = os.path.join(out_folder, name)
                     if not os.path.isfile(stale):
-                        break
+                        continue
                     try:
                         os.unlink(stale)
                     except OSError:
-                        break
+                        continue
 
                 video_path = ""
                 if settings.timelapse_video:
