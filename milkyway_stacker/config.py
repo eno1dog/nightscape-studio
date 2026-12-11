@@ -290,8 +290,14 @@ class StackSettings:
             problems.append("Unknown colour space.")
         if getattr(self, "align_model", "") not in ALIGN_MODELS:
             problems.append("Unknown alignment model.")
-        if not (3 <= int(self.gap_length) <= 201):
-            problems.append("Gap length must be between 3 and 201 pixels.")
+        if not (3 <= int(self.gap_length) <= 101):
+            problems.append("Gap length must be between 3 and 101 pixels.")
+        if not (0.0 <= float(self.gap_sensitivity) <= 100.0):
+            problems.append("Gap sensitivity must be between 0 and 100.")
+        if not (0.0 <= float(self.gap_amount) <= 100.0):
+            problems.append("Gap fill amount must be between 0 and 100.")
+        if not (1.0 <= float(self.trail_tail) <= 100.0):
+            problems.append("Trail tail must be between 1 and 100 percent.")
         if not (2 <= int(self.timelapse_frames) <= 500):
             problems.append("Time-lapse frames must be between 2 and 500.")
         if not (1.0 <= float(self.reject_low) <= 8.0):

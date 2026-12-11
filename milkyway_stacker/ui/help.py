@@ -1,7 +1,7 @@
 """In-app help: one short sentence on hover, a pinned card on click.
 
 Every control in the app carries a small "i" button wired to a topic here.
-The global toggle (Help > Show help hints, or the i button in the top bar)
+The global toggle (View ▸ Show Help Buttons, or the ? button in the top bar)
 hides or shows all of them without touching the controls themselves.
 """
 
@@ -227,7 +227,8 @@ HELP: dict[str, HelpTopic] = {
         "frame cannot take over. Frames that already pass the quality screen "
         "usually differ by only a few percent; this helps most when exposure "
         "times, transparency or sensor temperature changed during the night. "
-        "All three star-stacking methods use it; star trails blend instead.",
+        "All three star-stacking methods use it; star trails blend instead. "
+        "A time-lapse ignores it: every step is finished by the Develop profile.",
     ),
     "combine.intro": HelpTopic(
         "Combine narrowband masters",
@@ -286,49 +287,56 @@ HELP: dict[str, HelpTopic] = {
         "Auto brightness",
         "Bring the stacked sky to a comfortable brightness.",
         "Matches the median sky level after stacking without clipping the "
-        "highlights. Turn it off if you want to set the exposure in Develop.",
+        "highlights. Turn it off if you want to set the exposure in Develop. "
+        "A time-lapse ignores this: every step is finished by Develop.",
     ),
     "enhance.hdr": HelpTopic(
         "HDR tone mapping",
         "Compress the brightest stars while lifting the faint sky.",
         "A gentle highlight shoulder and shadow lift that makes the linear stack "
-        "easier to edit. It is not a tone curve: the data stays linear.",
+        "easier to edit. It is not a tone curve: the data stays linear. "
+        "A time-lapse ignores this: every step is finished by Develop.",
     ),
     "enhance.lp": HelpTopic(
         "Light pollution",
         "Remove the colour cast and gradient of a bright sky.",
         "Deep sky removes a smooth linear skyglow; best for telescopes and dark "
-        "sites. Uneven skyglow handles suburban gradients and wide lenses.",
+        "sites. Uneven skyglow handles suburban gradients and wide lenses. "
+        "A time-lapse ignores this: every step is finished by Develop.",
     ),
     "enhance.lp_strength": HelpTopic(
         "Light pollution strength",
         "How much of the estimated skyglow is removed.",
         "Start around 50%. Increase until the sky is neutral, then back off if "
-        "the Milky Way starts to look flat.",
+        "the Milky Way starts to look flat. Ignored by a time-lapse, which is "
+        "finished by Develop.",
     ),
     "enhance.iaa": HelpTopic(
         "Adaptive flat field (IAA)",
         "Iteratively even out strong gradients.",
         "A slower, more aggressive correction for wide-field nightscapes with "
-        "heavy light pollution. Try the normal modes first.",
+        "heavy light pollution. Try the normal modes first. Ignored by a "
+        "time-lapse, which is finished by Develop.",
     ),
     "enhance.stars": HelpTopic(
         "Enhance star light",
         "Boost small-scale star detail after stacking.",
         "Adds a little sparkle without changing star positions. Use it sparingly "
-        "on already-sharp data.",
+        "on already-sharp data. Ignored by a time-lapse, which is finished by "
+        "Develop.",
     ),
     "enhance.stars_amount": HelpTopic(
         "Star enhancement amount",
         "Strength of the star boost.",
         "Around 30-50% is natural. Higher values can create halos around bright "
-        "stars.",
+        "stars. Ignored by a time-lapse, which is finished by Develop.",
     ),
     "enhance.merge": HelpTopic(
         "Merge pixels",
         "Halve the resolution by averaging 2x2 blocks.",
         "A fast way to cut noise and file size for very large stacks. The output "
-        "is half the width and height.",
+        "is half the width and height. Ignored by a time-lapse, which is "
+        "finished by Develop.",
     ),
     "output.format": HelpTopic(
         "Output format",
@@ -342,7 +350,7 @@ HELP: dict[str, HelpTopic] = {
         "How the linear stack is encoded on disk.",
         "sRGB is correct for the web and most displays. Linear keeps untouched "
         "scene values for another editor; write it as 16-bit TIFF or float FITS, "
-        "never as an 8-bit file.",
+        "never as an 8-bit file. A time-lapse always writes sRGB frames.",
     ),
     "output.timelapse": HelpTopic(
         "Time-lapse",
@@ -350,7 +358,9 @@ HELP: dict[str, HelpTopic] = {
         "Each output image combines a window of consecutive frames, so the "
         "sequence keeps the full stack's noise advantage while the scene moves. "
         "Every step is saved as it finishes, and running the same job again "
-        "resumes from the frames already on disk. Deep-sky and Milky Way modes.",
+        "resumes from the frames already on disk. Deep-sky and Milky Way modes. "
+        "Each step is finished by the Develop profile; the stack-time Enhance, "
+        "weighting and Colour controls do not apply.",
     ),
     "output.tl_frames": HelpTopic(
         "Frames per step",
@@ -404,10 +414,12 @@ HELP: dict[str, HelpTopic] = {
     ),
     "app.shortcuts": HelpTopic(
         "Keyboard shortcuts",
-        "A complete list of the keys that speed up a session.",
-        "Space toggles before/after, F fits the frame, Z shows 100%, + and - "
-        "zoom, and the arrow keys pan. In Develop, J turns the clipping warning "
-        "on and off. Esc leaves the active tool.",
+        "The keys that speed up a session, grouped by where they apply.",
+        "The sheet covers files, the canvas, Develop and the workspace "
+        "switches; menus also list their own command keys. Space toggles "
+        "before/after, F fits the frame, Z shows 100%, + and - zoom, and the "
+        "arrow keys pan. In Develop, J turns the clipping warning on and off. "
+        "Esc leaves the active tool.",
     ),
     "canvas.mask": HelpTopic(
         "Sky overlay",
@@ -855,7 +867,8 @@ class HelpCard(QDialog):
         rule = QFrame()
         rule.setObjectName("separator")
         body_layout.addWidget(rule)
-        footnote = QLabel("Help hints can be hidden from the Help menu.")
+        footnote = QLabel(
+            "Help hints can be hidden from View ▸ Show Help Buttons.")
         footnote.setObjectName("hint")
         footnote.setWordWrap(True)
         body_layout.addWidget(footnote)

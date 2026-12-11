@@ -40,9 +40,15 @@ def _float(header: dict, key: str, default=None) -> float | None:
     if value is None or value == "":
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    # A non-finite value cannot describe a real solution.  Raise so the caller
+    # can ignore the whole header instead of accepting a time bomb that only
+    # detonates later inside math.radians()/asin().
+    if not math.isfinite(number):
+        raise WcsError(f"{key} is not finite.")
+    return number
 
 
 def _unit(header: dict, key: str, default: str = "deg") -> float:
@@ -116,14 +122,22 @@ class Wcs:
         if "TAN" not in ctype1 or "TAN" not in ctype2:
             return None
 
-        crpix1 = _float(header, "CRPIX1")
-        crpix2 = _float(header, "CRPIX2")
-        crval1 = _float(header, "CRVAL1")
-        crval2 = _float(header, "CRVAL2")
-        if None in (crpix1, crpix2, crval1, crval2):
+        try:
+            # A header with non-finite axes cannot describe a usable array.
+            for key in ("NAXIS", "NAXIS1", "NAXIS2", "NAXIS3"):
+                if key in header and _float(header, key) is None:
+                    return None
+            crpix1 = _float(header, "CRPIX1")
+            crpix2 = _float(header, "CRPIX2")
+            crval1 = _float(header, "CRVAL1")
+            crval2 = _float(header, "CRVAL2")
+            if None in (crpix1, crpix2, crval1, crval2):
+                return None
+            cd = cls._cd_matrix(header)
+        except WcsError:
+            # One corrupt keyword (CRVAL=inf, a NaN PC element, ...) must make
+            # the solution unusable, not abort the whole stacking job.
             return None
-
-        cd = cls._cd_matrix(header)
         if cd is None:
             return None
         if not np.all(np.isfinite(cd)):
@@ -256,10 +270,15 @@ def homography(src: Wcs, dst: Wcs, shape: tuple[int, int],
     Q: list[tuple[float, float]] = []
     for y in ys:
         for x in xs:
-            ra, dec = src.pixel_to_sky(float(x), float(y))
-            if not (math.isfinite(ra) and math.isfinite(dec)):
+            try:
+                ra, dec = src.pixel_to_sky(float(x), float(y))
+                if not (math.isfinite(ra) and math.isfinite(dec)):
+                    continue
+                u, v = dst.sky_to_pixel(ra, dec)
+            except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+                # A malformed direct Wcs (inf CRVAL, singular CD, ...) must
+                # behave like "no usable solution", never like a crash.
                 continue
-            u, v = dst.sky_to_pixel(ra, dec)
             if not (math.isfinite(u) and math.isfinite(v)):
                 continue
             P.append((float(x), float(y)))

@@ -156,8 +156,7 @@ def _warp_frame(src: np.ndarray, al: Alignment) -> tuple[np.ndarray, np.ndarray]
     radial distortion (or unknown kinds) fall back to the tile assembler.
     """
     h, w = src.shape[:2]
-    if (al.kind == "identity" and al.k1 == 0.0
-            and getattr(al, "inner", None) is None):
+    if al.is_identity():
         return to_float(src), np.ones((h, w), bool)
 
     if (
@@ -244,8 +243,7 @@ def _warp_frame_u16(
     if src.dtype != np.uint16:
         src = to_u16(src)
 
-    if (al.kind == "identity" and al.k1 == 0.0
-            and getattr(al, "inner", None) is None):
+    if al.is_identity():
         return src, None
 
     if (

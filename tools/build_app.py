@@ -29,6 +29,16 @@ LAUNCHER_SRC = os.path.join(ROOT, "tools", "launcher.c")
 NATIVE_EXE = "NightscapeStudioLauncher"
 PYTHON_LINK = APP_NAME
 
+# Passed to clang so the launcher records the version advertised in Info.plist
+# instead of the host SDK version.  Without this, clang stamps the binary with
+# e.g. "minos 26.0" and dyld refuses to load it on any older Mac.
+MACOSX_DEPLOYMENT_TARGET = "12.0"
+# The launcher itself only needs 12.0, but the bundled Qt/PySide6 runtime is
+# built against macOS 14.4 (the frameworks' LC_BUILD_VERSION reports minos
+# 14.4 even though the wheel tag is macosx_14_0), so that is the real floor for
+# the app.  Keep the plist and the README on this constant.
+MINIMUM_SYSTEM = "14.4"
+
 SHELL_LAUNCHER = """#!/bin/sh
 # Nightscape Studio launcher (fallback when clang is unavailable)
 set -e
@@ -67,7 +77,7 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
-    <string>12.0</string>
+    <string>{minimum_system}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
@@ -144,7 +154,16 @@ def build_launcher(path: str) -> bool:
     if clang is None or not os.path.isfile(LAUNCHER_SRC):
         return False
     result = subprocess.run(
-        [clang, "-O2", "-Wall", "-Wextra", "-o", path, LAUNCHER_SRC],
+        [
+            clang,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            f"-mmacosx-version-min={MACOSX_DEPLOYMENT_TARGET}",
+            "-o",
+            path,
+            LAUNCHER_SRC,
+        ],
         capture_output=True,
         text=True,
     )
@@ -161,15 +180,36 @@ def write_shell_launcher(path: str) -> None:
     os.chmod(path, os.stat(path).st_mode | 0o755)
 
 
-def sign_bundle() -> None:
+def sign_bundle() -> str | None:
+    """Ad-hoc sign the bundle; return a readable error message on failure."""
     codesign = shutil.which("codesign")
     if codesign is None:
-        return
-    subprocess.run(
+        return "codesign was not found, so the bundle is unsigned"
+    result = subprocess.run(
         [codesign, "--force", "--deep", "--sign", "-", APP_DIR],
         capture_output=True,
         text=True,
     )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        return f"codesign exited {result.returncode}: {detail}"
+    return None
+
+
+def verify_bundle() -> str | None:
+    """Re-check the signature; return a readable error message if invalid."""
+    codesign = shutil.which("codesign")
+    if codesign is None:
+        return None
+    result = subprocess.run(
+        [codesign, "--verify", "--deep", "--strict", APP_DIR],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        return f"codesign --verify exited {result.returncode}: {detail}"
+    return None
 
 
 def main() -> int:
@@ -197,7 +237,10 @@ def main() -> int:
 
     with open(os.path.join(CONTENTS, "Info.plist"), "w", encoding="utf-8",
               newline="\n") as handle:
-        handle.write(INFO_PLIST.format(executable=executable))
+        handle.write(INFO_PLIST.format(
+            executable=executable,
+            minimum_system=MINIMUM_SYSTEM,
+        ))
 
     with open(os.path.join(CONTENTS, "PkgInfo"), "w", encoding="ascii") as handle:
         handle.write("APPL????")
@@ -206,9 +249,27 @@ def main() -> int:
     if os.path.isfile(icon):
         shutil.copy2(icon, os.path.join(RESOURCES, "AppIcon.icns"))
 
-    sign_bundle()
+    signing_error = sign_bundle()
+    if signing_error is not None:
+        sys.stderr.write(
+            f"error: could not sign {APP_DIR}: {signing_error}\n"
+            "The bundle was written but macOS may refuse to open it.\n"
+        )
+        return 1
 
-    print(f"Built {APP_DIR} ({'native' if native else 'shell'} launcher)")
+    verify_error = verify_bundle()
+    if verify_error is not None:
+        sys.stderr.write(
+            f"warning: {APP_DIR} is signed but its signature does not verify:\n"
+            f"  {verify_error}\n"
+            "macOS Gatekeeper will reject this build; right-click the app and "
+            "choose Open to launch it anyway.  This is expected while "
+            f"Contents/MacOS/{PYTHON_LINK} is a symlink to the project's .venv, "
+            "which lives outside the bundle.\n"
+        )
+
+    print(f"Built {APP_DIR} ({'native' if native else 'shell'} launcher, "
+          f"minimum macOS {MINIMUM_SYSTEM})")
     return 0
 
 

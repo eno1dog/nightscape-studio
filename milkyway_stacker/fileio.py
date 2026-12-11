@@ -11,33 +11,101 @@ from __future__ import annotations
 
 import contextlib
 import os
+import secrets
+import stat
+import tempfile
 from collections.abc import Iterator
 
 
 def part_path(path: str) -> str:
-    """Return the hidden sibling used while writing ``path``."""
+    """Return an unpredictable hidden sibling used while writing ``path``.
+
+    The random token matters when the destination directory is writable by
+    somebody else: a predictable ``.name.part.ext`` can be replaced with a
+    symlink that the writer then truncates through.
+    """
     folder = os.path.dirname(os.path.abspath(path)) or "."
     name = os.path.basename(path)
     root, ext = os.path.splitext(name)
-    return os.path.join(folder, f".{root}.part{ext}")
+    token = secrets.token_hex(8)
+    return os.path.join(folder, f".{root}.{token}.part{ext}")
+
+
+def _default_file_mode() -> int:
+    """The mode a normal ``open(..., "w")`` would have produced."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
+def _apply_destination_mode(tmp: str, path: str) -> None:
+    """Give the replacement the destination's mode, or the usual default.
+
+    ``mkstemp`` deliberately creates the temporary as 0600.  Replacing an
+    existing exported file should preserve its permissions; a new file should
+    get the normal umask-derived mode rather than becoming unreadable to the
+    rest of the user's tools.
+    """
+    try:
+        info = os.lstat(path)
+        mode = stat.S_IMODE(info.st_mode) if stat.S_ISREG(info.st_mode) \
+            else _default_file_mode()
+    except OSError:
+        mode = _default_file_mode()
+    os.chmod(tmp, mode)
+
+
+def _fsync_file(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_directory(folder: str) -> None:
+    """Best-effort directory sync so the rename survives a crash."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(folder, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
 def atomic_write(path: str) -> Iterator[str]:
-    """Yield a temporary path and replace ``path`` with it on success.
+    """Yield a private temporary path and replace ``path`` with it on success.
 
-    The extension is preserved so format inference (Pillow, ffmpeg) still
-    works.  The temporary file is removed on any failure.
+    ``tempfile.mkstemp`` creates the temporary with ``O_EXCL``, so a planted
+    symlink or file can never be opened through.  The extension is preserved so
+    format inference (Pillow, ffmpeg) still works.  Data is fsynced before the
+    atomic rename and the directory afterwards (best effort).  The temporary is
+    removed on any failure.
     """
     folder = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(folder, exist_ok=True)
-    tmp = part_path(path)
-    remove(tmp)
+    root, ext = os.path.splitext(os.path.basename(path))
+    prefix = f".{root}." if root else "."
+    fd, tmp = tempfile.mkstemp(
+        dir=folder, prefix=prefix, suffix=f".part{ext}")
+    os.close(fd)
     try:
         yield tmp
+        _fsync_file(tmp)
+        _apply_destination_mode(tmp, path)
         os.replace(tmp, path)
+        _fsync_directory(folder)
     except BaseException:
-        remove(tmp)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         raise
 
 

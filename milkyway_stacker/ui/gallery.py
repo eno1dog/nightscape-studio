@@ -266,20 +266,21 @@ def load_thumbnail(path: str) -> QImage | None:
 
 
 class _ThumbSignals(QObject):
-    ready = Signal(str, object)     # path, QImage
+    ready = Signal(str, object, int)     # path, QImage, generation
 
 
 class _ThumbTask(QRunnable):
-    def __init__(self, path: str, signals: _ThumbSignals):
+    def __init__(self, path: str, signals: _ThumbSignals, generation: int = 0):
         super().__init__()
         self.path = path
         self.signals = signals
+        self.generation = int(generation)
         self.setAutoDelete(True)
 
     def run(self):
         image = load_thumbnail(self.path)
         if image is not None:
-            self.signals.ready.emit(self.path, image)
+            self.signals.ready.emit(self.path, image, self.generation)
 
 
 class _GalleryList(QListWidget):
@@ -496,7 +497,7 @@ class FrameGallery(QFrame):
                                   | Qt.AlignmentFlag.AlignTop)
             self._items[path] = item
             self.list.addItem(item)
-            self._pool.start(_ThumbTask(path, self._signals))
+            self._pool.start(_ThumbTask(path, self._signals, self._generation))
             added += 1
         if added:
             self._decorate()
@@ -514,6 +515,8 @@ class FrameGallery(QFrame):
             if 0 <= row < len(self._paths):
                 path = self._paths.pop(row)
                 self._items.pop(path, None)
+                self._thumbs.pop(path, None)
+                self._badges.pop(path, None)
                 if path == self._base_path:
                     self._base_path = None
                 self.list.takeItem(row)
@@ -524,8 +527,12 @@ class FrameGallery(QFrame):
     def clear(self):
         if not self._paths:
             return
+        self._generation += 1
+        self._pool.clear()
         self._paths.clear()
         self._items.clear()
+        self._thumbs.clear()
+        self._badges.clear()
         self._base_path = None
         self.list.clear()
         self._refresh()
@@ -533,8 +540,11 @@ class FrameGallery(QFrame):
 
     def set_paths(self, paths: list[str], base_index: int = -1):
         self._generation += 1
+        self._pool.clear()
         self._paths.clear()
         self._items.clear()
+        self._thumbs.clear()
+        self._badges.clear()
         self.list.clear()
         self._base_path = None
         self.add_paths(paths, quiet=True)
@@ -608,7 +618,9 @@ class FrameGallery(QFrame):
             self.list.setCurrentItem(item)
             self.remove_selected()
 
-    def _thumbnail_ready(self, path: str, image: object):
+    def _thumbnail_ready(self, path: str, image: object, generation: int = 0):
+        if generation != self._generation:
+            return
         item = self._items.get(path)
         if item is None or not isinstance(image, QImage):
             return
@@ -687,7 +699,7 @@ class FrameGallery(QFrame):
                                   | Qt.AlignmentFlag.AlignTop)
             self._items[path] = item
             self.list.addItem(item)
-            self._pool.start(_ThumbTask(path, self._signals))
+            self._pool.start(_ThumbTask(path, self._signals, self._generation))
 
     def _refresh(self):
         count = len(self._paths)

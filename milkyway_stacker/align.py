@@ -62,21 +62,58 @@ class Alignment:
     inner: "Alignment | None" = None
 
     # ------------------------------------------------------------------ maps
+    def is_identity(self) -> bool:
+        """True only when this transform really leaves every pixel in place.
+
+        ``kind`` is a label from the fit, not a promise: ``relative_to``
+        composes the base frame's identity label with another frame's inverse
+        into a real displacement.  Warp fast paths must therefore test the
+        matrix, or the base frame is silently composited unwarped.
+        """
+        if self.k1 != 0.0 or self.inner is not None:
+            return False
+        try:
+            return bool(np.allclose(
+                np.asarray(self.H, np.float64), np.eye(3),
+                rtol=0.0, atol=1e-9))
+        except (TypeError, ValueError):
+            return False
+
     def _radial(self, x: np.ndarray, y: np.ndarray, inverse: bool):
         """Apply (or invert) the radial term around ``(cx, cy)``."""
         dx = x - self.cx
         dy = y - self.cy
-        rn2 = self.rn * self.rn
         if inverse:
-            # fixed-point inversion of v = d * (1 + k1 * |d|^2 / rn^2)
-            vx, vy = dx, dy
-            for _ in range(6):
-                r2 = (vx * vx + vy * vy) / rn2
-                f = 1.0 + self.k1 * r2
-                f = np.where(np.abs(f) > 1e-6, f, 1.0)
-                vx, vy = dx / f, dy / f
-            dx, dy = vx, vy
+            # Invert v = d * (1 + k1 * |d|^2 / rn^2).  The scalar radial
+            # equation u + k1*u^3 = s (u = |d|/rn, s = |v|/rn) is solved with
+            # Newton, which converges for the whole fitted k1 range; the old
+            # fixed 6-iteration fixed point left tens of pixels of error at the
+            # corners for strong barrel distortion.
+            rn = float(self.rn) if abs(float(self.rn)) > 1e-9 else 1.0
+            s = np.sqrt(dx * dx + dy * dy) / rn
+            safe = s > 1e-12
+            s_safe = np.where(safe, s, 1.0)
+            if self.k1 < 0.0:
+                # Beyond the fold (f' = 0) the barrel map is not invertible.
+                # Clamp to the last monotonic point instead of letting Newton
+                # fly to a nonsense corner position.
+                u_fold = 1.0 / math.sqrt(-3.0 * self.k1)
+                s_max = u_fold * (1.0 + self.k1 * u_fold * u_fold)
+                s_safe = np.minimum(s_safe, s_max)
+            u = s_safe.copy()
+            for _ in range(12):
+                f = u + self.k1 * u * u * u - s_safe
+                slope = 1.0 + 3.0 * self.k1 * u * u
+                slope = np.where(np.abs(slope) > 1e-6, slope, 1.0)
+                step = f / slope
+                u = u - step
+                if float(np.max(np.abs(step))) < 1e-10:
+                    break
+            u = np.where(safe, np.maximum(u, 0.0), 1.0)
+            scale = np.where(safe, u / s_safe, 1.0)
+            dx, dy = dx * scale, dy * scale
         else:
+            rn2 = self.rn * self.rn
             r2 = (dx * dx + dy * dy) / rn2
             f = 1.0 + self.k1 * r2
             dx, dy = dx * f, dy * f
@@ -174,7 +211,7 @@ class Alignment:
                 return self
             return Alignment(
                 H=H,
-                kind=self.kind,
+                kind=kind_for_matrix(H),
                 inliers=self.inliers,
                 matches=self.matches,
                 rms=self.rms,
@@ -238,6 +275,22 @@ class Alignment:
 
 def identity_alignment() -> Alignment:
     return Alignment(kind="identity", note="reference frame")
+
+
+def kind_for_matrix(H: np.ndarray) -> str:
+    """Label a homography from its actual values.
+
+    A composed window transform must not inherit the label of either operand:
+    the reference frame's alignment is stored as ``kind="identity"`` even
+    though ``relative_to`` turns it into a real translation, and every warp
+    fast path trusts the label.
+    """
+    matrix = np.asarray(H, np.float64)
+    if np.allclose(matrix, np.eye(3), rtol=0.0, atol=1e-9):
+        return "identity"
+    if np.allclose(matrix[2], (0.0, 0.0, 1.0), rtol=0.0, atol=1e-12):
+        return "similarity"
+    return "homography"
 
 
 # ---------------------------------------------------------------------------
@@ -1231,7 +1284,7 @@ def warp_tile(
     """
     y1 = y0 + h
     x1 = x0 + w
-    if al.kind == "identity" and al.k1 == 0.0:
+    if al.is_identity():
         tile = src[y0:y1, x0:x1]
         out = to_float(tile)
         return out, np.ones((h, w), bool)

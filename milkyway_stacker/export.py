@@ -14,6 +14,8 @@ import math
 import os
 import shutil
 import subprocess
+import tempfile
+import warnings
 from collections.abc import Callable, Iterable
 from itertools import chain
 from typing import Any
@@ -333,13 +335,18 @@ def save_sequence(
     cancel: CancelFn | None = None,
     *,
     overwrite: bool = True,
+    log: Callable[[str], None] | None = None,
 ) -> list[str]:
     """Write numbered frames (``prefix_00001.ext``) into ``folder``.
 
     Frames are written atomically one by one, so cancelling leaves complete
-    files, never a half-written frame.  When the export finishes, frames left
-    over from an earlier, longer export are removed so the folder always
-    matches the last render.
+    files, never a half-written frame.  Files left over from an earlier, longer
+    export are *never deleted*: ``Nightscape_00001.tif`` is a generic name that
+    another project's export can also use, so the folder is not proof of
+    ownership.  Higher-numbered leftovers are reported through ``log`` (or a
+    warning) instead; the returned list is the exact set of frames this run
+    wrote, and the movie encoder consumes that list, so a stale file can never
+    end up in a movie.
     """
     fmt = _known_format(fmt)
     if color_space == "adobe":  # legacy recipes
@@ -390,19 +397,57 @@ def save_sequence(
             f"Saving frame {index}" + (f" of {total}" if total else ""),
         )
 
-    # Remove frames from an earlier, longer export (never touches other files).
-    for index, stale in _sequence_frames(folder, prefix, suffixes).items():
-        if index > len(paths):
-            _remove(stale)
+    # Report, but never delete, frames from an earlier, longer export.  A file
+    # with this prefix is not necessarily ours (the prefix is generic), and
+    # another project's ``Nightscape_00001.tif`` lives in exactly the same
+    # place.  The caller gets the exact list it wrote, and the movie encoder
+    # uses that list, so leftovers cannot leak into an exported movie.
+    leftovers = sorted(
+        path
+        for index, path in _sequence_frames(folder, prefix, suffixes).items()
+        if index > len(paths)
+    )
+    if leftovers:
+        message = (
+            f"{folder} still holds {len(leftovers)} {prefix} frame(s) numbered "
+            f"above {len(paths)} from an earlier export; they were left in "
+            "place."
+        )
+        if log is not None:
+            log(message)
+        else:
+            warnings.warn(message, RuntimeWarning, stacklevel=2)
 
     _progress(progress, 1.0, f"Exported {len(paths)} frames.")
     return paths
 
 
 # -------------------------------------------------------------------- video
+# A Finder/Dock launch inherits launchd's minimal PATH, which has no Homebrew
+# or MacPorts directory in it.  Probe the usual install locations directly so
+# an installed ffmpeg is not reported missing.
+_FFMPEG_LOCATIONS = (
+    "/opt/homebrew/bin/ffmpeg",     # Homebrew (Apple silicon)
+    "/usr/local/bin/ffmpeg",        # Homebrew (Intel)
+    "/opt/local/bin/ffmpeg",        # MacPorts
+)
+
+
 def ffmpeg_path() -> str | None:
-    """Return the path of the system ffmpeg binary, if one is installed."""
-    return shutil.which("ffmpeg")
+    """Return the path of an installed ffmpeg binary, if there is one."""
+    found = shutil.which("ffmpeg")
+    if found is not None:
+        return found
+    home = os.path.expanduser("~")
+    candidates = chain(
+        _FFMPEG_LOCATIONS,
+        (os.path.join(home, sub, "ffmpeg")
+         for sub in (".local/bin", "bin", "Applications/bin")),
+    )
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def video_available() -> bool:
@@ -473,16 +518,25 @@ def _close_stdin(process: subprocess.Popen) -> None:
         pass
 
 
-def _read_stderr(process: subprocess.Popen) -> str:
-    if process.stderr is None:
+def _read_stderr(process: subprocess.Popen,
+                 stream: Any | None = None) -> str:
+    """Read whatever the encoder logged to its stderr sink."""
+    stream = stream if stream is not None else process.stderr
+    if stream is None:
         return ""
     try:
-        return process.stderr.read().decode("utf-8", "replace").strip()
+        # The log file has to be rewound first; a pipe cannot seek.
+        stream.seek(0)
+    except Exception:
+        pass
+    try:
+        return stream.read().decode("utf-8", "replace").strip()
     except Exception:
         return ""
 
 
-def _terminate(process: subprocess.Popen) -> str:
+def _terminate(process: subprocess.Popen,
+               stream: Any | None = None) -> str:
     """Stop ffmpeg cleanly, wait for it, and return whatever it printed."""
     _close_stdin(process)
     if process.poll() is None:
@@ -497,7 +551,19 @@ def _terminate(process: subprocess.Popen) -> str:
                 pass
         except Exception:
             pass
-    return _read_stderr(process)
+    return _read_stderr(process, stream)
+
+
+def _stop(process: subprocess.Popen, stream: Any | None, tmp: str) -> str:
+    """Abort an encode: stop ffmpeg, drop the partial file, close the log."""
+    error = _terminate(process, stream)
+    _remove(tmp)
+    if stream is not None:
+        try:
+            stream.close()
+        except Exception:
+            pass
+    return error
 
 
 def _read_still(path: str) -> np.ndarray:
@@ -628,12 +694,23 @@ def encode_video(
             command += ["-tag:v", "hvc1"]
     command += ["-movflags", "+faststart", tmp]
 
-    process = subprocess.Popen(
-        command,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+    # ffmpeg's diagnostics go to a temporary file, not a pipe.  A pipe nobody
+    # drains fills its 64 KiB buffer and blocks the encoder in the middle of
+    # the stream, and this loop only checks cancel between frames -- so a burst
+    # of encoder warnings used to hang the export.  A regular file cannot fill
+    # up, so the encode keeps streaming and the log is read after ``wait``.
+    errfile = tempfile.TemporaryFile()
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=errfile,
+        )
+    except BaseException:
+        errfile.close()
+        _remove(tmp)
+        raise
 
     done = 0
     try:
@@ -651,33 +728,24 @@ def encode_video(
                 f"Encoding frame {done}" + (f" of {total}" if total else ""),
             )
     except InterruptedError:
-        _terminate(process)
-        _remove(tmp)
+        _stop(process, errfile, tmp)
         raise
     except BrokenPipeError:
-        _close_stdin(process)
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-        error = _read_stderr(process)
-        _remove(tmp)
+        error = _stop(process, errfile, tmp)
         raise ExportError(
             "ffmpeg stopped while encoding" + (f": {error}" if error else ".")
         ) from None
     except ExportError:
-        _terminate(process)
-        _remove(tmp)
+        _stop(process, errfile, tmp)
         raise
     except Exception:
-        _terminate(process)
-        _remove(tmp)
+        _stop(process, errfile, tmp)
         raise
 
     _close_stdin(process)
-    error = _read_stderr(process)
     code = process.wait()
+    error = _read_stderr(process, errfile)
+    errfile.close()
     if code != 0:
         _remove(tmp)
         detail = error or f"exit code {code}"

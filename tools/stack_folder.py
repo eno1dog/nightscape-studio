@@ -44,7 +44,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from milkyway_stacker.config import (  # noqa: E402
-    IMAGE_EXTENSIONS, StackSettings,
+    IMAGE_EXTENSIONS, TRAIL_BLENDS, StackSettings,
 )
 from milkyway_stacker.develop import (  # noqa: E402
     preset_settings, render_develop,
@@ -68,6 +68,12 @@ DEFAULT_METHOD = {
 }
 
 _ROLE_WORDS = ("dark", "flat", "bias", "light")
+# Words that may accompany a role word in a calibration folder name
+# ("dark frames", "bias subs") without turning the name into a place.
+_QUALIFIERS = {
+    "frame", "frames", "sub", "subs", "subframe", "subframes",
+    "exposure", "exposures", "cal", "calibration", "master", "masters",
+}
 
 
 # ------------------------------------------------------------------ helpers
@@ -76,12 +82,58 @@ def natural_key(path: str) -> list:
     return [int(p) if p.isdigit() else p for p in parts]
 
 
+def _role_words_in(text: str) -> set[str]:
+    """Every role named by a token of ``text`` ("dark_DSC01" -> {"dark"})."""
+    roles: set[str] = set()
+    for word in re.split(r"[^a-z]+", text.lower()):
+        if not word:
+            continue
+        if word in _ROLE_WORDS:
+            roles.add(word)
+        elif word.endswith("es") and word[:-2] in _ROLE_WORDS:
+            roles.add(word[:-2])        # biases -> bias
+        elif word.endswith("s") and word[:-1] in _ROLE_WORDS:
+            roles.add(word[:-1])        # darks -> dark
+    return roles
+
+
+def _role_word(text: str) -> str | None:
+    """The role a folder name denotes, or ``None``.
+
+    Only a name built from a role word plus generic qualifiers counts: "darks",
+    "Dark Frames" and "bias" are calibration folders, while "Dark Sky Park" is
+    a place and must not turn the lights inside it into darks.
+    """
+    words = [word for word in re.split(r"[^a-z]+", text.lower()) if word]
+    if not words:
+        return None
+    roles: set[str] = set()
+    for word in words:
+        if word in _QUALIFIERS:
+            continue
+        found = _role_words_in(word)
+        if not found:
+            return None
+        roles |= found
+    return roles.pop() if len(roles) == 1 else None
+
+
 def _role_for(relative: str, name: str) -> str:
-    """Classify a file from its folder and filename, light as the fallback."""
-    text = f"{relative}/{name}".lower()
-    for word in _ROLE_WORDS:
-        if re.search(rf"(^|[^a-z]){word}s?([^a-z]|$)", text):
-            return word
+    """Classify a file from its folder and filename, light as the fallback.
+
+    A single role named in the filename wins ("dark_001", "bias_DSC01");
+    otherwise the nearest folder whose whole name is a role ("darks",
+    "Dark Frames") decides.  A folder name is never substring-matched: a place
+    called "Dark Sky Park" is not a folder of dark frames.
+    """
+    roles = _role_words_in(os.path.splitext(name)[0])
+    if len(roles) == 1:
+        return roles.pop()
+    parts = [part for part in re.split(r"[\\/]+", relative.lower()) if part]
+    for part in reversed(parts):
+        role = _role_word(part)
+        if role is not None:
+            return role
     return "light"
 
 
@@ -232,7 +284,7 @@ def build_settings(args) -> StackSettings:
     return settings
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Stack a folder of night-sky frames headlessly.")
     parser.add_argument("folder", help="folder with the frames (or one image)")
@@ -257,9 +309,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="do not look for a foreground; stack the whole frame")
     parser.add_argument("--no-screen", action="store_true",
                         help="accept every frame, even blurry or trailed ones")
+    # Taken straight from the engine so the CLI cannot accept a blend the
+    # stack rejects (or refuse one it supports).
     parser.add_argument("--trail-blend", default="lighten",
-                        choices=("lighten", "screen", "add", "darken",
-                                 "multiply", "maximum", "average"))
+                        choices=tuple(TRAIL_BLENDS))
     parser.add_argument("--light-pollution", default="off",
                         choices=("off", "deep", "uneven"))
     parser.add_argument("--light-pollution-strength", type=float, default=0.5)
@@ -273,12 +326,36 @@ def main(argv: list[str] | None = None) -> int:
                         help="frame rate for the time-lapse movie")
     parser.add_argument("--no-video", action="store_true",
                         help="write time-lapse frames without encoding a movie")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _provenance_names(paths: list[str]) -> list[str]:
+    """Basenames for the run report.
+
+    The report is often shared with the output folder.  Absolute input paths
+    would disclose the user's directory layout; the file names still identify
+    the frames for a human reader.
+    """
+    return [os.path.basename(os.path.normpath(path)) for path in paths]
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     started = time.time()
     source = os.path.abspath(os.path.expanduser(args.folder))
     if not os.path.exists(source):
         print(f"No such folder: {source}", file=sys.stderr)
+        return 2
+
+    # Reject impossible settings before anything is written, so a bad blend
+    # cannot leave an empty (or half-used) output folder behind.
+    settings = build_settings(args)
+    problems = settings.validate()
+    if problems:
+        print("These settings cannot be used:", file=sys.stderr)
+        for problem in problems:
+            print(f"  {problem}", file=sys.stderr)
         return 2
 
     if os.path.isfile(source):
@@ -306,7 +383,6 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = os.path.abspath(os.path.expanduser(out_dir))
     os.makedirs(out_dir, exist_ok=True)
 
-    settings = build_settings(args)
     output_path = ""
     if settings.timelapse and not args.preview:
         ext = {"tiff": ".tif", "tiff8": ".tif", "jpeg": ".jpg",
@@ -474,15 +550,17 @@ def main(argv: list[str] | None = None) -> int:
         saved["compare"] = compare_path
 
     report = {
-        "source": source,
+        # Data-derived names, not absolute paths: the report is commonly shared
+        # alongside the output folder and must not expose the source tree.
+        "source": os.path.basename(os.path.normpath(source)) or source,
         "mode": args.mode,
         "method": settings.method,
         "settings": settings.to_dict(),
         "frames": {
-            "lights": lights,
-            "darks": darks,
-            "flats": flats,
-            "bias": bias,
+            "lights": _provenance_names(lights),
+            "darks": _provenance_names(darks),
+            "flats": _provenance_names(flats),
+            "bias": _provenance_names(bias),
         },
         "stats": stats,
         "noise": {

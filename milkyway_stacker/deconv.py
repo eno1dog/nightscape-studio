@@ -65,12 +65,16 @@ def richardson_lucy(
     out = np.empty_like(work)
     for c in range(work.shape[2]):
         base = work[..., c]
-        # Flatten the background so the RL ratio is not dominated by a
-        # constant offset; the offset is added back afterwards.  ``dataset`` and
-        # ``estimate`` are the only per-channel planes kept alive between
-        # iterations, which matters at full sensor resolution.
+        # Flatten the constant background so the RL ratio is not dominated by
+        # an offset, but subtract the *darkest* sample rather than the 1st
+        # percentile.  The percentile sits inside the shadow-noise
+        # distribution: subtracting it makes ~1% of the pixels negative, the
+        # positive ratio clips them to zero and they all collapse onto a single
+        # pedestal value.  Subtracting the minimum keeps every sample
+        # non-negative, so the dark-end noise survives the update; on a clean
+        # background (no noise) it still removes the whole offset.
         dataset = np.maximum(base, 0.0).astype(np.float32)
-        ped = float(np.percentile(dataset, 1.0))
+        ped = float(np.min(dataset)) if dataset.size else 0.0
         if not np.isfinite(ped) or ped < 0.0:
             ped = 0.0
         dataset -= ped

@@ -9,12 +9,24 @@ dependency of the app.
 
 from __future__ import annotations
 
+import math
 import os
 
 import numpy as np
 
 BLOCK = 2880
 CARD = 80
+
+# A header that never reaches END is malformed.  Without this cap a small
+# misnamed file (or a crafted one) makes the scanner read the whole file, and
+# re-searching the accumulated header on every block makes that quadratic.
+MAX_HEADER_BYTES = 1 << 20          # ~1 MiB, over 13k header cards
+_END_CARD = b"END" + b" " * 77
+
+# A single image bigger than this is refused before any data allocation.  It is
+# far above any real sensor while still keeping a hostile header from asking
+# the process for tens of gigabytes.
+MAX_IMAGE_PIXELS = 300_000_000
 
 _BITPIX = {
     8: np.dtype(">u1"),
@@ -65,11 +77,19 @@ def _parse_value(text: str):
 def _read_header(handle) -> dict:
     cards = bytearray()
     while True:
+        if len(cards) >= MAX_HEADER_BYTES:
+            raise FitsError(
+                "The FITS header has no END card within "
+                f"{MAX_HEADER_BYTES // 1024} KiB; refusing to scan further.")
         block = handle.read(BLOCK)
         if len(block) < BLOCK:
             raise FitsError("The FITS header is truncated.")
+        start = len(cards)
         cards.extend(block)
-        if b"END" + b" " * 77 in cards:
+        # Cards are 80 bytes and a block is 36 cards, so END can never straddle
+        # a block boundary.  Searching only the new block keeps scanning
+        # linear instead of rescanning the whole header on every read.
+        if cards.find(_END_CARD, max(0, start - CARD)) != -1:
             break
     header: dict = {}
     for offset in range(0, len(cards), CARD):
@@ -92,12 +112,21 @@ def _skip_hdu(handle, header: dict):
     naxis = int(header.get("NAXIS", 0) or 0)
     if naxis == 0:
         return
+    if naxis < 0:
+        raise FitsError(f"Invalid FITS NAXIS {naxis}.")
     bitpix = int(header.get("BITPIX", 0) or 0)
     if bitpix not in _BITPIX:
         raise FitsError(f"Unsupported FITS BITPIX {bitpix}.")
     count = 1
     for axis in range(1, naxis + 1):
-        count *= int(header.get(f"NAXIS{axis}", 0) or 0)
+        length = int(header.get(f"NAXIS{axis}", 0) or 0)
+        if length < 0:
+            raise FitsError(f"Invalid FITS NAXIS{axis} {length}.")
+        count *= length
+    if count > MAX_IMAGE_PIXELS:
+        raise FitsError(
+            f"FITS HDU declares {count:,} pixels, over the "
+            f"{MAX_IMAGE_PIXELS:,} pixel safety limit.")
     nbytes = count * abs(bitpix) // 8
     handle.seek(nbytes + (-nbytes) % BLOCK, os.SEEK_CUR)
 
@@ -123,9 +152,19 @@ def read_fits(path: str) -> tuple[np.ndarray, dict]:
         if dtype is None:
             raise FitsError(f"Unsupported FITS BITPIX {bitpix}.")
         naxis = int(header["NAXIS"])
+        if naxis not in (2, 3):
+            raise FitsError(
+                f"FITS image has {naxis} axes; only 2-D images and 3-D "
+                "colour cubes are supported.")
         shape = tuple(int(header.get(f"NAXIS{i}", 0) or 0)
                       for i in range(naxis, 0, -1))
-        count = int(np.prod(shape))
+        if any(length <= 0 for length in shape):
+            raise FitsError(f"Invalid FITS image dimensions {shape}.")
+        count = math.prod(shape)
+        if count > MAX_IMAGE_PIXELS:
+            raise FitsError(
+                f"FITS image is {shape} ({count:,} pixels), over the "
+                f"{MAX_IMAGE_PIXELS:,} pixel safety limit.")
         raw = handle.read(count * dtype.itemsize)
         if len(raw) < count * dtype.itemsize:
             raise FitsError("The FITS data block is truncated.")
@@ -134,15 +173,37 @@ def read_fits(path: str) -> tuple[np.ndarray, dict]:
     bzero = float(header.get("BZERO", 0.0) or 0.0)
     if bscale != 1.0 or bzero != 0.0:
         data = data * bscale + bzero
-    if data.ndim == 2:
-        data = np.repeat(data[..., None], 3, axis=2)
-    elif data.ndim == 3 and data.shape[0] in (3, 4) \
-            and data.shape[0] < data.shape[-1]:
-        # Compressed writers sometimes store planes-first.
-        data = np.transpose(data, (1, 2, 0))
-    if data.ndim == 3 and data.shape[2] > 3:
-        data = data[..., :3]
+    data = _to_rgb_planes(data)
     return np.ascontiguousarray(data, dtype=np.float32), header
+
+
+def _to_rgb_planes(data: np.ndarray) -> np.ndarray:
+    """Normalise decoded FITS data to an ``(H, W, 3)`` float array.
+
+    FITS stores colour planes first, ``(3, H, W)``, but some writers and all
+    of our internal arrays use ``(H, W, 3)``.  A leading singleton axis (a
+    single-plane cube) is squeezed.  Anything else is rejected instead of
+    being silently sliced into a wrong-shaped or transposed image.
+    """
+    if data.ndim == 2:
+        return np.repeat(data[..., None], 3, axis=2)
+    if data.ndim != 3:
+        raise FitsError(
+            f"Unsupported FITS image shape {data.shape}; expected 2-D data or "
+            "a 3-D colour cube.")
+    if data.shape[0] == 1:                     # (1, H, W) single frame
+        return np.repeat(data[0][..., None], 3, axis=2)
+    if data.shape[-1] in (1, 3, 4):            # (H, W, C)
+        planes = data
+    elif data.shape[0] in (3, 4):              # (C, H, W)
+        planes = np.transpose(data, (1, 2, 0))
+    else:
+        raise FitsError(
+            f"Unsupported FITS image shape {data.shape}; expected 2-D data, "
+            "(H, W, 3) or (3, H, W).")
+    if planes.shape[2] == 1:
+        return np.repeat(planes, 3, axis=2)
+    return planes[..., :3]
 
 
 def _card(key: str, value=None) -> bytes:
@@ -173,10 +234,18 @@ def write_fits(path: str, array: np.ndarray, header: dict | None = None,
     data = np.asarray(array)
     if data.ndim == 2:
         planes = data[..., None]
-    elif data.ndim == 3:
-        planes = data[..., :3]
-    else:
+    elif data.ndim != 3:
         raise FitsError("FITS output expects a 2-D or RGB image.")
+    elif data.shape[0] == 1:                    # (1, H, W) single frame
+        planes = data[0][..., None]
+    elif data.shape[-1] in (1, 3, 4):           # (H, W, C)
+        planes = data[..., :3]
+    elif data.shape[0] in (3, 4):               # (C, H, W)
+        planes = np.transpose(data, (1, 2, 0))[..., :3]
+    else:
+        raise FitsError(
+            f"Unsupported FITS output shape {data.shape}; expected a 2-D "
+            "image, (H, W, 3) or (3, H, W).")
     h, w, channels = planes.shape
     if float32:
         scaled = np.clip(planes.astype(np.float32), 0.0, 1.0)

@@ -337,22 +337,29 @@ def main():
         dialog.save_csv(report_path)
         with open(report_path, encoding="utf-8") as handle:
             assert handle.readline().startswith("#,Frame,")
-        # The filter narrows both the table and what copy/save exports.
-        skipped_rows = [r for r in values if r[7] == "skipped"]
-        if skipped_rows:
-            dialog.skipped_only.setChecked(True)
-            assert dialog.row_values()
-            assert all(row[7] == "skipped" for row in dialog.row_values())
-            dialog.skipped_only.setChecked(False)
-            assert len(dialog.row_values()) == len(values)
-            dialog.filter_edit.setText(skipped_rows[0][1][:6])
-            assert dialog.filter_edit.text()
-            assert dialog.row_values()
-            assert all(skipped_rows[0][1][:6].lower()
-                       in " ".join(row).lower() for row in dialog.row_values())
-            assert "showing" in dialog.summary.text()
-            dialog.filter_edit.clear()
-            assert len(dialog.row_values()) == len(values)
+        # The filter narrows both the table and what copy/save exports.  Use a
+        # synthetic set so this always executes, even when the demo stack
+        # happens to use every frame.
+        sample = [
+            {"index": i, "name": f"frame_{i + 1:03d}.tif", "stars": 100,
+             "brightness": 1.0, "noise": 0.01, "weight": 1.0, "rms": 0.2,
+             "status": "skipped" if i == 1 else "used", "reason": ""}
+            for i in range(3)
+        ]
+        filtered = FrameReportDialog(sample)
+        filtered.skipped_only.setChecked(True)
+        assert len(filtered.row_values()) == 1
+        assert filtered.row_values()[0][7] == "skipped"
+        filtered.skipped_only.setChecked(False)
+        assert len(filtered.row_values()) == 3
+        filtered.filter_edit.setText("frame_002")
+        assert filtered.filter_edit.text()
+        assert len(filtered.row_values()) == 1
+        assert "frame_002" in " ".join(filtered.row_values()[0])
+        assert "showing" in filtered.summary.text()
+        filtered.filter_edit.clear()
+        assert len(filtered.row_values()) == 3
+        filtered.close()
         dialog.close()
         summary = summarize_rows([
             {"status": "used", "weight": 0.5},
@@ -393,6 +400,22 @@ def main():
         assert abs(window.develop_panel.collect().adjustments("whole").exposure - 2.0) < 0.051
         assert window.undo_action.isEnabled()
         assert not window.redo_action.isEnabled()
+
+        # Temperature/tint must round-trip exactly; the read used to double it.
+        panel = window.develop_panel
+        adj = panel.develop.adjustments("whole")
+        panel._set_wb(adj, 40.0, 0.0)
+        panel._refresh_temp_tint(adj)
+        assert abs(panel.temp_slider.value() - 40.0) < 0.6, (
+            f"temperature round-trip read {panel.temp_slider.value():.1f}")
+        panel._set_wb(adj, 40.0, 30.0)
+        panel._refresh_temp_tint(adj)
+        assert abs(panel.temp_slider.value() - 40.0) < 0.6
+        assert abs(panel.tint_slider.value() - 30.0) < 0.6, (
+            f"tint round-trip read {panel.tint_slider.value():.1f}")
+        panel._set_wb(adj, 0.0, 0.0)
+        panel._refresh_temp_tint(adj)
+        spin(app, 0.1)
 
         # The history picker is a clickable, named list of steps.
         assert window.history_picker.count() == len(window._history)
@@ -487,6 +510,8 @@ def main():
             Recipe.from_dict({"star_paths": [], "version": 2, "stack": "bad"})
         except RecipeError:
             pass
+        else:
+            raise AssertionError("a bad recipe was accepted")
         # A missing bias frame must be reported like a missing light/dark/flat.
         lonely = Recipe(star_paths=[], bias_paths=["/nonexistent/bias.tif"])
         assert lonely.missing_files() == ["/nonexistent/bias.tif"]
@@ -974,7 +999,7 @@ def main():
         assert help_visible() is True
         assert window.help_button.isChecked() is True
         window.help_button.setChecked(True)
-        window._quick_start  # menu action exists
+        assert callable(window._quick_start), "the quick-start action is missing"
         # One card per topic: a second click raises the first instead of
         # stacking another frameless window.
         from milkyway_stacker.ui import help as help_mod

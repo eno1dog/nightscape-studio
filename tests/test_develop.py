@@ -208,6 +208,17 @@ def test_shared_background_model() -> None:
     assert error < 1e-3, f"prepared path differs by {error:.6f}"
 
 
+def test_integer_input_is_normalised_not_clipped() -> None:
+    data = np.full((16, 16, 3), 3000, np.uint16)
+    rendered = render_develop(data, DevelopSettings())
+    # 3000/65535 = 0.0458 linear, about 0.235 after the sRGB encode.
+    value = float(np.median(rendered))
+    assert 0.15 < value < 0.35, f"uint16 input rendered at {value:.3f}"
+    byte = np.full((16, 16, 3), 128, np.uint8)
+    value = float(np.median(render_develop(byte, DevelopSettings())))
+    assert 0.70 < value < 0.78, f"uint8 input rendered at {value:.3f}"
+
+
 def main() -> None:
     test_neutral_is_unchanged()
     test_exposure_contrast_and_white_balance()
@@ -216,6 +227,7 @@ def main() -> None:
     test_per_part_sky_adjustment()
     test_presets()
     test_shared_background_model()
+    test_integer_input_is_normalised_not_clipped()
     print("ALL DEVELOP TESTS PASSED")
 
 

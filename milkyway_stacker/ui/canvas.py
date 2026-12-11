@@ -139,6 +139,7 @@ class ImageCanvas(QWidget):
         self._dragging_split = False
 
         self._paint_mode = "none"       # none | streak | erase
+        self._erase_gesture = False     # right-drag erases without changing mode
         self._brush = 26.0
         self._strokes: list[list[tuple[float, float]]] = []
         self._current: list[tuple[float, float]] | None = None
@@ -182,6 +183,9 @@ class ImageCanvas(QWidget):
         if not preserve_view or old_size != self._after.size():
             self._fit = True
             self._pan = QPointF(0.0, 0.0)
+        # The rendered image already has the crop baked in; keeping the old
+        # rectangle would paint a phantom crop over the cropped result.
+        self._crop = None
         self._crop_start = None
         self._crop_current = None
         self.update()
@@ -197,6 +201,7 @@ class ImageCanvas(QWidget):
         self._crop = None
         self._pick_mode = False
         self._paint_mode = "none"
+        self._erase_gesture = False
         self._crop_mode = False
         if message:
             self._message = message
@@ -375,6 +380,7 @@ class ImageCanvas(QWidget):
     # --------------------------------------------------------------- painting
     def set_paint_mode(self, mode: str, brush: float | None = None):
         self._paint_mode = mode if mode in ("none", "streak", "erase") else "none"
+        self._erase_gesture = False
         if brush is not None:
             self._brush = max(3.0, float(brush))
         if self._paint_mode != "none":
@@ -400,10 +406,6 @@ class ImageCanvas(QWidget):
         return bool(self._strokes)
 
     def _begin_stroke(self, image_pos: QPointF):
-        if self._paint_mode == "erase":
-            self._erase_at(image_pos)
-            self._current = []
-            return
         if self._paint_mode == "streak":
             self._current = [(image_pos.x(), image_pos.y())]
             self.update()
@@ -420,7 +422,8 @@ class ImageCanvas(QWidget):
         self.update()
 
     def _finish_stroke(self):
-        if self._paint_mode == "erase":
+        if self._erase_gesture:
+            self._erase_gesture = False
             self._current = None
             self.streak_painted.emit(self._stroke_mask())
             return
@@ -493,10 +496,6 @@ class ImageCanvas(QWidget):
 
     def crop_mode(self) -> bool:
         return self._crop_mode
-
-    def set_crop(self, crop: list[float] | None):
-        self._crop = list(map(float, crop)) if crop else None
-        self.update()
 
     def clear_crop(self):
         self._crop = None
@@ -610,9 +609,10 @@ class ImageCanvas(QWidget):
             return
         if button in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton) \
                 and self._paint_mode != "none":
-            if button == Qt.MouseButton.RightButton:
-                if self._paint_mode == "streak":
-                    self.set_paint_mode("erase")
+            self._erase_gesture = (
+                button == Qt.MouseButton.RightButton
+                or self._paint_mode == "erase")
+            if self._erase_gesture:
                 self._erase_at(image_pos)
                 self._current = []
             else:
@@ -667,7 +667,7 @@ class ImageCanvas(QWidget):
         if self._paint_mode != "none":
             image_pos = self._to_image(pos)
             if image_pos is not None:
-                if self._paint_mode == "erase" and self._current is not None:
+                if self._erase_gesture:
                     self._erase_at(image_pos)
                 elif self._current is not None:
                     self._extend_stroke(image_pos)
@@ -719,6 +719,7 @@ class ImageCanvas(QWidget):
         key = event.key()
         if key == Qt.Key.Key_Escape:
             self._paint_mode = "none"
+            self._erase_gesture = False
             self._crop_mode = False
             self._pick_mode = False
             self._crop_start = None
@@ -1022,7 +1023,8 @@ class ImageCanvas(QWidget):
             return
         point = self._to_widget(self._hover.x(), self._hover.y())
         radius = max(3.0, self._brush * self.scale() / 2.0)
-        colour = QColor(255, 110, 110) if self._paint_mode == "erase" else QColor(240, 180, 92)
+        colour = (QColor(255, 110, 110) if self._erase_gesture
+                  else QColor(240, 180, 92))
         painter.setPen(QPen(QColor(0, 0, 0, 160), 2.5))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(point, radius + 1, radius + 1)

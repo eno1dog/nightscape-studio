@@ -627,14 +627,16 @@ def _detect_all(
             progress(0.36 + 0.10 * (i + 1) / n, f"Finding stars {i + 1}/{n}")
         return detections
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(
-                detect_stars, arrays[i], alpha,
-                max_stars=max_stars, max_dim=max_dim,
-            ): i
-            for i in range(n)
-        }
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = {
+        pool.submit(
+            detect_stars, arrays[i], alpha,
+            max_stars=max_stars, max_dim=max_dim,
+        ): i
+        for i in range(n)
+    }
+    abandoned = False
+    try:
         done = 0
         for future in as_completed(futures):
             i = futures[future]
@@ -646,10 +648,18 @@ def _detect_all(
                 detections[i] = np.zeros((0, 3), np.float32)
             done += 1
             if cancel is not None and cancel():
+                # Queued work is dropped; the few frames already in flight
+                # finish on their own threads.  Do not block the caller (and
+                # therefore the Cancel button) joining them.
                 for f in futures:
                     f.cancel()
+                abandoned = True
+                pool.shutdown(wait=False, cancel_futures=True)
                 raise CancelledError("Cancelled.")
             progress(0.36 + 0.10 * done / n, f"Finding stars {done}/{n}")
+    finally:
+        if not abandoned:
+            pool.shutdown(wait=True)
     return detections
 
 
@@ -1030,21 +1040,37 @@ def _timelapse_manifest_path(path: str) -> str:
     return root + "_timelapse.json"
 
 
+_TIMELAPSE_VERSION = 2
+
+
 def _timelapse_fingerprint(
     job: StackJob, settings: StackSettings, develop: DevelopSettings,
     frames: int, groups: int,
 ) -> str:
     """A stable description of everything that changes a rendered frame."""
     stack = settings.to_dict()
-    # The movie toggle only affects the final encode, not the frames.
-    stack.pop("timelapse_video", None)
-    stack.pop("timelapse_fps", None)
+    # Options that do not reach a rendered time-lapse frame:
+    #   - the movie toggle/rate only affect the final encode;
+    #   - the stack finish (auto brightness, HDR, light-pollution removal,
+    #     star boost, merge pixels) is replaced by the Develop profile;
+    #   - frame weighting needs a weights list that this path never passes;
+    #   - colour space is always sRGB for the saved display frames.
+    # Keeping them here forced a full re-render for byte-identical output.
+    for key in (
+        "timelapse_video", "timelapse_fps",
+        "auto_brightness", "hdr", "light_pollution",
+        "light_pollution_strength", "iaa",
+        "enhance_stars", "enhance_strength", "merge_pixels",
+        "frame_weight", "color_space",
+    ):
+        stack.pop(key, None)
     streak = getattr(job, "streak_mask", None)
     streak_sig = (
         hashlib.sha1(np.ascontiguousarray(streak).tobytes()).hexdigest()
         if isinstance(streak, np.ndarray) else ""
     )
     payload = {
+        "version": _TIMELAPSE_VERSION,
         "lights": [os.path.abspath(p) for p in job.star_paths],
         "darks": [os.path.abspath(p) for p in job.dark_paths],
         "flats": [os.path.abspath(p) for p in job.flat_paths],
@@ -1071,16 +1097,25 @@ def _load_timelapse_manifest(path: str) -> dict:
 
 
 def _write_timelapse_manifest(path: str, data: dict) -> None:
-    tmp = path + ".tmp"
+    """Write the manifest atomically.
+
+    Uses the shared :func:`atomic_write` helper (``mkstemp`` + ``os.replace``)
+    instead of a predictable ``.tmp`` name, so a crash mid-write cannot leave
+    a half-written manifest and a second writer cannot race this one.
+    """
+    from .fileio import atomic_write
+
+    text = json.dumps(data, indent=2, default=str)
     try:
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, default=str)
-        os.replace(tmp, path)
+        with atomic_write(path) as tmp:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
     except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        # The rendered frames are still valid; a lost manifest only means the
+        # next run starts over.  Do not abort an hour of work over it.
+        pass
 
 
 def _timelapse_inset(
@@ -1111,7 +1146,9 @@ def _timelapse_inset(
             if not np.all(np.isfinite(mapped)):
                 continue
             worst = max(worst, float(np.max(np.abs(mapped - points))))
-    return max(0, int(np.ceil(worst)) + 2)
+    if worst < 0.5:
+        return 0
+    return max(1, int(np.ceil(worst)) + 2)
 
 
 def _timelapse_develop_settings(
@@ -1393,6 +1430,12 @@ def run_job(
                     progress(0.55, "Measuring the sky background…")
                     background_model = fit_background(
                         to_float(arrays[base]), alpha)
+                    if background_model is None:
+                        log(
+                            "Could not fit one shared sky background; each "
+                            "step will be fitted separately, so the sequence "
+                            "may pulse slightly."
+                        )
                 # One stretch for the whole sequence, measured on the prepared
                 # reference frame.  Re-measuring per window makes the slope of
                 # the mapping change with the stack's noise, which is visible
@@ -1410,7 +1453,24 @@ def run_job(
                     job, settings, develop_settings, frames, groups)
                 manifest_path = _timelapse_manifest_path(job.output_path)
                 manifest = _load_timelapse_manifest(manifest_path)
-                resume = manifest.get("fingerprint") == fingerprint
+
+                def _as_int(value, default: int) -> int:
+                    try:
+                        return int(value)
+                    except (TypeError, ValueError):
+                        return default
+
+                resume = (
+                    manifest.get("fingerprint") == fingerprint
+                    and _as_int(manifest.get("version"), 0)
+                    == _TIMELAPSE_VERSION
+                    and _as_int(manifest.get("inset"), -1) == int(inset)
+                )
+                if manifest.get("fingerprint") and not resume:
+                    log(
+                        "The saved time-lapse was made with different "
+                        "settings or an older version; rendering it again."
+                    )
                 completed: set[int] = set()
                 if resume:
                     try:
@@ -1502,13 +1562,20 @@ def run_job(
                         preprocessed=True,
                     )
                     develop_seconds += time.perf_counter() - develop_started
-                    save_image(
-                        display, path,
-                        fmt=settings.output_format,
-                        quality=int(settings.jpeg_quality),
-                        color_space="srgb",
-                        metadata=f"{APP_NAME} time-lapse {g + 1}/{groups}",
-                    )
+                    try:
+                        save_image(
+                            display, path,
+                            fmt=settings.output_format,
+                            quality=int(settings.jpeg_quality),
+                            color_space="srgb",
+                            metadata=f"{APP_NAME} time-lapse {g + 1}/{groups}",
+                        )
+                    except Exception as exc:
+                        raise PipelineError(
+                            "Could not write time-lapse frame "
+                            f"{g + 1} of {groups} ({os.path.basename(path)}):\n"
+                            f"{exc}"
+                        ) from exc
                     rendered_any = True
                     out_paths.append(path)
                     last_out = display
@@ -1516,7 +1583,7 @@ def run_job(
                     last_valid = valid
                     completed.add(g + 1)
                     manifest.update({
-                        "version": 1,
+                        "version": _TIMELAPSE_VERSION,
                         "fingerprint": fingerprint,
                         "frames": frames,
                         "groups": groups,
@@ -1716,18 +1783,14 @@ def run_job(
                           if (job.keep_image or job.preview) else None),
         )
     except CalibrationError as exc:
-        if "cancel" in str(exc).lower():
-            raise CancelledError(str(exc)) from exc
         raise PipelineError(str(exc)) from exc
     except ImageLoadError as exc:
         raise PipelineError(str(exc)) from exc
     except InterruptedError as exc:
-        # Decoding, sky segmentation and the serial alignment fallback all
-        # signal cancellation with InterruptedError; without this the worker
-        # reports a "Failed" job (and a modal) for a user pressing Cancel.
-        if cancel() or "cancel" in str(exc).lower():
-            raise CancelledError(str(exc)) from exc
-        raise PipelineError(f"Interrupted: {exc}") from exc
+        # Every cancellation path in this package raises InterruptedError, so
+        # classify by type.  The old message sniffing also turned unrelated
+        # errors that happened to contain "cancel" into a silent cancellation.
+        raise CancelledError(str(exc)) from exc
     except KeyboardInterrupt as exc:
         raise CancelledError("Cancelled.") from exc
     finally:

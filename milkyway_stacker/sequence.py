@@ -18,7 +18,7 @@ from .imageops import gaussian_blur, to_float
 from .mask import SkyMask
 from .rawio import decode_image
 from .stars import detect_stars
-from .trails import estimate_gap_length, fill_gaps
+from .trails import comet_weights, estimate_gap_length, fill_gaps
 
 ProgressFn = Callable[[float, str], None]
 CancelFn = Callable[[], bool]
@@ -79,11 +79,16 @@ def iter_trail_buildup(
     total = len(paths)
     accumulator: np.ndarray | None = None
     plain: np.ndarray | None = None
-    first_frame: np.ndarray | None = None
+    previous: np.ndarray | None = None
     alpha: np.ndarray | None = None
-    n_tail = max(1.0, float(stack.trail_tail) / 100.0 * total)
     mode = stack.trail_blend
     comet = bool(stack.trail_comet and mode == "lighten")
+    # The still stack applies these weights with a per-frame maximum.  Compute
+    # the same weights up front instead of decaying the accumulator step by
+    # step: the old "end" path lost the 0.02 floor, so old frames vanished far
+    # faster in the movie than in the saved stack.
+    weights = (comet_weights(total, stack.trail_tail, stack.trail_fade)
+               if comet else None)
     align = bool(getattr(stack, "trail_align", False))
     align_mode = str(getattr(stack, "align_model", "rotation"))
     ref_stars: np.ndarray | None = None
@@ -104,8 +109,10 @@ def iter_trail_buildup(
             if not np.all(alpha > 0.999):
                 sigma = max(1.0, 0.002 * min(h, w))
                 alpha = np.clip(gaussian_blur(alpha, sigma), 0.0, 1.0)
-        if first_frame is None:
-            first_frame = frame.copy()
+        # Keep the unwarped frame for gap estimation: alignment below may
+        # replace ``frame`` with a warped version, and the gap is the motion of
+        # the stars between two *consecutive* frames.
+        raw = frame
 
         if align and w > 8 and h > 8:
             try:
@@ -125,24 +132,17 @@ def iter_trail_buildup(
                 # exactly like the still stack's alignment fallback.
                 pass
 
-        weight = 1.0
         if comet:
-            if stack.trail_fade == "start":
-                weight = float(max(0.02, np.exp(-index / n_tail)))
-            elif stack.trail_fade == "both":
-                centre = (total - 1) / 2.0
-                weight = float(max(0.02, np.exp(-abs(index - centre) / n_tail)))
-        weighted = frame if weight >= 1.0 else frame * weight
+            weight = float(weights[index])
+            weighted = frame if weight >= 1.0 else frame * weight
+        else:
+            weighted = frame
 
         if accumulator is None:
             accumulator = weighted.copy()
             count = 1
-        elif comet and stack.trail_fade == "end":
-            decay = float(max(0.02, np.exp(-1.0 / n_tail)))
-            accumulator = np.maximum(accumulator * decay, weighted)
-            count += 1
         elif comet:
-            accumulator = np.maximum(accumulator, weighted)
+            np.maximum(accumulator, weighted, out=accumulator)
             count += 1
         else:
             count += 1
@@ -165,10 +165,15 @@ def iter_trail_buildup(
 
         if index == total - 1 and stack.gap_fill:
             gap = int(stack.gap_length)
-            if stack.gap_auto:
+            if stack.gap_auto and previous is not None:
                 try:
+                    # ``estimate_gap_length`` measures the displacement between
+                    # its two inputs, so it must see *consecutive* frames.  The
+                    # first and last frames span the whole sequence (total
+                    # motion, clamped to 101 px), not the one-frame step a gap
+                    # has to bridge -- that is what the still stack measures.
                     gap = estimate_gap_length(
-                        [first_frame, frame], alpha, max_dim=900)
+                        [previous, raw], alpha, max_dim=900)
                 except Exception:
                     gap = int(stack.gap_length)
             output, _mask = fill_gaps(
@@ -178,6 +183,8 @@ def iter_trail_buildup(
                 auto=False,
                 cancel=cancel,
             )
+
+        previous = raw
 
         display = render_preview(
             output.astype(np.float32), develop, sky_alpha=alpha, max_dim=max_dim,

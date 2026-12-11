@@ -93,8 +93,15 @@ def main() -> int:
         print(f"no FITS frames in {args.src}", file=sys.stderr)
         return 2
 
-    settings = StackSettings(method=args.method, wcs_align=not args.no_wcs,
-                             frame_weight=args.weight)
+    settings = StackSettings(
+        mode="stars",                   # deep sky, not a nightscape ("milky")
+        method=args.method,
+        wcs_align=not args.no_wcs,
+        frame_weight=args.weight,
+        # A calibrated deep-sky frame has no horizon: never run the nightscape
+        # sky/foreground segmentation on it.
+        auto_segment=False,
+    )
     log_path = os.path.join(args.out, "run.log")
 
     def stamp(message: str) -> None:
@@ -127,6 +134,12 @@ def main() -> int:
     elapsed = time.time() - started
 
     master_path = os.path.join(args.out, "stack_linear.fits")
+    # ``result.image`` is the enhanced, tone-mapped finish.  The scene-linear
+    # master (and every statistic derived from it) must come from
+    # ``result.linear_image``, the stack before HDR / auto-brightness.
+    master = result.linear_image
+    if master is None:
+        master = result.image
     base_name = os.path.basename(str(result.stats.get("base", "")))
     base_path = next(
         (p for p in lights if os.path.basename(p) == base_name), lights[0])
@@ -139,23 +152,24 @@ def main() -> int:
         f"Nightscape Studio stack of {result.stats.get('frames_used', 0)} frames",
         "Aligned to this frame's pixel grid; WCS is the base solution",
     ]
-    write_fits(master_path, result.image, header=header)
+    write_fits(master_path, master, header=header)
     stamp(f"dso: master -> {master_path}")
 
     summary = {
         "frames": len(lights),
         "frames_used": int(result.stats.get("frames_used", 0)),
         "wcs_frames": int(result.stats.get("wcs_frames", 0)),
+        "mode": settings.mode,
         "method": args.method,
         "seconds": round(elapsed, 1),
         "peak_rss_mb": round(peak_rss_mb(), 1),
-        "image_shape": list(result.image.shape),
+        "image_shape": list(master.shape),
         "master": master_path,
         "stats": {
             key: value for key, value in result.stats.items()
             if isinstance(value, (int, float, str, bool))
         },
-        "linear": describe(result.image),
+        "linear": describe(master),
     }
     with open(os.path.join(args.out, "bench.json"), "w") as handle:
         json.dump(summary, handle, indent=2)
@@ -170,7 +184,7 @@ def main() -> int:
         preset = preset_settings(args.preset)
         started_dev = time.time()
         shown = render_develop(
-            result.image, preset, sky_alpha=result.sky_alpha,
+            master, preset, sky_alpha=result.sky_alpha,
             max_dim=(args.develop_max_dim or None))
         stem = os.path.join(args.out, "develop")
         save_image(shown, stem + "_full.jpg", "jpeg", 95)

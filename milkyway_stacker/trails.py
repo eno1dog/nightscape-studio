@@ -44,8 +44,12 @@ def _report(progress: ProgressFn | None, frac: float, msg: str):
         progress(float(np.clip(frac, 0.0, 1.0)), msg)
 
 
-def _comet_weights(n: int, tail_percent: float, fade: str) -> np.ndarray:
-    """Weight per frame for the comet look (1 = full brightness)."""
+def comet_weights(n: int, tail_percent: float, fade: str) -> np.ndarray:
+    """Weight per frame for the comet look (1 = full brightness).
+
+    Shared by the still stack and the movie export so both keep the same faint
+    trace of every frame (never below 0.02) and agree on where the head is.
+    """
     n_tail = max(1.0, float(np.clip(tail_percent, 0.0, 100.0)) / 100.0 * n)
     idx = np.arange(n, dtype=np.float32)
     if fade == "start":
@@ -140,7 +144,7 @@ def stack_trails(
         sigma = max(1.0, 0.002 * min(h, w))
         alpha = np.clip(gaussian_blur(alpha, sigma), 0.0, 1.0)
 
-    weights = _comet_weights(n, tail, fade) if comet else None
+    weights = comet_weights(n, tail, fade) if comet else None
     use_plain = blend == "lighten" and comet and not uniform_sky
 
     th = min(_TILE_HEIGHT, h)
@@ -213,6 +217,12 @@ def stack_trails(
                                tile_cnt, first, n)
         if blend == "darken":
             blended = np.where(np.isfinite(blended), blended, 0.0)
+        if blend == "multiply":
+            # ``tile_prod`` starts at the neutral 1.0, so a pixel that no frame
+            # ever covered (the invalid border of a warped frame) would stay
+            # white.  ``tile_cnt`` counts the frames that reached the pixel;
+            # write black there like every other blend mode instead.
+            blended = np.where((tile_cnt > 0)[..., None], blended, 0.0)
         if use_plain:
             a = alpha[y0:y0 + hh, ..., None]
             blended = blended * a + plain * (1.0 - a)
@@ -537,10 +547,10 @@ def fill_gaps(
 
     With ``auto=True`` and ``gap_length`` at its default (21), the gap size is
     estimated from the typical short gap along the dominant direction (clamped
-    to 5..101 px); any other explicit ``gap_length`` is respected.  ``amount``
-    blends the filled image with the unfilled stack.  Returns
-    ``(filled_float32_image, trail_mask_uint8)``; the foreground outside
-    ``sky_alpha`` is unchanged.
+    to 5..101 px); every other value -- auto-detected or set by hand -- is
+    clamped to 3..101 px.  ``amount`` blends the filled image with the unfilled
+    stack.  Returns ``(filled_float32_image, trail_mask_uint8)``; the
+    foreground outside ``sky_alpha`` is unchanged.
     """
     if cv2 is None:
         x = to_float(np.asarray(stack))

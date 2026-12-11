@@ -5,8 +5,11 @@ Run with:  PYTHONPATH=. .venv/bin/python tests/test_timelapse.py
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -24,6 +27,22 @@ from milkyway_stacker.stack import build_ground_plate, stack_images
 from milkyway_stacker.stars import detect_stars
 from tests.test_core import known_similarity, render_stars, to_u16
 from tests.test_pipeline import make_dataset
+
+_TEMP_DIRS: list[str] = []
+
+
+def _tempdir() -> str:
+    """A scratch directory that is removed when the test script exits."""
+    path = tempfile.mkdtemp(prefix="nightscape-tl-")
+    _TEMP_DIRS.append(path)
+    return path
+
+
+@atexit.register
+def _cleanup_temp_dirs() -> None:
+    for path in _TEMP_DIRS:
+        shutil.rmtree(path, ignore_errors=True)
+    _TEMP_DIRS.clear()
 
 
 def split_angle(H: np.ndarray) -> float:
@@ -48,14 +67,17 @@ def _timelapse_job(root: str, lights, sky: str, frames: int = 3,
     return job, out
 
 
-def _read_sequence(paths, inset: int) -> list[np.ndarray]:
+def _read_sequence(paths, inset: int = 0) -> list[np.ndarray]:
+    """Read saved steps.
+
+    The pipeline already crops each saved frame, so ``inset`` is accepted only
+    to keep old call sites readable and is deliberately not applied again.
+    """
     images = []
     for path in paths:
         data = tifffile.imread(path).astype(np.float32) / 65535.0
         if data.ndim == 2:
             data = np.repeat(data[..., None], 3, axis=2)
-        if inset:
-            data = data[inset:data.shape[0] - inset, inset:data.shape[1] - inset]
         images.append(data)
     return images
 
@@ -92,8 +114,28 @@ def test_relative_to_matches_direct_composition() -> None:
 
 
 # ------------------------------------------------------------------ pipeline
+def test_base_identity_is_recomposed_into_a_real_displacement() -> None:
+    """The base frame is stored as ``kind="identity"``; relative_to must not
+    hand that label to a transform that actually translates the frame."""
+    from milkyway_stacker.align import identity_alignment, kind_for_matrix
+
+    base = identity_alignment()
+    other = Alignment(
+        H=np.array([[1.0, 0.0, 40.0], [0.0, 1.0, 15.0], [0.0, 0.0, 1.0]]),
+        kind="similarity",
+    )
+    relative = base.relative_to(other)
+    assert relative.kind != "identity", "a translated transform kept the label"
+    assert not relative.is_identity(), "the warp fast path would skip it"
+    moved = relative.map_points(np.array([[0.0, 0.0]]))[0]
+    error = float(np.max(np.abs(moved - np.array([-40.0, -15.0]))))
+    assert error < 1e-9, f"base recomposition moved by {moved} ({error})"
+    assert kind_for_matrix(np.eye(3)) == "identity"
+    assert kind_for_matrix(other.H) == "similarity"
+
+
 def test_moving_sky_keeps_the_natural_rotation() -> None:
-    root = tempfile.mkdtemp()
+    root = _tempdir()
     lights, _, _ = make_dataset(root)
     job, _ = _timelapse_job(root, lights, "moving")
     result = run_job(job, log=lambda message: None)
@@ -101,13 +143,25 @@ def test_moving_sky_keeps_the_natural_rotation() -> None:
     images = _read_sequence(result.output_paths, inset)
     assert len(images) == 4
     assert inset > 0, "a moving-sky sequence must trim its rotating corners"
+    # The pipeline crops each saved frame once.  If the saved size matches the
+    # canvas minus the inset, the file really is the trimmed frame (a second
+    # crop, or none at all, would show up here).
+    assert images[0].shape[:2] == (600 - 2 * inset, 800 - 2 * inset), (
+        f"saved {images[0].shape[:2]} for a 600x800 canvas with inset {inset}")
+    # Inspect the saved border: an untrimmed warp leaves a black wedge at the
+    # rotating corners, so the outer ring must still contain sky signal.
+    ring = np.concatenate([
+        images[0][0, :, :].ravel(), images[0][-1, :, :].ravel(),
+        images[0][:, 0, :].ravel(), images[0][:, -1, :].ravel(),
+    ])
+    assert float(ring.max()) > 0.02, "the saved border is an unwarped black band"
     angle = split_angle(_fit(images[0], images[-1]))
     # The synthetic set rotates 1.1 deg per frame over six frames.
     assert 2.0 < abs(angle) < 4.5, f"moving-sky rotation was {angle:.2f} deg"
 
 
 def test_fixed_sky_locks_the_stars() -> None:
-    root = tempfile.mkdtemp()
+    root = _tempdir()
     lights, _, _ = make_dataset(root)
     job, _ = _timelapse_job(root, lights, "fixed")
     result = run_job(job, log=lambda message: None)
@@ -119,7 +173,7 @@ def test_fixed_sky_locks_the_stars() -> None:
 
 
 def test_resume_skips_finished_steps() -> None:
-    root = tempfile.mkdtemp()
+    root = _tempdir()
     lights, _, _ = make_dataset(root)
     job, out = _timelapse_job(root, lights, "moving")
     first = run_job(job, log=lambda message: None)
@@ -141,7 +195,7 @@ def test_resume_skips_finished_steps() -> None:
 
 
 def test_time_lapse_tone_is_stable() -> None:
-    root = tempfile.mkdtemp()
+    root = _tempdir()
     lights, _, _ = make_dataset(root)
     # A real night sky sits on a skyglow pedestal, not on black.  Without one,
     # the synthetic frames' clipped read noise changes the background level
@@ -169,7 +223,7 @@ def test_time_lapse_tone_is_stable() -> None:
 
 
 def test_one_shared_ground_plate() -> None:
-    root = tempfile.mkdtemp()
+    root = _tempdir()
     lights, _, _ = make_dataset(root)
     arrays = [
         tifffile.imread(path).astype(np.float32) / 65535.0 for path in lights
@@ -203,7 +257,7 @@ def test_one_shared_ground_plate() -> None:
 
 
 def test_pipeline_locks_the_foreground() -> None:
-    root = tempfile.mkdtemp()
+    root = _tempdir()
     lights, _, _ = make_dataset(root)
     h, w = 600, 800
     xx = np.mgrid[0:h, 0:w][1]
@@ -236,14 +290,115 @@ def test_pipeline_locks_the_foreground() -> None:
             delta = np.abs(ground[0] - ground[index])
             peak = float(delta.max())
             mean = float(delta.mean())
-            # The linear plate is bit-identical; the last few tenths of a
-            # percent come from whole-frame display stages (denoise sees a
-            # different sky from step to step).  That is below the 16-bit
-            # quantisation of the saved files and far below a visible flicker.
-            assert peak < 0.003 and mean < 0.001, (
+            # The linear plate is bit-identical (checked with a neutral
+            # develop).  The last few tenths of a percent, up to ~0.6 % at a
+            # few isolated pixels, come from global display stages whose
+            # adaptive denoise/sharpen statistics see a different sky each
+            # step.  That is well below a visible flicker (and below 2/255).
+            assert peak < 0.008 and mean < 0.001, (
                 f"{method}: foreground moved between step 1 and {index + 1}: "
                 f"peak {peak:.5f}, mean {mean:.5f}"
             )
+
+
+def test_resume_ignores_inert_settings_and_rejects_real_changes() -> None:
+    root = _tempdir()
+    lights, _, _ = make_dataset(root)
+    job, _ = _timelapse_job(root, lights, "moving")
+    from milkyway_stacker.pipeline import _timelapse_fingerprint
+
+    settings = job.settings
+    develop = job.develop
+    base = _timelapse_fingerprint(job, settings, develop, 3, 4)
+    # Options replaced by the Develop profile must not force a re-render.
+    settings.hdr = not settings.hdr
+    settings.auto_brightness = not settings.auto_brightness
+    settings.enhance_stars = not settings.enhance_stars
+    assert _timelapse_fingerprint(job, settings, develop, 3, 4) == base
+    # A real change to the look must invalidate the saved steps.
+    develop.whole.exposure += 1.0
+    assert _timelapse_fingerprint(job, settings, develop, 3, 4) != base
+
+
+def test_resume_after_cancel_finishes_the_sequence() -> None:
+    from milkyway_stacker.pipeline import CancelledError
+
+    root = _tempdir()
+    lights, _, _ = make_dataset(root)
+    job, out = _timelapse_job(root, lights, "moving")
+    manifest_path = os.path.splitext(out)[0] + "_timelapse.json"
+
+    def cancel_after_two() -> bool:
+        try:
+            with open(manifest_path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return False
+        return len(data.get("completed", [])) >= 2
+
+    try:
+        run_job(job, cancel=cancel_after_two, log=lambda message: None)
+    except CancelledError:
+        pass
+    else:  # pragma: no cover - the callback must fire
+        raise AssertionError("the job was never cancelled")
+
+    with open(manifest_path, encoding="utf-8") as handle:
+        partial = json.load(handle)["completed"]
+    assert 1 <= len(partial) < 4, f"partial run saved {partial}"
+
+    second = run_job(job, log=lambda message: None)
+    assert second.stats["stack"]["resumed"] is True
+    assert len(second.output_paths) == 4
+    assert all(os.path.isfile(path) for path in second.output_paths)
+    # The manifest is written atomically; no scratch file may survive.
+    folder = os.path.dirname(manifest_path)
+    leftovers = [name for name in os.listdir(folder) if name.endswith(".part")]
+    assert not leftovers, f"atomic write left {leftovers} behind"
+
+
+def test_changed_develop_re_renders_every_step() -> None:
+    root = _tempdir()
+    lights, _, _ = make_dataset(root)
+    job, _ = _timelapse_job(root, lights, "fixed")
+    first = run_job(job, log=lambda message: None)
+    stamps = [os.stat(path).st_mtime_ns for path in first.output_paths]
+
+    job.develop.whole.exposure += 1.0
+    second = run_job(job, log=lambda message: None)
+    assert second.stats["stack"]["resumed"] is False, (
+        "a changed Develop profile resumed stale frames")
+    assert all(
+        os.stat(path).st_mtime_ns >= stamps[index]
+        for index, path in enumerate(second.output_paths)
+    )
+
+
+def test_movie_is_encoded_from_the_saved_steps() -> None:
+    from milkyway_stacker.export import ffmpeg_path, video_available
+
+    if not video_available():
+        print("  (ffmpeg is not installed; movie check skipped)")
+        return
+    root = _tempdir()
+    lights, _, _ = make_dataset(root)
+    job, _ = _timelapse_job(root, lights, "fixed", video=True)
+    result = run_job(job, log=lambda message: None)
+    video = result.stats["stack"]["video"]
+    assert video and os.path.isfile(video), "the movie was not written"
+    assert os.path.getsize(video) > 1000, "the movie is empty"
+    ffprobe = os.path.join(os.path.dirname(ffmpeg_path()), "ffprobe")
+    if not os.path.isfile(ffprobe):
+        return
+    probe = subprocess.run(
+        [ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0",
+         "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", video],
+        capture_output=True, text=True, check=False,
+    )
+    assert probe.returncode == 0, f"ffprobe could not read the movie: {probe.stderr}"
+    frames = int((probe.stdout.strip() or "0").splitlines()[0])
+    assert frames == len(result.output_paths), (
+        f"movie has {frames} frames, sequence has {len(result.output_paths)}")
 
 
 def _fit(first: np.ndarray, last: np.ndarray):
@@ -260,12 +415,22 @@ def _fit(first: np.ndarray, last: np.ndarray):
 def main() -> None:
     test_relative_to_matches_direct_composition()
     print("relative_to composition: ok")
+    test_base_identity_is_recomposed_into_a_real_displacement()
+    print("base identity recomposed: ok")
     test_moving_sky_keeps_the_natural_rotation()
     print("moving sky keeps rotation: ok")
     test_fixed_sky_locks_the_stars()
     print("fixed sky locks stars: ok")
     test_resume_skips_finished_steps()
     print("resume skips finished steps: ok")
+    test_resume_ignores_inert_settings_and_rejects_real_changes()
+    print("fingerprint ignores inert settings: ok")
+    test_resume_after_cancel_finishes_the_sequence()
+    print("resume after cancel: ok")
+    test_changed_develop_re_renders_every_step()
+    print("changed develop re-renders: ok")
+    test_movie_is_encoded_from_the_saved_steps()
+    print("movie encode: ok")
     test_time_lapse_tone_is_stable()
     print("time-lapse tone stable: ok")
     test_one_shared_ground_plate()

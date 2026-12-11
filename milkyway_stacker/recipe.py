@@ -9,11 +9,13 @@ Stacker so nothing is lost when upgrading.
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .config import APP_NAME, APP_VERSION, DevelopSettings, ExportSettings, StackSettings
+from .fileio import atomic_write
 from .mask import SkyMask
 
 RECIPE_EXTENSION = ".nsp"
@@ -25,6 +27,64 @@ RECIPE_FILTER = (
 
 class RecipeError(RuntimeError):
     pass
+
+
+def _reject_non_finite(value, where: str = "recipe") -> None:
+    """Reject NaN/Infinity anywhere in a decoded recipe.
+
+    ``json`` accepts these non-standard tokens, and they later turn into
+    confusing ``ValueError``/``OverflowError`` failures (or silently poison a
+    setting).  Report the offending field instead.
+    """
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise RecipeError(f"{where} contains a non-finite number.")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _reject_non_finite(item, f"{where}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _reject_non_finite(item, f"{where}[{index}]")
+
+
+def _path_list(data: dict, key: str) -> list[str]:
+    """Read a frame-path field, accepting a single path or a list of paths."""
+    value = data.get(key, [])
+    if isinstance(value, str):
+        return [value]
+    if not isinstance(value, list):
+        raise RecipeError(
+            f'"{key}" must be a file path or a list of file paths.')
+    paths: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise RecipeError(
+                f'"{key}" must contain only file paths, not '
+                f"{type(item).__name__}.")
+        paths.append(item)
+    return paths
+
+
+def _int_field(data: dict, key: str, default: int) -> int:
+    if key not in data:
+        return default
+    value = data[key]
+    if value is None:
+        raise RecipeError(f'"{key}" must be an integer, not null.')
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise RecipeError(f'"{key}" must be a whole number.')
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError as exc:
+            raise RecipeError(f'"{key}" must be an integer.') from exc
+    raise RecipeError(f'"{key}" must be an integer.')
 
 
 @dataclass
@@ -65,6 +125,7 @@ class Recipe:
     def from_dict(cls, data: dict) -> "Recipe":
         if not isinstance(data, dict):
             raise RecipeError("This file does not contain a Nightscape recipe.")
+        _reject_non_finite(data)
         # v1 sessions stored the stack options under "settings".
         stack_data = data.get("stack")
         if stack_data is None:
@@ -77,22 +138,39 @@ class Recipe:
         except Exception as exc:
             raise RecipeError(f"Could not read the recipe settings:\n{exc}") from exc
         try:
-            base_index = int(data.get("base_index", -1))
-        except (TypeError, ValueError):
-            base_index = -1
+            version = _int_field(data, "version", 1)
+            base_index = _int_field(data, "base_index", -1)
+            star_paths = _path_list(data, "star_paths")
+            dark_paths = _path_list(data, "dark_paths")
+            flat_paths = _path_list(data, "flat_paths")
+            bias_paths = _path_list(data, "bias_paths")
+            output = data.get("output_path", "")
+            if output is None:
+                output = ""
+            elif not isinstance(output, str):
+                raise RecipeError('"output_path" must be a file path.')
+            created = data.get("created", "")
+            if created is None:
+                created = ""
+            elif not isinstance(created, str):
+                raise RecipeError('"created" must be a timestamp string.')
+        except RecipeError:
+            raise
+        except Exception as exc:
+            raise RecipeError(f"Could not read the recipe:\n{exc}") from exc
         return cls(
-            version=int(data.get("version", 1)),
-            star_paths=[str(p) for p in data.get("star_paths", [])],
-            dark_paths=[str(p) for p in data.get("dark_paths", [])],
-            flat_paths=[str(p) for p in data.get("flat_paths", [])],
-            bias_paths=[str(p) for p in data.get("bias_paths", [])],
+            version=version,
+            star_paths=star_paths,
+            dark_paths=dark_paths,
+            flat_paths=flat_paths,
+            bias_paths=bias_paths,
             base_index=base_index,
-            output_path=str(data.get("output_path", "")),
+            output_path=output,
             mask=mask,
             stack=stack,
             develop=develop,
             export=export,
-            created=str(data.get("created", "")),
+            created=created,
         )
 
     # ------------------------------------------------------------------- io
@@ -102,8 +180,14 @@ class Recipe:
             path = path + RECIPE_EXTENSION
         os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
         self.created = self.created or datetime.now(timezone.utc).isoformat()
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(self.to_dict(), handle, indent=2)
+        payload = self.to_dict()
+        with atomic_write(path) as tmp:
+            try:
+                with open(tmp, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, indent=2, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise RecipeError(
+                    f"Could not save the recipe:\n{exc}") from exc
         return path
 
     @classmethod
@@ -113,9 +197,15 @@ class Recipe:
         try:
             with open(path, "r", encoding="utf-8") as handle:
                 data = json.load(handle)
-        except (OSError, json.JSONDecodeError) as exc:
-            raise RecipeError(f"Could not open the recipe:\n{exc}") from exc
-        return cls.from_dict(data)
+        except (OSError, ValueError) as exc:
+            raise RecipeError(f"Could not open the recipe:\n{path}\n\n{exc}") from exc
+        try:
+            return cls.from_dict(data)
+        except RecipeError as exc:
+            raise RecipeError(f"Could not read the recipe:\n{path}\n\n{exc}") from exc
+        except Exception as exc:  # never let a corrupt file escape raw
+            raise RecipeError(
+                f"Could not read the recipe:\n{path}\n\n{exc}") from exc
 
     # --------------------------------------------------------------- helpers
     def missing_files(self) -> list[str]:

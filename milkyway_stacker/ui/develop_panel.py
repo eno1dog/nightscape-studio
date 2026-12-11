@@ -395,7 +395,7 @@ class DevelopPanel(QScrollArea):
 
     def _refresh_temp_tint(self, adj: Adjustments):
         ratio = max(1e-6, adj.wb_r / max(1e-6, adj.wb_b))
-        temp = 150.0 * math.log2(ratio)
+        temp = 75.0 * math.log2(ratio)
         tint = -200.0 * math.log2(max(1e-6, adj.wb_g))
         self.temp_slider.set_value(max(-100.0, min(100.0, temp)))
         self.tint_slider.set_value(max(-100.0, min(100.0, tint)))
@@ -424,7 +424,7 @@ class DevelopPanel(QScrollArea):
         if self._loading:
             return
         adj = self.develop.adjustments(self._part)
-        temp = 150.0 * math.log2(max(1e-6, adj.wb_r / max(1e-6, adj.wb_b)))
+        temp = 75.0 * math.log2(max(1e-6, adj.wb_r / max(1e-6, adj.wb_b)))
         temp = max(-100.0, min(100.0, temp))
         self._set_wb(adj, temp, value)
 

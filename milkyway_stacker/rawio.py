@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from .config import FITS_EXTENSIONS, RAW_EXTENSIONS, TIFF_EXTENSIONS
-from .fitsio import FitsError, read_fits
+from .fitsio import MAX_IMAGE_PIXELS, FitsError, read_fits
 from .imageops import resize_to_max, to_u16
 
 try:
@@ -31,6 +31,137 @@ from PIL import Image, ExifTags
 
 class ImageLoadError(RuntimeError):
     pass
+
+
+def _check_pixel_count(width: int, height: int, path: str) -> None:
+    """Refuse an image whose dimensions exceed the decoder safety cap."""
+    try:
+        count = int(width) * int(height)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ImageLoadError(
+            f"Image has invalid dimensions {width!r}x{height!r}:\n{path}"
+        ) from exc
+    if count <= 0:
+        raise ImageLoadError(f"Image has invalid dimensions:\n{path}")
+    if count > MAX_IMAGE_PIXELS:
+        raise ImageLoadError(
+            f"Image is too large to decode safely: {width}x{height} "
+            f"({count:,} pixels; limit {MAX_IMAGE_PIXELS:,}).\n{path}")
+
+
+def _check_image_header(path: str) -> None:
+    """Check Pillow's lazy header dimensions before any decoder allocates.
+
+    Pillow's own decompression-bomb guard is not enough for the tifffile and
+    OpenCV paths, so the cap is enforced here from the header (opening a file
+    does not decode its pixels).  A format Pillow cannot inspect is left to the
+    real decoder, which reports its own error.
+    """
+    try:
+        with Image.open(path) as im:
+            width, height = im.size
+    except Image.DecompressionBombError:
+        # Pillow refuses to even parse the header above its own global
+        # threshold (~179 MP), which is lower than this project's cap.  A TIFF
+        # can still be sized from its IFD, so let the project cap decide rather
+        # than rejecting a legitimate large mosaic; other formats stay refused
+        # because their decoders have no cheap, trusted size probe here.
+        if _check_tiff_header(path):
+            return
+        raise ImageLoadError(
+            "Image is too large to decode safely:\n" + path) from None
+    except Exception:
+        return
+    _check_pixel_count(width, height, path)
+
+
+def _check_tiff_header(path: str) -> bool:
+    """Enforce the pixel cap from a TIFF's IFD (tifffile path).
+
+    Returns ``True`` when tifffile could size the file, ``False`` when it is
+    not a readable TIFF (the caller then leaves the error to the decoder).
+    """
+    if tifffile is None:
+        return False
+    try:
+        with tifffile.TiffFile(path) as handle:
+            page = handle.pages[0]
+            _check_pixel_count(int(page.imagewidth),
+                               int(page.imagelength), path)
+    except ImageLoadError:
+        raise
+    except Exception:
+        # A broken or unsupported TIFF reports a clearer error from the decoder.
+        return False
+    return True
+
+
+def _normalise_planes(arr: np.ndarray, label: str = "image") -> np.ndarray:
+    """Return ``(H, W, C)`` for a 2-D or 3-D decoded array.
+
+    Accepts ``(H, W)``, ``(H, W, C)`` with 1-4 channels, a leading singleton
+    plane ``(1, H, W)``, and planes-first ``(3, H, W)``/``(4, H, W)``.  Anything
+    else raises :class:`ImageLoadError` instead of being silently sliced into a
+    wrong-shaped image (the old code turned a ``(1, H, W)`` cube into
+    ``(1, H, 3)``).
+    """
+    data = np.asarray(arr)
+    if data.ndim == 2:
+        return data[..., None]
+    if data.ndim != 3:
+        raise ImageLoadError(
+            f"{label} data has unsupported shape {data.shape}; expected a "
+            "2-D image or a 3-D array of colour planes.")
+    if data.shape[0] == 1:
+        return data[0][..., None]
+    if data.shape[-1] in (1, 2, 3, 4):
+        return data
+    if data.shape[0] in (3, 4):
+        return np.transpose(data, (1, 2, 0))
+    raise ImageLoadError(
+        f"{label} data has unsupported shape {data.shape}; expected a 2-D "
+        "image or 1-4 colour planes.")
+
+
+def _robust_reference(values: np.ndarray) -> float:
+    """99.9th percentile of the finite samples, for frame-to-frame scaling.
+
+    The peak belongs to a satellite trail or a hot pixel in one frame, not to
+    the image.  Scaling by the peak therefore changes a whole frame's gain when
+    a single outlier appears.  The 99.9th percentile is blind to that tail while
+    still representing the top of a normally exposed frame.
+    """
+    sample = np.asarray(values).reshape(-1)
+    # Subsample first: a 60 MP frame must not be copied just to estimate a
+    # scale. The 99.9th percentile of a few million samples is plenty.
+    stride = max(1, sample.size // 2_000_000)
+    sample = sample[::stride]
+    finite = sample[np.isfinite(sample)]
+    if finite.size == 0:
+        return 0.0
+    return float(np.percentile(finite, 99.9))
+
+
+def _float_scale(values: np.ndarray) -> float:
+    """Multiplier that converts a float frame to uint16 without peak bias.
+
+    The rule is deliberately type-based, using the robust reference:
+
+    * ``<= 1``   -- unit-scale float data; multiply by 65535.
+    * ``<= 65535`` -- data already in 16-bit ADU range; leave it alone.
+    * ``> 65535`` -- an over-range float master; scale it down to full range.
+
+    Using the 99.9th percentile means a bright outlier cannot renormalise the
+    frame, and data already in 0..1 is left in 0..1 (just expanded by 65535).
+    """
+    reference = _robust_reference(values)
+    if not np.isfinite(reference) or reference <= 0.0:
+        return 1.0
+    if reference <= 1.001:
+        return 65535.0
+    if reference > 65535.0:
+        return 65535.0 / reference
+    return 1.0
 
 
 def is_raw(path: str) -> bool:
@@ -76,6 +207,8 @@ def _tiff_transfer(path: str, eight_bit: bool) -> str:
 
 def _read_tiff(path: str) -> tuple[np.ndarray, bool]:
     """Read a TIFF and say whether its samples are scene-linear."""
+    _check_image_header(path)
+    _check_tiff_header(path)
     arr = None
     # Pillow first for colour models tifffile returns as raw samples.
     try:
@@ -93,25 +226,19 @@ def _read_tiff(path: str) -> tuple[np.ndarray, bool]:
         arr = np.array(Image.open(path).convert("RGB"))
     was_float = np.issubdtype(np.asarray(arr).dtype, np.floating)
     eight_bit = np.asarray(arr).dtype == np.uint8
-    if arr.ndim == 2:
-        arr = np.repeat(arr[..., None], 3, axis=2)
-    elif arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[0] < arr.shape[-1]:
-        arr = np.transpose(arr, (1, 2, 0))
-    if arr.ndim == 3 and arr.shape[2] >= 3:
+    arr = _normalise_planes(arr, "TIFF")
+    if arr.shape[2] >= 3:
         arr = arr[..., :3]
-    elif arr.ndim == 3 and arr.shape[2] == 2:  # grayscale + alpha
+    elif arr.shape[2] == 2:  # grayscale + alpha
         arr = np.repeat(arr[..., :1], 3, axis=2)
-    elif arr.ndim == 3 and arr.shape[2] == 1:
+    else:                    # single channel
         arr = np.repeat(arr, 3, axis=2)
     if arr.dtype == np.uint8:
         arr = arr.astype(np.uint16) * 257
     elif arr.dtype != np.uint16:
         if np.issubdtype(arr.dtype, np.floating):
-            mx = float(np.nanmax(arr)) if arr.size else 1.0
-            if mx <= 1.001:
-                arr = arr * 65535.0
-            else:
-                arr = arr * (65535.0 / max(mx, 1e-6))
+            scale = _float_scale(arr)
+            arr = np.nan_to_num(arr, nan=0.0, neginf=0.0) * scale
             arr = np.clip(arr, 0, 65535).astype(np.uint16)
         else:
             arr = to_u16(arr.astype(np.float32) / max(float(np.max(arr)), 1))
@@ -129,9 +256,11 @@ def _read_tiff(path: str) -> tuple[np.ndarray, bool]:
 def _read_fits_frame(path: str) -> tuple[np.ndarray, dict]:
     """Read a FITS image into linear uint16 plus its header.
 
-    FITS samples are scene-linear by definition.  Data already in 16-bit ADU
-    range is kept; float data in 0..1 is scaled up, and anything brighter is
-    normalised to its own peak so a 32-bit master still stacks.
+    FITS samples are scene-linear by definition.  The 99.9th percentile, not
+    the peak, decides the scale: data already in 0..1 is expanded by 65535,
+    16-bit ADU data is left alone, and an over-range float master is scaled
+    down.  A satellite trail or hot pixel therefore cannot change the gain of
+    the whole frame.
     """
     try:
         data, header = read_fits(path)
@@ -139,36 +268,36 @@ def _read_fits_frame(path: str) -> tuple[np.ndarray, dict]:
         raise ImageLoadError(f"Could not read FITS file:\n{path}\n\n{exc}") from exc
     x = np.nan_to_num(
         np.asarray(data, dtype=np.float32),
-        nan=0.0, posinf=65535.0, neginf=0.0,
+        nan=0.0, neginf=0.0,
     )
-    peak = float(np.max(x)) if x.size else 0.0
-    if peak <= 1.001:
-        x = x * 65535.0
-    elif peak > 65535.0:
-        x = x * (65535.0 / peak)
+    if int(header.get("BITPIX", 0) or 0) == 8:
+        # An 8-bit sample is not 16-bit ADU: expand it like an 8-bit TIFF.
+        scale = 257.0
+    else:
+        scale = _float_scale(x)
+    if scale != 1.0:
+        x = x * scale
     arr = np.clip(x + 0.5, 0, 65535).astype(np.uint16)
     return np.ascontiguousarray(arr), header
 
 
 def _normalise_still(arr: np.ndarray) -> np.ndarray:
     """Convert an OpenCV-decoded still (BGR/BGRA/gray) to linear uint16 RGB."""
-    if arr.ndim == 2:
-        arr = np.repeat(arr[..., None], 3, axis=2)
-    elif arr.ndim == 3:
-        if arr.shape[2] == 1:
-            arr = np.repeat(arr, 3, axis=2)
-        elif arr.shape[2] == 2:  # grayscale + alpha
-            arr = np.repeat(arr[..., :1], 3, axis=2)
-        elif arr.shape[2] >= 3:  # BGR / BGRA -> RGB
-            arr = arr[..., :3][..., ::-1]
+    arr = _normalise_planes(arr, "still")
+    if arr.shape[2] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    elif arr.shape[2] == 2:  # grayscale + alpha
+        arr = np.repeat(arr[..., :1], 3, axis=2)
+    else:                    # BGR / BGRA -> RGB
+        arr = arr[..., :3][..., ::-1]
 
     if arr.dtype == np.uint8:
         arr = arr.astype(np.uint16) * 257
     elif arr.dtype != np.uint16:
         if np.issubdtype(arr.dtype, np.floating):
-            mx = float(np.nanmax(arr)) if arr.size else 1.0
-            scale = 65535.0 if mx <= 1.001 else 65535.0 / max(mx, 1e-6)
-            arr = np.clip(arr * scale, 0, 65535).astype(np.uint16)
+            scale = _float_scale(arr)
+            arr = np.nan_to_num(arr, nan=0.0, neginf=0.0) * scale
+            arr = np.clip(arr, 0, 65535).astype(np.uint16)
         else:
             arr = to_u16(arr.astype(np.float32) / max(float(np.max(arr)), 1))
     return np.ascontiguousarray(arr[..., :3])
@@ -260,6 +389,7 @@ def _read_still(path: str) -> np.ndarray:
     detail at 1/4 scale, which visibly softens stars in the preview the user
     judges the stack by.
     """
+    _check_image_header(path)
     orientation = _exif_orientation(path)
     if cv2 is not None:
         try:

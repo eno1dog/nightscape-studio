@@ -97,9 +97,36 @@ def test_rotation_matches_truth():
     assert err.max() < 1.0, err.max()
 
 
+def test_radial_inverse_round_trip():
+    from milkyway_stacker.align import Alignment
+
+    # The lens normalisation puts the frame corners at s <= 1; inside that
+    # range the inverse must recover the original coordinate exactly.
+    for k1 in (-0.05, -0.20, -0.28, 0.15):
+        al = Alignment(kind="similarity", k1=k1, cx=1000.0, cy=700.0,
+                       rn=1600.0)
+        x = np.array([300.0, 1700.0, 300.0, 1700.0, 1000.0, 1300.0])
+        y = np.array([200.0, 200.0, 1200.0, 1200.0, 700.0, 900.0])
+        fx, fy = al._radial(x, y, inverse=False)
+        bx, by = al._radial(fx, fy, inverse=True)
+        error = float(np.max(np.hypot(bx - x, by - y)))
+        assert error < 1e-6, f"k1={k1}: radial inverse error {error:.6f}px"
+        assert np.all(np.isfinite(bx)) and np.all(np.isfinite(by))
+
+    # Beyond the fold there is no inverse; it must still return finite values
+    # instead of flying off to a nonsense corner.
+    al = Alignment(kind="similarity", k1=-0.28, cx=3000.0, cy=2000.0,
+                   rn=1800.0)
+    fx, fy = al._radial(np.array([0.0]), np.array([0.0]), inverse=False)
+    bx, by = al._radial(fx, fy, inverse=True)
+    assert np.all(np.isfinite(bx)) and np.all(np.isfinite(by))
+    assert float(np.hypot(bx[0] - 3000.0, by[0] - 2000.0)) < 2200.0
+
+
 def main():
     test_rotation_recovery()
     test_rotation_matches_truth()
+    test_radial_inverse_round_trip()
     print("\nALL ROTATION ALIGNMENT TESTS PASSED")
 
 

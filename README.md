@@ -40,11 +40,18 @@ demo nightscape (36 lights and 3 darks generated on the spot).
 
 ## Requirements
 
-- macOS 12 or newer (tested on macOS 26 / Apple silicon)
+- macOS 14.4 or newer on Apple silicon (developed and tested on macOS 26;
+  older versions are untested)
 - Python 3.10–3.12
 - ~2 GB free disk space for the Python environment
 - Optional: **ffmpeg** for movie export (`brew install ffmpeg`). Without it,
   still sequences and images export normally.
+
+The `.app` is arm64-only (there is no universal or Intel build) and is ad-hoc
+signed, so Gatekeeper will still report an unidentified developer; use
+right-click **Open** as described above. The bundle launches the interpreter in
+this folder's `.venv`, so it is a local convenience, not a self-contained
+redistributable — clone the project, run `setup.sh`, and build it in place.
 
 The one-time setup installs:
 
@@ -195,9 +202,12 @@ stack's noise advantage while the scene moves.
   clean star-field sequence.
 - **Locked foreground.** When the sky mask finds a landscape, one foreground
   plate is built once from the frames nearest the reference frame and reused for
-  every step, in both *Freeze ground* and *Select* stacking. The landscape is
-  therefore bit-identical from frame to frame instead of shimmering as each
-  window picks a slightly different three-frame median.
+  every step, in both *Freeze ground* and *Select* stacking. The landscape plate
+  is therefore bit-identical from frame to frame instead of shimmering as each
+  window picks a slightly different three-frame median. The final display pass
+  (adaptive denoise and sharpen) still sees a different sky each step, so saved
+  frames can differ by a few tenths of a percent at isolated pixels — far below
+  a visible flicker.
 - **One develop profile.** The sky background is fitted once on the reference
   frame, and one STF stretch is measured on the prepared reference data and
   applied to every step; a small sky-only gain then matches each window to the
@@ -447,16 +457,19 @@ tests/
   test_trails_gap.py  gap detection and filling
   test_develop.py  developer maths, presets and white balance
   test_export.py   still, sequence, video and sample generation
-  test_quality.py  star sharpness / streak scoring checks
+  test_quality.py  star detection screening (margin, empty frames)
   test_stack_stream.py  streaming stack and memmap cache
   test_align_rotation.py  fixed-tripod rotation model
   test_dso.py      calibration, FITS, deconvolution and star-balance tests
-  test_output.py   output encoding and atomic-write tests
+  test_output.py   output encoding (TIFF / JPEG / PNG / FITS) tests
   test_wcs.py      FITS WCS parsing, scaling and seeded alignment tests
   test_weighting.py  inverse-variance frame weighting
   test_narrowband.py  HOO/SHO/HSO combination and channel registration
   test_timelapse.py  moving / fixed sky, foreground lock, resume, tone
   test_ui.py       offscreen GUI tests
+  test_ui_audit.py  loupe mapping, crop overlay, time-lapse control gating
+  test_export_audit.py  trail borders, sequence cleanup, CLI roles, comet tail
+  test_io_audit.py  FITS/TIFF shapes, recipe safety, atomic writes, caps
 tools/
   bench_core.py    A/B runner: stack, score and develop one frame set
   bench_dso.py     calibrated FITS sequence runner (public-data regression)
@@ -470,6 +483,7 @@ tools/
   build_app.py     builds the double-clickable .app bundle
   launcher.c       tiny native bundle launcher
 docs/
+  AUDIT.md         full audit verdicts and evidence
   EXAMPLE_REAL_DATA.md  a full run on 11 real CR2 frames, with the log
   UI_AUDIT.md      headless layout audit notes
 ```
@@ -491,7 +505,11 @@ docs/
 .venv/bin/python tests/test_wcs.py
 .venv/bin/python tests/test_weighting.py
 .venv/bin/python tests/test_narrowband.py
+.venv/bin/python tests/test_timelapse.py
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_ui.py
+QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_ui_audit.py
+.venv/bin/python tests/test_export_audit.py
+.venv/bin/python tests/test_io_audit.py
 .venv/bin/python -m pyflakes milkyway_stacker tests tools
 ```
 

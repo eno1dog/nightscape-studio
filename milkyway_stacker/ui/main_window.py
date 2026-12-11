@@ -242,6 +242,7 @@ class MainWindow(QMainWindow):
         self._dev_base_key = None
         self._dev_user_edited = False
         self._detail_on = False
+        self._detail_centre: tuple[int, int] | None = None
 
         self._recipe_path: str | None = None
         self._recipe_dirty = False
@@ -995,6 +996,7 @@ class MainWindow(QMainWindow):
         develop = self._workspace == "develop"
         if not develop and self._detail_on:
             self._detail_on = False
+            self._detail_centre = None
             self.detail_button.blockSignals(True)
             self.detail_button.setChecked(False)
             self.detail_button.blockSignals(False)
@@ -1154,6 +1156,7 @@ class MainWindow(QMainWindow):
         self._before_key = None
         self._dev_base = None
         self._dev_base_key = None
+        self._detail_centre = None
         self._history = []
         self._history_index = -1
         self._history_time = 0.0
@@ -1441,6 +1444,46 @@ class MainWindow(QMainWindow):
             return []
         return [str(p) for p in value if os.path.isfile(str(p))]
 
+    @staticmethod
+    def _same_file(a: str, b: str) -> bool:
+        try:
+            return (os.path.normcase(os.path.realpath(a))
+                    == os.path.normcase(os.path.realpath(b)))
+        except (OSError, ValueError):
+            return a == b
+
+    def _apply_base_path(self, base_path: str, base_index: int,
+                         origin: str) -> None:
+        """Restore the reference frame by file name, not by position.
+
+        ``gallery.paths()`` has already dropped missing files, so a stored
+        index can point at a different frame.  The saved path is authoritative;
+        the index is only a fallback for sessions that predate it.
+        """
+        paths = self.gallery.paths()
+        target = -1
+        if base_path:
+            for index, path in enumerate(paths):
+                if self._same_file(path, base_path):
+                    target = index
+                    break
+        if target >= 0:
+            self.gallery.set_base_index(target)
+            if (0 <= base_index < len(paths)
+                    and not self._same_file(paths[base_index], base_path)):
+                self.log(
+                    f"{origin}: reference frame resolved by name to "
+                    f"{os.path.basename(base_path)}; the saved position would "
+                    f"have chosen {os.path.basename(paths[base_index])}.")
+            return
+        if 0 <= base_index < len(paths):
+            self.gallery.set_base_index(base_index)
+            if base_path:
+                self.log(
+                    f"{origin}: saved reference frame "
+                    f"{os.path.basename(base_path)} is no longer in the frame "
+                    f"list; using frame {base_index + 1} instead.")
+
     def _save_session(self):
         """Remember the file list so a long project survives a restart."""
         store = self._settings_store()
@@ -1448,9 +1491,17 @@ class MainWindow(QMainWindow):
         if lights:
             store.setValue("session/lights", lights)
             store.setValue("session/base", int(self.gallery.base_index()))
+            # Positions shift when a file disappears, so remember the actual
+            # reference frame too and resolve it by path on reopen.
+            base_path = self.gallery.base_path()
+            if base_path:
+                store.setValue("session/base_path", base_path)
+            else:
+                store.remove("session/base_path")
         else:
             store.remove("session/lights")
             store.remove("session/base")
+            store.remove("session/base_path")
         # The mask editor promises the sky region is saved with the session.
         if lights and not self.mask.is_all():
             store.setValue(
@@ -1465,6 +1516,12 @@ class MainWindow(QMainWindow):
     def _reopen_last_session(self):
         if self._busy:
             return
+        store = self._settings_store()
+        stored = store.value("session/lights", [])
+        if isinstance(stored, str):
+            stored = [stored]
+        stored = ([str(p) for p in stored]
+                  if isinstance(stored, (list, tuple)) else [])
         lights = self._stored_paths("session/lights")
         if not lights:
             self._status("No previous session to reopen")
@@ -1473,13 +1530,17 @@ class MainWindow(QMainWindow):
         self.dark_panel.add_paths(self._stored_paths("session/darks"))
         self.flat_panel.add_paths(self._stored_paths("session/flats"))
         self.bias_panel.add_paths(self._stored_paths("session/bias"))
-        base = self._settings_store().value("session/base", -1)
+        base = store.value("session/base", -1)
         try:
             base = int(base)
         except (TypeError, ValueError):
             base = -1
-        if 0 <= base < self.gallery.count():
-            self.gallery.set_base_index(base)
+        # Older sessions only stored the position; the unfiltered list still
+        # tells us which file that position was meant to reference.
+        base_path = str(store.value("session/base_path", "") or "")
+        if not base_path and 0 <= base < len(stored):
+            base_path = stored[base]
+        self._apply_base_path(base_path, base, "Session")
         raw_mask = self._settings_store().value("session/mask", "")
         if raw_mask:
             try:
@@ -1555,6 +1616,11 @@ class MainWindow(QMainWindow):
         if alpha is None or (float(alpha.min()) > 0.999 and self.mask.is_all()):
             self.canvas.set_show_overlay(False)
             return
+        # The canvas only ever shows a preview-sized image, so rasterise the
+        # overlay at that scale instead of at full stack resolution (a 24 MP
+        # mask would otherwise keep ~96 MB alive and be rescaled on every
+        # repaint).
+        alpha, _ = resize_to_max(alpha, 1400)
         overlay = segmentation_overlay(alpha, 0.45)
         self.canvas.set_overlay(overlay, 0.55)
         self.canvas.set_show_overlay(True)
@@ -2017,6 +2083,7 @@ class MainWindow(QMainWindow):
         self._dev_alpha = alpha if sky_ok else None
         self._dev_valid = valid
         self._dev_source_id = id(self._result)
+        self._detail_centre = None
         self._before_display = None
         self._before_key = None
         self._dev_base = None
@@ -2118,6 +2185,7 @@ class MainWindow(QMainWindow):
         if self._detail_on:
             self._render_detail()
         else:
+            self._detail_centre = None
             self._render_develop()
             self.canvas.zoom_fit()
 
@@ -2138,12 +2206,26 @@ class MainWindow(QMainWindow):
         local = DevelopSettings.from_dict(original.to_dict())
         local.crop = None
 
-        point = (self.canvas.hover_image_position()
-                 or self.canvas.view_centre_image())
-        if point is not None:
-            cx, cy = int(point.x()), int(point.y())
-        else:
-            cx, cy = w // 2, h // 2
+        # Keep one source-pixel anchor.  The canvas usually shows a 1400-px
+        # proxy, and while the loupe is open it shows the detail window, so its
+        # pointer coordinates are not full-resolution coordinates.  Convert the
+        # proxy position once, then reuse the anchor across edits.
+        if self._detail_centre is None:
+            point = (self.canvas.hover_image_position()
+                     or self.canvas.view_centre_image())
+            size = self.canvas.image_size()
+            if point is not None and size.width() > 0 and size.height() > 0:
+                fx = point.x() / float(size.width())
+                fy = point.y() / float(size.height())
+            else:
+                fx = fy = 0.5
+            sx, sy = self._display_to_source(fx, fy)
+            ph, pw = self._dev_linear.shape[:2]
+            self._detail_centre = (
+                int(round(sx * w / max(1, pw))),
+                int(round(sy * h / max(1, ph))),
+            )
+        cx, cy = self._detail_centre
         span = max(320, min(1600, w, h))
         x0 = max(0, min(w - span, cx - span // 2))
         y0 = max(0, min(h - span, cy - span // 2))
@@ -2454,22 +2536,25 @@ class MainWindow(QMainWindow):
         return 0.0, 0.0, float(rw), float(rh)
 
     def _display_to_source(self, fx: float, fy: float) -> tuple[int, int]:
-        """Map a normalized displayed pixel back onto ``_dev_linear``."""
+        """Map a normalized displayed pixel back onto ``_dev_linear``.
+
+        ``_display_frame_rect`` works in the ≤1400-px proxy frame that the
+        canvas displays.  That rectangle must be scaled back to source pixels
+        (it used to happen only on the rotation branch, so a cropped or plain
+        6000-px frame was addressed in proxy coordinates).
+        """
         settings = self.develop_panel.collect()
         h, w = self._dev_linear.shape[:2]
+        longest = max(h, w)
+        scale = 1400.0 / float(longest) if longest > 1400 else 1.0
+        rw = max(1, int(round(w * scale)))
+        rh = max(1, int(round(h * scale)))
         x0, y0, dw, dh = self._display_frame_rect(settings)
         px = x0 + float(fx) * max(0.0, dw - 1.0)
         py = y0 + float(fy) * max(0.0, dh - 1.0)
         angle = float(settings.rotation)
         if abs(angle % 360.0) > 1e-6:
             import cv2
-            longest = max(h, w)
-            if longest > 1400:
-                scale = 1400.0 / float(longest)
-                rw = max(1, int(round(w * scale)))
-                rh = max(1, int(round(h * scale)))
-            else:
-                rw, rh = w, h
             matrix = cv2.getRotationMatrix2D(
                 (rw * 0.5 - 0.5, rh * 0.5 - 0.5), angle, 1.0)
             inv = cv2.invertAffineTransform(matrix)
@@ -2477,10 +2562,9 @@ class MainWindow(QMainWindow):
                 inv[0, 0] * px + inv[0, 1] * py + inv[0, 2],
                 inv[1, 0] * px + inv[1, 1] * py + inv[1, 2],
             )
-            # ``px``/``py`` are in the 1400-px frame; scale back to the proxy.
-            if longest > 1400:
-                px *= w / float(rw)
-                py *= h / float(rh)
+        # The rectangle is in the proxy frame; scale it back to the source.
+        px *= w / float(rw)
+        py *= h / float(rh)
         x = int(round(np.clip(px, 0, w - 1)))
         y = int(round(np.clip(py, 0, h - 1)))
         return x, y
@@ -2791,7 +2875,13 @@ class MainWindow(QMainWindow):
         # The recipe's develop settings are an explicit choice, so a later
         # stack must not replace them with the mode's automatic preset.
         self._dev_user_edited = True
-        self.gallery.set_paths(recipe.star_paths, base_index=recipe.base_index)
+        # The recipe stores the unfiltered list, so an index still names a file
+        # even when some of them are missing.  Resolve it by name afterwards.
+        base_path = ""
+        if 0 <= recipe.base_index < len(recipe.star_paths):
+            base_path = recipe.star_paths[recipe.base_index]
+        self.gallery.set_paths(recipe.star_paths)
+        self._apply_base_path(base_path, recipe.base_index, "Recipe")
         self.bias_panel.set_paths(recipe.bias_paths)
         self.dark_panel.set_paths(recipe.dark_paths)
         self.flat_panel.set_paths(recipe.flat_paths)
@@ -2891,6 +2981,11 @@ class MainWindow(QMainWindow):
                 repair_cores=False)
         result = self._result
         app_name = f"{APP_NAME} {APP_VERSION}"
+        # Read every widget/state value on the GUI thread before the worker
+        # starts; Qt widgets must not be touched from the task thread.
+        mask = self._export_mask()
+        stack = self.stack_panel.collect()
+        light_paths = self.gallery.paths()
 
         def task(worker):
             if kind == "image":
@@ -2923,8 +3018,6 @@ class MainWindow(QMainWindow):
                     resize_percent=settings.resize,
                 )
 
-            mask = self._export_mask()
-            stack = self.stack_panel.collect()
             # Sequence frames keep the source resolution; the Resize control
             # does the scaling.  A video is decoded at the delivery size so a
             # 4K movie is not silently upscaled from a 1920-px render.
@@ -2935,7 +3028,7 @@ class MainWindow(QMainWindow):
             else:
                 max_dim = None
             frames = iter_sequence(
-                self.gallery.paths(), stack, mask, develop,
+                light_paths, stack, mask, develop,
                 max_dim=max_dim,
                 progress=worker.report,
                 cancel=worker.is_cancelled,

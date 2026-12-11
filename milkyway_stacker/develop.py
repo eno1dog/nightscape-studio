@@ -183,8 +183,15 @@ def _as_rgb(image: np.ndarray) -> np.ndarray:
         raise ValueError("expected an HxW or HxWx3 image")
     if arr.size == 0:
         return np.zeros((1, 1, 3), dtype=np.float32)
+    # Integer input is in its own code range, not 0..1.  Clipping first would
+    # turn every uint8/uint16 value above 1 into white.
+    if np.issubdtype(arr.dtype, np.integer):
+        scale = float(np.iinfo(arr.dtype).max)
+        arr = arr.astype(np.float32) / max(scale, 1.0)
+    else:
+        arr = arr.astype(np.float32, copy=False)
     arr = np.nan_to_num(
-        arr.astype(np.float32, copy=False), nan=0.0, posinf=1.0, neginf=0.0
+        arr, nan=0.0, posinf=1.0, neginf=0.0
     )
     return np.clip(arr, 0.0, 1.0)
 
@@ -1170,6 +1177,7 @@ def _linear_preprocess(
     deconvolve: bool | None = None,
     star_balance: bool | None = None,
     background_model: BackgroundModel | None = None,
+    sigma_scale: float = 1.0,
 ) -> np.ndarray:
     """The linear half of Develop, up to (not including) the stretch."""
     if background:
@@ -1181,7 +1189,8 @@ def _linear_preprocess(
     if do_deconv:
         img = richardson_lucy(
             img,
-            sigma=float(getattr(settings, "deconvolve_sigma", 1.2)),
+            sigma=float(getattr(settings, "deconvolve_sigma", 1.2))
+            * max(1e-3, float(sigma_scale)),
             iterations=int(settings.deconvolve),
         )
     do_stars = (bool(getattr(settings, "star_balance", False))
@@ -1269,10 +1278,12 @@ def render_develop(
         those steps on its cached linear base (and must not run them twice).
     """
     img = _as_rgb(linear)
+    source_width = img.shape[1]
     if max_dim is not None:
         limit = int(max_dim)
         if limit > 0:
             img, _ = resize_to_max(img, limit, area=True)
+    sigma_scale = img.shape[1] / max(1, source_width)
 
     h, w = img.shape[:2]
     alpha = _align_mask(sky_alpha, (h, w), smooth=True)
@@ -1293,6 +1304,7 @@ def render_develop(
             background=background, neutralize=neutralize, scnr=scnr,
             repair_cores=repair_cores, deconvolve=deconvolve,
             star_balance=star_balance, background_model=background_model,
+            sigma_scale=sigma_scale,
         )
 
     # Deep-sky stretch, applied last so it operates on a calibrated image.

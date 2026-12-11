@@ -139,8 +139,12 @@ class StackPanel(QScrollArea):
             "Detect gap length", "trails.gap_auto", self.settings.gap_auto)
         section.add(self.gap_auto)
         self.gap_length = SliderField(
-            "Gap length", "trails.gap_length", 3, 201, self.settings.gap_length,
-            step=1, default=12, suffix=" px")
+            # fill_gaps clamps every value to 3..101, so a wider slider only
+            # offered settings that silently did nothing.
+            "Gap length", "trails.gap_length", 3, 101, self.settings.gap_length,
+            # 21 is the engine's "measure the gap automatically" sentinel;
+            # resetting to 12 used to switch auto detection off silently.
+            step=1, default=21, suffix=" px")
         section.add(self.gap_length)
         self.gap_sensitivity = SliderField(
             "Gap sensitivity", "trails.gap_sensitivity", 0, 100,
@@ -304,6 +308,14 @@ class StackPanel(QScrollArea):
         self.tl_fps_widget = QWidget()
         self.tl_fps_widget.setLayout(fps_row)
         section.add(self.tl_fps_widget)
+
+        self.tl_note = QLabel(
+            "A time-lapse is finished by the Develop profile: light pollution, "
+            "tone, star, merge, weighting and colour controls above do not "
+            "apply to its frames.")
+        self.tl_note.setObjectName("hint")
+        self.tl_note.setWordWrap(True)
+        section.add(self.tl_note)
         return section
 
     # ------------------------------------------------------------- wiring
@@ -394,23 +406,29 @@ class StackPanel(QScrollArea):
         self.gap_sensitivity.setEnabled(trails and self.gap_fill.isChecked())
         self.gap_amount.setEnabled(trails and self.gap_fill.isChecked())
         self.sigma.setEnabled(not trails and method in ("select", "freeze"))
-        self.frame_weight.setEnabled(
-            not trails and method in ("select", "freeze", "accumulate"))
-        self.distortion.setEnabled((not trails) or self.trail_align.isChecked())
-
         stars = not trails
         star_ops = stars and not align_only
-        lp_on = self.lp.key() not in ("", "off")
-        self.lp.setEnabled(star_ops)
-        self.lp_strength.setEnabled(star_ops and lp_on)
-        self.iaa.setEnabled(star_ops and lp_on)
-        self.auto_brightness.setEnabled(not align_only)
-        self.hdr.setEnabled(not align_only)
-        self.enhance_stars.setEnabled(star_ops)
-        self.enhance_amount.setEnabled(star_ops and self.enhance_stars.isChecked())
-        self.merge_pixels.setEnabled(not align_only)
-        self.timelapse.setEnabled(star_ops)
         timelapse_on = star_ops and self.timelapse.isChecked()
+        self.frame_weight.setEnabled(
+            not trails and method in ("select", "freeze", "accumulate")
+            and not timelapse_on)
+        self.distortion.setEnabled((not trails) or self.trail_align.isChecked())
+
+        lp_on = self.lp.key() not in ("", "off")
+        self.lp.setEnabled(star_ops and not timelapse_on)
+        self.lp_strength.setEnabled(star_ops and lp_on and not timelapse_on)
+        self.iaa.setEnabled(star_ops and lp_on and not timelapse_on)
+        self.auto_brightness.setEnabled(not align_only and not timelapse_on)
+        self.hdr.setEnabled(not align_only and not timelapse_on)
+        self.enhance_stars.setEnabled(star_ops and not timelapse_on)
+        self.enhance_amount.setEnabled(
+            star_ops and self.enhance_stars.isChecked() and not timelapse_on)
+        self.merge_pixels.setEnabled(not align_only and not timelapse_on)
+        self.color.setEnabled(not timelapse_on)
+        # The time-lapse is rendered through the Develop profile, so the
+        # stack-time Enhance stage and the colour-space choice never run.
+        self.tl_note.setVisible(timelapse_on)
+        self.timelapse.setEnabled(star_ops)
         self.tl_frames.setEnabled(timelapse_on)
         self.tl_sky.setEnabled(timelapse_on)
         self.tl_video.setEnabled(timelapse_on)

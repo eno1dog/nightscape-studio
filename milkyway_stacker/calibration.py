@@ -115,7 +115,10 @@ def _iter_frames(paths, max_dim, half_size, cancel, label, progress,
                  lo, hi):
     for i, path in enumerate(paths):
         if cancel is not None and cancel():
-            raise CalibrationError("Cancelled.")
+            # Use the same builtin cancellation signal as the sequence, trails
+            # and export code; the pipeline maps it to CancelledError at the
+            # boundary, so no caller has to match on message text.
+            raise InterruptedError("Cancelled.")
         arr, _info = decode_image(path, half_size=half_size, max_dim=max_dim)
         yield path, to_float(arr).astype(np.float32)
         if progress is not None:
@@ -135,9 +138,11 @@ def _combine(paths: list[str], progress=None, cancel=None,
     # Clipping needs the second moment; the trimmed centre additionally needs
     # the per-pixel min and max.  A one- or two-frame master can be clipped by
     # nothing, so do not allocate three full-size float32 frames for nothing.
+    # Three frames are handled as a per-pixel median (sum - min - max), which
+    # rejects one bad frame without needing the second moment.
     count = len(paths)
-    need_clip = count >= 3
-    need_trim = count >= 4
+    need_trim = count >= 3
+    need_clip = count >= 4
     squares = np.zeros((0,), np.float32) if need_clip else None
     lo = np.zeros((0,), np.float32) if need_trim else None
     hi = np.zeros((0,), np.float32) if need_trim else None
@@ -180,6 +185,14 @@ def _combine(paths: list[str], progress=None, cancel=None,
         n += 1
     if n == 0:
         raise CalibrationError(f"No usable {label}.")
+    if n == 3 and lo is not None and hi is not None:
+        # Median of three = sum - min - max.  A single cosmic ray, satellite
+        # trail or dead frame is rejected exactly, while the four-frame path
+        # above keeps its existing kappa-sigma behaviour.
+        median3 = total
+        median3 -= lo
+        median3 -= hi
+        return median3.astype(np.float32)
     mean = total / float(n)
     if not need_clip or n < 3 or clip_sigma <= 0.0:
         return mean
