@@ -21,7 +21,7 @@ PYTHONPATH=. QT_QPA_PLATFORM=offscreen .venv/bin/python tools/audit_ui.py
 
 | Area | Assessment | Evidence |
 | --- | --- | --- |
-| On-ramp | **Strong** | Empty-state canvas, sample project, hint strip with one-click fixes, 102 help topics behind 106 ⓘ buttons |
+| On-ramp | **Strong** | Empty-state canvas, sample project, hint strip with one-click fixes, 103 help topics behind 107 ⓘ buttons |
 | Information architecture | **Strong** | Two explicit workspaces (Stack, Develop); the frame list disappears in Develop so the photograph gets the space |
 | Inspector | **Strong** | Progressive disclosure: sections collapse, irrelevant controls hide rather than just disable, every slider has a reset |
 | Canvas | **Good → strong** | Zoom, pan, split compare, crop with Shift-square, mask overlay, streak brush; previously keyboard-poor |
@@ -199,8 +199,9 @@ compete with the astro-specific pipeline.
 | Crop guides | Rule-of-thirds lines while drawing a crop | `ui/canvas.py` |
 | Fit read-out | Zoom label says “Fit 23%” instead of just “23%” | `ui/main_window.py` |
 | Refresh audit tool | `tools/audit_ui.py` makes the structural checks repeatable | `tools/audit_ui.py` |
+| Sky-background toggle | Opt-in **Normalise sky background**, gated out of trails, Align only and time-lapse | `ui/stack_panel.py`, `ui/help.py` |
 
-Verification: all 19 test files pass; `pyflakes`, `compileall` and
+Verification: all 20 test files pass; `pyflakes`, `compileall` and
 `git diff --check` are clean. The UI test now asserts the 1080 px layout, field
 tooltips/accessible names, the shortcut sheet, canvas keys, clipping colours
 and last-session restore.
@@ -223,7 +224,6 @@ third pass.
 | Mosaic canvas | Required for multi-panel DSO work; the DSO-2 backlog item |
 | SIP distortion terms | TAN-only plate solving leaves wide-field corners uncorrected |
 | Drizzle | Recovers sampling on undersampled rigs; pairs with the mosaic canvas |
-| Local background normalisation | The missing step before sigma clipping on gradients |
 | Continuum subtraction | Makes Hα narrowband usable without a broadband channel |
 | Multi-session library | Group nights by target, filter and exposure instead of one flat list |
 | Localisation | The UI is English-only; Qt translation hooks are not wired |
@@ -300,7 +300,7 @@ shows.
 - 3 controls still lack tooltips (two self-labelled workspace segments and Qt’s
   internal spin-box line edit); one lacks an accessible name (the same line
   edit). No label is clipped and neither inspector scrolls horizontally.
-- All 19 test files pass, including new checks for the live-preview callback,
+- All 20 test files pass, including new checks for the live-preview callback,
   the cost estimate, JSON copy/paste and the 1:1 loupe. `pyflakes`,
   `compileall` and `git diff --check` are clean.
 
@@ -354,7 +354,7 @@ window owns one commit dock, and every idle moment says something useful.
 - A new regression guard walks every visible `QPushButton`, `QToolButton` and
   menu `QAction` and fails if one has no click, toggle or trigger slot, so a
   layout change cannot leave a decorative control behind.
-- All 19 test files pass, plus `pyflakes`, `compileall` and `git diff --check`.
+- All 20 test files pass, plus `pyflakes`, `compileall` and `git diff --check`.
 
 ### Fourth pass: readable help and a first-run tour
 
@@ -363,7 +363,7 @@ window owns one commit dock, and every idle moment says something useful.
   (seven topics, up to 90 px of text missing). The body now lives in a
   scroll area sized from `totalHeightForWidth`, so every card shows its whole
   story; on a short screen it scrolls instead of spilling off the display.
-  A regression test checks all 102 topics label-by-label.
+  A regression test checks all 103 topics label-by-label.
 - **Guided tour.** A seven-step walkthrough (frames → scene → stack → develop
   → export → help) opens once on first start, is skippable, remembers that it
   has been seen, and stays reachable from Help ▸ Guided Tour (⌘⇧T) and the

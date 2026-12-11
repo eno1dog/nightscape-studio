@@ -17,6 +17,7 @@ from milkyway_stacker.mask import SkyMask
 from milkyway_stacker.pipeline import (
     StackJob, run_job, estimate_stack, _stack_needs_memmap,
 )
+from milkyway_stacker.imageops import luma
 from milkyway_stacker.rawio import decode_image
 from tests.test_core import known_similarity, render_stars, to_u16
 
@@ -373,6 +374,51 @@ def test_auto_streaks_are_removed():
         print("automatic satellite removal: ok")
 
 
+def test_local_norm_runs_end_to_end(root: str):
+    """The opt-in background match must reach the stack and report itself."""
+    src, _, _ = make_dataset(root)
+    ln_dir = os.path.join(root, "localnorm")
+    os.makedirs(ln_dir, exist_ok=True)
+    h, w = 600, 800
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    paths = []
+    for i, path in enumerate(src):
+        img = tifffile.imread(path).astype(np.float32) / 65535.0 + 0.015
+        if i >= 3:
+            # A different twilight gradient on the later frames.
+            amp = 0.002 * (i - 2)
+            img = img + (amp * xx / w + 0.5 * amp * yy / h)[..., None]
+        q = os.path.join(ln_dir, f"ln_{i:02d}.tif")
+        save(q, np.clip(img, 0.0, 1.0))
+        paths.append(q)
+
+    def run(local_norm: bool):
+        settings = StackSettings(
+            mode="stars", method="accumulate", local_norm=local_norm,
+            quality_screen=False, auto_brightness=False, hdr=False)
+        job = StackJob(star_paths=paths, base_index=2, settings=settings,
+                       mask=SkyMask(), keep_image=True)
+        logs: list[str] = []
+        result = run_job(job, log=logs.append)
+        assert result.linear_image is not None
+        return result.linear_image, logs
+
+    def corner_step(image: np.ndarray) -> float:
+        y = luma(image)
+        return abs(float(np.median(y[:120, :120]))
+                   - float(np.median(y[-120:, -120:])))
+
+    plain, _ = run(False)
+    fixed, logs = run(True)
+    assert any("Normalised the sky background" in line for line in logs), logs
+    before = corner_step(plain)
+    after = corner_step(fixed)
+    assert before > 0.001, before
+    assert after < 0.3 * before, (before, after)
+    print(f"local background normalisation: corner step "
+          f"{before:.4f} -> {after:.4f}")
+
+
 def main():
     with tempfile.TemporaryDirectory() as root:
         paths, darks, flats = make_dataset(root)
@@ -387,6 +433,7 @@ def main():
         test_estimate_stack()
         test_memmap_budget_includes_working_planes()
         test_auto_streaks_are_removed()
+        test_local_norm_runs_end_to_end(root)
         out = os.path.join(root, "stacked.tif")
         mask = SkyMask(kind="gradient", line=0.72, gradient=0.08)
         settings = StackSettings(

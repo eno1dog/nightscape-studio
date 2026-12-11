@@ -29,6 +29,13 @@ contain no airplane or satellite track, so adding `--remove-streaks` (or
 turning on **Remove satellite trails** in the app) reports nothing to remove
 and produces the same stack.
 
+Sky-background normalisation is opt-in too, and for the same reason: these
+frames come from one dark session, so their dark levels already agree. Running
+with `--normalize-background` measures a correction under 0.05 % of full scale
+and moves the stack by less than 1/255. It matters for a twilight gradient or a
+mixed-transparency sequence; the controlled-gradient check on these same frames
+is written to `_runs/localnorm_real/report.txt`.
+
 ## The log
 
 ```

@@ -1,7 +1,7 @@
 # Roadmap — what to build next, and what not to build
 
 Date: 2026-12-11
-Baseline: `e91dc39` (19 test files green, `pyflakes`/`compileall` clean)
+Baseline: `a612451` (20 test files green, `pyflakes`/`compileall` clean)
 
 This roadmap synthesises five independent research passes over the same HEAD:
 astro-imaging methods, remaining code gaps, performance and memory, robustness
@@ -39,12 +39,12 @@ The audit itself is in [`AUDIT.md`](AUDIT.md); the UI-specific pass is in
 
 ## Priority table
 
-Ordered by user value per unit of risk. “State” is what exists at `e91dc39`.
+Ordered by user value per unit of risk. “State” is what exists at `a612451`.
 
 | # | Improvement | Why it matters | Where it lands | Effort | Numerical risk | Extra RAM | State | Test plan |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | **Memory budget that includes the stack working set** | A 60 MP, 19 frame select stack can hold ~6.9 GB of frames plus ~8 GB of group planes in 16 GB. The old check compared frames alone with 40 % of RAM, so memmap started only at n ≥ 20. | `pipeline._load_arrays`, `estimate_stack` | S–M | Low (more disk cache is slower, not wrong) | −4 to −6 GB peak | **Done** in `aa63bb2` | Synthetic 60 MP decision table in `test_pipeline.py`; `test_memmap_cache_cleanup` still forces the disk path |
-| 2 | **Local background normalisation** | Twilight gradients, moonlit vs dark sky and multi-session transparency differ across the frame. Sigma clipping then treats the gradient as signal, and mosaic panels seam. | New `localnorm.py`; `pipeline.run_job`; `stack._group_median`/`_stack_select` | M | Medium (nebulosity fitted as sky, tile seams) | <100 MB | Not started | Two frames with different linear gradients: post-stack gradient RMS > 50 % lower, star flux within 1 %, no seam > 1/255; identical frames are identity; a large nebula survives |
+| 2 | **Local background normalisation** | Twilight gradients, moonlit vs dark sky and multi-session transparency differ across the frame. Sigma clipping then treats the gradient as signal, and mosaic panels seam. | New `localnorm.py`; `pipeline.run_job`; `stack._stack_accumulate`/`_stack_select`/`_stack_freeze` | M | Medium (nebulosity fitted as sky, tile seams) | <100 MB | **Done** in `a612451` | `test_localnorm.py`: gradient slope > 99 % lower, star flux within 1 %, half-frame step < 1/255; identity on identical frames; a nebula core and its contrast survive; foreground stays untouched; band-row sampling is asserted |
 | 3 | **Transient detection and a meteor composite** | Satellites are routine and meteors are the thing nightscape users want. Detection and automatic removal are now in; preserving a meteor as a composite is not. | `trails.detect_streaks` / `replace_streaks`; `transients.py` for the composite | M | Medium (star chains, diffraction spikes, satellite vs meteor) | <100 MB (ROI composite) | Detection + removal landed; classification and composite not started | Detection at a 1600 px cap on real frames finds no clean-frame lines; an injected track is removed; meteor composite still needs a test |
 | 4 | **Holy-grail exposure matching / deflicker** | `unify_exposure` is a global median gain with no temporal smoothing, and `_match_sky_level` is a ±10 % post-develop gain. A real day-to-night ramp pumps or clips. | `pipeline._load_arrays`, time-lapse loop, manifest | M | Medium (noise amplification, clipped highlights, over-smoothing) | ~0 (scalars) | Partial (`unify_exposure`, `_match_sky_level`) | 40 synthetic frames with a known ramp: sky medians within 1 %, log-gain slope within 3 %, injected flicker removed while the ramp survives; resume reproduces the same curve |
 | 5 | **Star reduction + PCC-lite colour** | Milky Way users want the core to dominate instead of a wall of stars. Median-star grey balance is a crude colour assumption. | `develop.py`, new catalogue subset, `stars.detect_stars` | M | Medium (halos, saturation, filter mismatch) | 0.3–1 GB during blur | Not started | Known synthetic gains recovered within 2 %; grey stars stay grey; FWHM 15–20 % lower with flux within 5 % and no ringing; saturated stars excluded |
@@ -54,9 +54,9 @@ Ordered by user value per unit of risk. “State” is what exists at `e91dc39`.
 | 9 | **Skip the validity mask when a warp covers the frame** | The border mask costs 56 % of the image warp and runs twice per frame. A corner test costs 0.009 ms. | `stack._warp_frame_u16` | S | Medium (inset/homography edge cases) | −22 MB per warp | Measured, not changed | Existing border-mask test; a shift that exposes a 2 px border must still produce a mask |
 | 10 | **Alignment refine without a second RANSAC** | 0.6–0.8 s per frame pair; a 2500-sample RANSAC runs on matches already gated by a known transform. | `align.estimate_alignment`, `_match_triangles` | S–M | Medium (low-inlier fields) | ~0 | Measured, not changed | 50 real pairs: same transform within 0.05 px and same failure set; all alignment tests |
 | 11 | **Time-lapse window reuse** | Fixed-sky windows re-warp every frame from scratch, ~33× redundant over 500 frames, and reallocate the group planes per window. | `pipeline` time-lapse loop, `stack.stack_images` | L | Medium (window boundaries) | −2 to −3 GB churn | Not started | Window 1 byte-identical; fingerprints unchanged; a fixed-sky 50-frame benchmark |
-| 12 | **Mosaic canvas (MVP, 2–4 panels)** | Milky Way arches and DSO panels; the missing DSO-2 item. | New `mosaic.py`; `Wcs`, tiled accumulation | L | High (SIP, projection, seams, 240 MP output) | 1.5–3 GB canvas | Blocked on #2 and SIP | Synthetic 2×2 panels cut from one scene with 20 % overlap: stars < 0.5 px, seam < 1 %, flux preserved; 4 × 60 MP memory benchmark under budget |
+| 12 | **Mosaic canvas (MVP, 2–4 panels)** | Milky Way arches and DSO panels; the missing DSO-2 item. | New `mosaic.py`; `Wcs`, tiled accumulation | L | High (SIP, projection, seams, 240 MP output) | 1.5–3 GB canvas | Blocked on SIP | Synthetic 2×2 panels cut from one scene with 20 % overlap: stars < 0.5 px, seam < 1 %, flux preserved; 4 × 60 MP memory benchmark under budget |
 | 13 | **SIP evaluation** | Required for wide-field corners; not a standalone product feature. | `wcs.Wcs.pixel_to_sky` / `sky_to_pixel` | S–M | Medium (iterative inversion) | ~0 | Not started | Round-trip synthetic SIP coefficients; mosaic uses it |
-| 14 | **pytest + CI wiring, hash-pinned requirements** | A single command and a remote gate for sharing; today each file runs itself. | `pyproject`/`pytest.ini`, CI config | S | None | ~0 | Not started | CI runs all 19 files plus lint on macOS and Linux |
+| 14 | **pytest + CI wiring, hash-pinned requirements** | A single command and a remote gate for sharing; today each file runs itself. | `pyproject`/`pytest.ini`, CI config | S | None | ~0 | Not started | CI runs all 20 files plus lint on macOS and Linux |
 | 15 | **Signed, relocatable macOS build** | The current bundle is arm64-only, ad-hoc signed, Gatekeeper-rejected and symlinks to `.venv`. | `tools/build_app.py` | M | None | ~0 | Partial, documented in README | `codesign --verify`, `spctl`, launch from `/Applications`, Intel/Rosetta check |
 | 16 | **True comet stacking** | Keeps stars and the comet sharp by stacking two tracks. Distinct from the StarStaX-style trail fade. | New tracker; two accumulations; composite | L | High (head/star confusion, seams) | ~1.4 GB | Not started | Synthetic moving comet: centroid < 1 px, both sharp, no double stars |
 
@@ -73,34 +73,50 @@ rotated image drops the solution.
 
 ### Nice to have, in order
 
-#2 local normalisation → #3 meteor composite → #4 deflicker → #5 star reduction and
-PCC-lite → #7 PSF rejection → #8/#9/#10 performance → #11 time-lapse reuse →
-#13 SIP → #12 mosaic → #16 comet.
+#3 meteor composite → #4 deflicker → #5 star reduction and PCC-lite →
+#7 PSF rejection → #8/#9/#10 performance → #11 time-lapse reuse → #13 SIP →
+#12 mosaic → #16 comet.
 
 ---
 
 ## Top three implementation notes
 
-### 1. Local background normalisation (do this first among features)
+### 1. Local background normalisation — landed (`a612451`)
 
-Fit each accepted frame to the reference in aligned, downsampled coordinates,
-before clipping. Work at ~1000 px with the scaled alignment:
+`localnorm.fit_corrections` fits one additive correction per accepted frame
+against the reference, in aligned coordinates at a ~1000 px cap:
 
-1. Divide into a 16 × 12 grid. Per tile, take robust `p20` and `p80` of luma
-   inside `alpha > 0.5`; reject tiles with `p80/p20 > 3`, coverage < 20 %, or
-   saturated pixels.
-2. Per tile, `g = p20_ref / p20_i` and `b = p20_ref - g * p20_i`; reject
-   outlier tiles by MAD; smooth the coarse grids (Gaussian, sigma ≈ 1.5 tiles);
-   clamp `g` to 0.7–1.4 and `b` to ±0.02.
-3. Apply the same luminance gain to R/G/B in `_group_median`, `_stack_select`
-   and `_stack_accumulate`. Never apply it to the freeze ground plate.
-4. MVP is still stacks only. Time-lapse needs a source-coordinate model or a
-   per-window fit; defer the moving-sky case until the still path is proven.
+1. 16 × 12 grid. Tiles outside `alpha > 0.5`, with less than 20 % sky, with
+   saturated pixels, or with `p80/median > 4` are rejected.
+2. The tile **median** is the dark level. A low percentile was tried first and
+   biased the fit because it samples a linear ramp at 20 % of a tile rather
+   than its centre — on a synthetic gradient the bias was ~1.4e-4 (0.014 % of
+   full scale). A median is spatially unbiased, and stars cover only a few
+   percent of a tile, so it is still the background.
+3. Per tile `b = median_ref - median_i`; MAD drops outlier tiles; rejected
+   tiles are filled by four-neighbour diffusion (a global-median fill dents a
+   bright nebula) and the grid gets a 0.3-tile Gaussian; `b` is clamped to
+   ±0.03.
+4. The correction is applied band by band in `_stack_accumulate`,
+   `_stack_select` and the freeze pass. Only the band's own rows of the coarse
+   map are sampled; compressing the whole map into each band was the one bug
+   this pass produced. The sky alpha feathers the correction so the frozen
+   ground plate is untouched.
 
-The risk is fitting nebulosity as background. The tile rejection and the tight
-gain clamp keep it to a gentle correction; a large synthetic nebula is a
-required test. This is the same idea as PixInsight LocalNormalization, scoped
-to a global polynomial per frame.
+A multiplicative gain was deliberately dropped. On real star fields the
+percentile spread is dominated by stars and resampling, so the fitted gain
+collapsed onto its 0.7–1.4 clamp and dimmed faint stars; a pure level match
+removes the gradient and the seam while preserving flux above the background.
+Opt-in (`StackSettings.local_norm`, the Stack inspector and
+`--normalize-background`) and refused for trails, Align only and time-lapse.
+
+Evidence in `tests/test_localnorm.py` and `_runs/localnorm_real/report.txt`:
+a synthetic gradient's plane slope falls from 2.4e-4 to 2.3e-6 and the
+half-frame step from 8.3e-4 to 8.2e-7; five real half-size CR2 frames with
+injected 1 % gradients lose 98 % of their inter-frame residual (5.8e-3 →
+9.5e-5), the corrected stack sits 6.5e-5 from the reference, and star flux
+changes by 0.003 % median (p95 0.015 %). Identical frames give an exactly
+identity map, and a nebula core and its contrast are unchanged.
 
 ### 2. Transient detection and meteor composite
 

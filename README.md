@@ -7,8 +7,9 @@ developer and export a still, a numbered sequence or a movie.
 Nightscape Studio keeps the Sequator-style workflow it grew from — star
 alignment, dark/flat calibration, sigma clipping, freeze ground, align only,
 light-pollution removal, HDR, star enhancement, merge pixels and time-lapse —
-and adds StarStaX-style trail blending, automatic satellite-trail removal and a
-Lightroom-shaped Develop workspace.
+and adds StarStaX-style trail blending, automatic satellite-trail removal,
+per-frame sky-background normalisation and a Lightroom-shaped Develop
+workspace.
 
 ![Nightscape Studio](assets/screenshot.png)
 
@@ -114,7 +115,7 @@ The right-hand inspector collects:
 | --- | --- |
 | Stack | **Deep sky / Star trails**, method, sigma clip |
 | Trails | six blend modes, comet tails, tail length, fade, align trail frames, gap filling (auto length, sensitivity, amount), auto sky/foreground, overlay, streak brush |
-| Align + sky | alignment model (rotation / lens / complex / off), sky region editor, reduce dynamic noise, remove satellite trails, unify exposure, weight by sky noise, homogenize flats |
+| Align + sky | alignment model (rotation / lens / complex / off), sky region editor, reduce dynamic noise, remove satellite trails, normalise sky background, unify exposure, weight by sky noise, homogenize flats |
 | Enhance | auto brightness, HDR tone mapping, light-pollution removal (deep / uneven) with strength and IAA, star light enhancement, merge pixels |
 | Output | export defaults (format, colour space), **time-lapse sequence** (frames/step, moving or fixed sky, automatic movie, frame rate) |
 
@@ -197,6 +198,13 @@ Star trails is a first-class mode, not a side effect of stacking:
   the detection runs on a 1600 px copy and the mask is applied at full
   resolution. It is deliberately off by default and is not used for star
   trails or a time-lapse.
+- **Sky-background normalisation**: turn on **Normalise sky background** to
+  match each frame's dark-sky level and gradient to the reference before
+  clipping. It is measured on a 16 × 12 grid of the aligned, ~1000 px frame;
+  rejected tiles are diffused from their neighbours and the smooth correction
+  is clamped to 3 % of full scale and feathered out of the foreground. It is
+  still-stack only — not star trails, Align only or a time-lapse — and off by
+  default.
 
 ---
 
@@ -469,6 +477,7 @@ milkyway_stacker/
   stack.py         accumulation, sigma clipping, freeze, trail delegation
   stars.py         star detection
   trails.py        trail blends, comet tails, gap fill, automatic trail removal
+  localnorm.py     per-frame sky-background (gradient) normalisation
   ui/              Qt interface (gallery, canvas, inspectors, help, export)
 tests/
   test_core.py     alignment and stacking unit tests
@@ -484,6 +493,7 @@ tests/
   test_output.py   output encoding (TIFF / JPEG / PNG / FITS) tests
   test_wcs.py      FITS WCS parsing, scaling and seeded alignment tests
   test_weighting.py  inverse-variance frame weighting
+  test_localnorm.py  sky-gradient matching, flux and foreground preservation
   test_narrowband.py  HOO/SHO/HSO combination and channel registration
   test_timelapse.py  moving / fixed sky, foreground lock, resume, tone
   test_ui.py       offscreen GUI tests
@@ -553,6 +563,8 @@ PYTHONPATH=. .venv/bin/python tools/stack_folder.py ~/Pictures/M31 \
 Inputs are never modified; outputs go to a new `_runs/` folder unless `--out`
 says otherwise. Add `--remove-streaks` to strip satellite or aircraft trails
 from a still stack automatically (it is not used for time-lapse or trails).
+Add `--normalize-background` to match each frame's sky gradient and dark level
+to the reference before clipping (still stacks only).
 
 ### Benchmarking a real frame set
 
@@ -633,9 +645,9 @@ is ordered by dependency. Items marked **done** are implemented and covered by
 | DSO-1 | **Linear processing** | done | Star-measured white balance (works when the Milky Way fills the frame), a 2-D polynomial background fit with chroma flattening, an STF preview stretch that clips nothing at the top, and an asinh linear stretch. |
 | DSO-1b | **Deconvolution** | done | Richardson-Lucy with a Gaussian PSF, applied only to linear data, with iteration and PSF-radius controls. FWHM reduction is asserted on a synthetic star and flux is preserved. |
 | DSO-2 | **Registration quality** | partial | FITS plate solutions (TAN) are read and used to seed star matching, so a sparse or widely rotated field aligns on the first pass; a frame that still fails is retried from its nearest aligned neighbour. Missing: SIP distortion terms, a mosaic canvas larger than one frame, and explicit meridian-flip handling. |
-| DSO-3 | **Multi-session integration** | partial | Frames are weighted by inverse sky noise (1/σ² from row differences, so a gradient cannot fake the measurement) and by star FWHM, so soft focus is down-weighted too; both are capped at 16:1 and the per-frame multiplier is reported. Still missing: per-session sky/transparency normalisation and drizzle for undersampled rigs. |
+| DSO-3 | **Multi-session integration** | partial | Frames are weighted by inverse sky noise (1/σ² from row differences, so a gradient cannot fake the measurement) and by star FWHM, so soft focus is down-weighted too; both are capped at 16:1 and the per-frame multiplier is reported. A dark-sky level match can be enabled before clipping. Still missing: transparency (flux) scaling and drizzle for undersampled rigs. |
 | DSO-4 | **Narrowband** | partial | **File → Combine Narrowband Masters…** reads Hα/OIII/SII masters, star-aligns them (filter wheels shift the field and refocusing changes the scale), levels each sky to Hα, and maps the filters onto RGB with HOO, SHO or HSO. Still missing: continuum subtraction (needs a matching broadband channel) and a filter-wheel shift model that also corrects rotation. |
-| DSO-5 | **Rejection tuned for DSO** | partial | Sigma clipping rejects cosmic rays, and the opt-in satellite-trail pass finds long one-frame transients before clipping. The optional weighting also folds in star size. Still missing: local normalisation before clipping and a per-frame weight map instead of one scalar. |
+| DSO-5 | **Rejection tuned for DSO** | partial | Sigma clipping rejects cosmic rays, and the opt-in satellite-trail pass finds long one-frame transients before clipping. The optional weighting also folds in star size, and an opt-in local normalisation matches each frame's sky background before clipping. Still missing: a per-frame weight map instead of one scalar. |
 | DSO-6 | **Sensor defects in linear data** | partial | Hot pixels are mapped from the master dark and repaired with a 3×3 median; whole stuck columns and rows are detected separately and rebuilt by interpolating their clean neighbours (a median cannot fix a one-pixel-wide line). Still missing: adaptive debanding and amp-glow modelling. |
 | DSO-7 | **Export and interchange** | done | FITS read/write (8/16/32-bit, BZERO, WCS keywords preserved), 32-bit float FITS output, the reference plate solution written into a stacked FITS, linear 16-bit TIFF with a linear transfer tag, and a linear JPG/PNG refusal so a tone curve cannot be faked by the format. |
 

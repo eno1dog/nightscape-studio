@@ -57,7 +57,9 @@ STEPS: list[tuple[str, str, str]] = [
         "alignment before committing. Stack processes every frame at full "
         "resolution and keeps the result in memory; use Export to write a "
         "file. If a satellite crossed a light frame, Remove satellite trails "
-        "in Align + sky replaces it from the other frames. Progress, time "
+        "in Align + sky replaces it from the other frames; Normalise sky "
+        "background there matches each frame's gradient to the reference "
+        "before clipping. Progress, time "
         "left and messages appear in the dock under the canvas; Details opens "
         "the full log and Cancel stops a job cleanly.",
         "A live preview updates in the canvas while the stack runs.",

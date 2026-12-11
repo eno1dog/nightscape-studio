@@ -2,7 +2,7 @@
 
 Date: 2026-12-10
 Baseline audited: `2c7390a` ("Add locked-foreground time-lapse with per-step saves and resume")
-Response verified on: working tree after this pass (19 test files, pyflakes clean)
+Response verified on: working tree after this pass (20 test files, pyflakes clean)
 
 This is the point-by-point response to the full audit. It records what was fixed,
 what was only partly fixed, what was deliberately deferred, and the claims we
@@ -213,7 +213,7 @@ slightly stronger than the achievable fix.
 
 ## Verification performed
 
-- All 19 test files pass:
+- All 20 test files pass:
   `test_core`, `test_pipeline`, `test_trails`, `test_trails_gap`,
   `test_develop`, `test_export`, `test_quality`, `test_stack_stream`,
   `test_align_rotation`, `test_dso`, `test_output`, `test_wcs`,
@@ -234,7 +234,6 @@ slightly stronger than the achievable fix.
 ## Residual limitations (not audit findings)
 
 Still absent or partial, and not claimed as fixed: mosaic canvas, SIP
-evaluation, meridian-flip handling, drizzle, continuum subtraction, local
-background normalisation, FWHM-weighted rejection, localisation/light theme,
+evaluation, meridian-flip handling, drizzle, continuum subtraction, FWHM-weighted rejection, localisation/light theme,
 pytest/CI wiring, hash-pinned requirements, and Developer ID notarisation. The
 `.app` remains an in-place developer bundle, not a self-contained download.
